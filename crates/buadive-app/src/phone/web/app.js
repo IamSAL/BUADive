@@ -1,18 +1,20 @@
-import { I, ARROW, ribbon, clock, esc, many, ago, native, ios, android, installed, phoneName } from '/assets/ui.js';
+import { I, ARROW, AT_END, AS_SAID, ribbon, clock, esc, many, ago, native, ios, android, installed, phoneName } from '/assets/ui.js';
 import { api, post, onrefused, ApiError, Link } from '/assets/net.js';
 import { Recorder, Outbox, LIMIT } from '/assets/recorder.js';
+import { Live, QUIET } from '/assets/talk.js';
 import { speak, hush, unlock } from '/assets/speech.js';
 import { Zoom } from '/assets/zoom.js';
 
 const app = document.getElementById('app'), $ = q => app.querySelector(q), still = matchMedia('(prefers-reduced-motion:reduce)');
-const UP = 72, LEFT = 96;
+/** How far the finger goes up to lock, and left to cancel. */
+const UP = 86, LEFT = 100, SLACK = 8;
 
 function remembered(key, fallback) { try { return JSON.parse(localStorage.getItem('dive.' + key)) ?? fallback; } catch { return fallback; } }
 function remember(key, value) { try { localStorage.setItem('dive.' + key, JSON.stringify(value)); } catch { /* a private window keeps nothing */ } }
 const prefs = { text: true, aloud: false, awake: true, swap: false, hide: false, setup: false, mode: 'tailscale', ...remembered('prefs', {}) };
 const setPref = (k, v) => { prefs[k] = v; remember('prefs', prefs); };
 
-const s = { screen: 'loading', state: null, off: false, why: null, rec: null, ready: false, up: 0, left: 0, mine: 0, starting: [], gone: new Set(), all: false, edit: false, away: null, say: null, sayNote: '', unread: null, seen: new Map(), saved: null, tidy: false, pair: null, models: null, live: null, draft: { text: '', fix: '' }, shot: null, shotWhy: null };
+const s = { screen: 'loading', state: null, off: false, why: null, rec: null, ready: false, aim: null, n: 0, dx: 0, dy: 0, mine: 0, starting: [], gone: new Set(), all: false, edit: false, away: null, say: null, sayNote: '', unread: null, seen: new Map(), saved: null, tidy: false, pair: null, models: null, live: null, draft: { text: '', fix: '' }, shot: null, shotWhy: null };
 const thread = () => s.state?.thread ?? { id: null, turns: [] }, last = () => thread().turns.at(-1), busy = () => !!(s.state?.running || inLine().length);
 
 /* Drawing. A part changes only where its markup did, so typing, taps, focus and scrolling survive updates. */
@@ -43,10 +45,11 @@ const mark_ = ARROW.replace('<svg ', '<svg class="mark" ');
 const head = (title, right = '') => `<div class="head">${icon('back', 'back', 'Back', undefined, 'back')}<h1 tabindex="-1">${title}</h1><span class="gap"></span>${right}</div>`;
 const fill = box => { if (box.elements.text.value !== s.draft.text) box.elements.text.value = s.draft.text; };
 const steps = list => `<ol>${list.map(x => `<li><span>${x}</span></li>`).join('')}</ol>`;
-const dock = () => `<div class="dock"><canvas></canvas><div class="lock when w-hold">${I.lock}<span>Slide up to go hands-free</span></div>
+const pad = (to, art, name, small) => `<button type="button" class="pad" data-act="mode" data-i="${to}">${art}<b>${name}</b><small>${small}</small></button>`;
+const dock = () => `<div class="dock"><canvas></canvas><div class="pads" role="group" aria-label="How to talk">${pad('lock', AT_END, 'Record', 'Tap to send')}${pad('live', AS_SAID, 'Live', 'As you talk')}</div>
   <div class="sideL when w-idle">${slot('sideL')}</div><div class="sideR when w-idle">${slot('sideR')}</div>
-  <div class="sideL when w-hold">${I.back}<span>Cancel</span></div><div class="sideL when w-lock"><button type="button" class="round" data-act="cancel" aria-label="Cancel recording">${I.bin}</button></div><div class="sideR when w-rec"><span class="time" role="timer" aria-live="off"></span></div>
-  <button type="button" class="talk" aria-describedby="lab">${ARROW}</button><div class="lab" id="lab"></div></div>`;
+  <div class="sideL when w-hold">${I.back}<span>Cancel</span></div><div class="sideL when w-lock"><button type="button" class="round" data-act="cancel" aria-label="Cancel recording">${I.bin}</button></div><div class="sideL when w-live">${slot('halt')}</div><div class="sideR when w-rec"><span class="time" role="timer" aria-live="off"></span></div>
+  <button type="button" class="talk" aria-describedby="lab"><span class="ring"></span>${ARROW}</button><div class="lab" id="lab"></div></div>`;
 const row = (act, title, small, i) => `<button type="button" class="li" data-act="${act}"${i === undefined ? '' : ` data-i="${esc(i)}"`}><span>${title}${small ? `<small>${small}</small>` : ''}</span>${I.next}</button>`;
 const toggle = (k, title, small, on) => `<label class="set"><span>${title}<small>${small}</small></span><input type="checkbox" role="switch" data-set="${k}" ${on ? 'checked' : ''}></label>`;
 const hero = (title, text, more = '', glyph = ARROW) => `<div class="hero">${glyph}<h2 tabindex="-1">${title}</h2><p>${text}</p>${more}</div>`;
@@ -78,7 +81,7 @@ const screens = {
   settings: () => head('Settings') + slot('list'),
   model: () => head('Speech model') + slot('list'),
   notif: () => head('Notifications') + slot('list'),
-  live: () => slot('head') + `<div class="view">${slot('over')}${slot('note')}</div>` + slot('form') + slot('last') + dock(),
+  live: () => slot('head') + `<div class="view">${slot('over')}${slot('note')}${slot('said')}</div>` + slot('form') + slot('last') + dock(),
 };
 const CLASS = { loading: 'scr home2', main: 'scr home2', live: 'scr livescr' };
 const DEPTH = { mic: 1, recent: 1, saved: 1, settings: 1, live: 1, thread: 2, model: 2, notif: 2, apk: 2 };
@@ -86,10 +89,11 @@ const DEPTH = { mic: 1, recent: 1, saved: 1, settings: 1, live: 1, thread: 2, mo
 const BARRED = new Set(['loading', 'scan', 'pairing', 'pair', 'denied', 'expired', 'removed', 'nopair']);
 
 function turnsHtml(turns, now) {
-  const n = turns.length - 1;
+  // While Live is on, the words being said are what to look at.
+  const n = now && s.rec === 'live' ? -1 : turns.length - 1;
   return turns.map((t, i) => {
-    const end = now && i === n, fix = now && s.edit === t.id, text = fix ? '' : t.dive ?? (end && s.state?.running ? s.state.detail : '') ?? '';
-    const acts = end && t.dive && !busy() && !troubles().length && !s.off, kept = s.saved?.includes(t.you);
+    const end = now && i === turns.length - 1, fix = now && s.edit === t.id, text = fix ? '' : t.dive ?? (end && s.state?.running ? s.state.detail : '') ?? '';
+    const acts = end && n >= 0 && t.dive && !busy() && !troubles().length && !s.off, kept = s.saved?.includes(t.you);
     return (now && s.away === t.id ? '<div class="away">While you were away</div>' : '') + `<div class="turn${i === n ? ' end' : ''}">${fix
       ? `<form class="fix" data-form="fix"><input name="text" value="${esc(s.draft.fix)}" autocomplete="off" enterkeyhint="send" aria-label="Edit your command"><div class="two"><button class="wb">Send again</button>${btn('edit', 'gb', 'Cancel')}</div></form>`
       : `<span class="q">${esc(t.you)}</span>`}${text ? `<p${text.length > 90 ? ' class="long"' : ''}>${esc(text)}</p>` : ''}${acts && !s.edit
@@ -103,12 +107,12 @@ const long = secs => clock(Math.max(1, Math.round(secs)));
 function pending() {
   // The others wait for the first one.
   const [next] = out.ready, queue = (s.state?.queue ?? []).filter(q => !s.gone.has(q.id)), there = new Set(queue.map(q => q.id));
-  return [...s.starting, ...queue.map(q => { const m = out.find(q.id); return { id: q.id, you: q.you ?? m?.text, secs: m?.secs, state: q.state, why: q.reason, kept: m }; }),
-    ...out.list.filter(m => !there.has(m.id) && !m.running).map(m => ({ id: m.id, you: m.text, secs: m.secs, why: m.why, error: m.error, local: true,
+  return [...s.starting, ...queue.map(q => { const m = out.find(q.id); return { id: q.id, you: q.you ?? m?.text, secs: m?.secs, guess: m?.guess, state: q.state, why: q.reason, kept: m }; }),
+    ...out.list.filter(m => !there.has(m.id) && !m.running).map(m => ({ id: m.id, you: m.text, secs: m.secs, guess: !s.off && !next?.stuck && m.guess, why: m.why, error: m.error, local: true,
       state: m.state === 'ready' ? next.full ? 'full' : s.off || next.stuck ? 'offline' : 'sending' : m.state !== 'sent' ? m.state : m.text === undefined ? 'hearing' : s.state?.running ? 'waiting' : 'starting' }))];
 }
 const inLine = () => pending().filter(x => x.state in STATUS), troubles = () => pending().filter(x => !(x.state in STATUS));
-const called = x => x.you ? esc(x.you) : 'Voice message' + (x.secs ? ', ' + long(x.secs) : '');
+const called = x => x.you ? esc(x.you) : x.guess ? esc(x.guess) : 'Voice message' + (x.secs ? ', ' + long(x.secs) : '');
 function lineHtml() {
   const list = inLine(); if (!list.length) return ''; const many_ = list.length > 3, open = many_ && s.all;
   return (many_ ? `<button type="button" class="fold" data-act="fold" aria-expanded="${open}">${open ? `${list.length} messages` : `${list.length - 1} more waiting`}${I.fold}</button>` : '')
@@ -129,12 +133,14 @@ function cards() {
     return card(n > 1 ? `Couldn't send ${n} messages` : "Couldn't send that", `${esc(x.error ?? x.why ?? 'Something went wrong.')}${safe}${quote}`, list.some(canRetry) && 'Try again');
   }).join('');
 }
+/** What is being said right now. */
+const said = () => s.rec === 'live' ? `<p class="said${talking.words ? '' : ' idle'}">${esc(talking.words || 'Listening')}</p>` : '';
 const reach = () => prefs.mode === 'wifi' ? 'Check that this phone is on the same Wi-Fi as your Mac. Your Mac may also be asleep.' : 'Check that this phone is online and Tailscale is connected. Your Mac may also be asleep.';
 
 const views = {
   main() {
     const list = thread().turns; if (s.edit && !list.some(t => t.id === s.edit)) s.edit = false;
-    const old = $('.log'), before = parts.log?.html, gap = old ? old.scrollHeight - old.scrollTop - old.clientHeight : 0;
+    const old = $('.log'), before = parts.log?.html, short = e => e ? e.scrollHeight - e.scrollTop - e.clientHeight : 0, gap = short(old), low = s.rec === 'live' && short($('.scr')) < 40;
     part('head', homeHead());
     const locked = s.state?.locked;
     if (!zoomable()) zoom.reset();
@@ -146,10 +152,10 @@ const views = {
     pic.ontouchstart = pic.ontouchmove = e => { if (e.touches.length > 1 && e.cancelable) e.preventDefault(); };
     const a = s.state?.approval;
     part('ask', a && !s.off ? `<div class="ask" role="alert" data-i="${esc(a.id)}"><b>Dive needs your approval</b><span tabindex="0">${esc([a.action, a.target].filter(Boolean).join(': ') + (a.detail ? '\n' + a.detail : ''))}</span><div class="two">${btn('allow', 'wb', 'Allow', a.id)}${btn('deny', 'gb', 'Deny', a.id)}</div>${btn('live', 'see', 'See it on your Mac')}</div>` : '');
-    const what = [s.mine, groups().length, s.edit, a?.id].join(), after = lineHtml() + cards();
+    const what = [s.mine, groups().length, s.edit, a?.id, s.rec && s.rec !== 'hold'].join(), after = lineHtml() + cards() + said();
     for (const x of troubles()) if (!s.seen.has(x.id)) s.seen.set(x.id, Date.now());
     const log = part('log', `<div class="log">${list.length || after ? turnsHtml(list, true) + after : '<div class="turn end"><p>What should Dive do?</p></div>'}</div>`);
-    if (what !== s.what && app.classList.contains('big')) $('.scr').scrollTop = a ? 0 : 1e6;
+    if ((what !== s.what || low) && app.classList.contains('big')) $('.scr').scrollTop = what !== s.what && a ? 0 : 1e6;
     const box = part('txt', prefs.text ? txt() : ''); box.hidden = !prefs.text || s.edit; if (prefs.text) fill(box);
     if (what !== s.what || gap < (parts.log.html === before ? 3 : 40)) log.scrollTop = 1e6; s.what = what;
     sides();
@@ -198,14 +204,16 @@ const views = {
     const l = s.live, many_ = (s.state?.monitors?.length ?? 0) > 1, form = l.kind === 'signin', live = l.kind === 'live', main = $('.scr');
     main.classList.toggle('signin', form); main.classList.toggle('keys', !!l.keys);
     const seg = many_ ? `<div class="seg" role="group" aria-label="Monitor">${[['all', 'All', 'All monitors'], ...monitors().map((m, i) => [m.id, i + 1, 'Monitor ' + (i + 1)])].map(([id, n, name]) => `<button type="button" data-act="mon" data-i="${esc(id)}" aria-pressed="${String(l.mon) === String(id)}" aria-label="${name}">${n}</button>`).join('')}</div>` : '';
-    part('head', form ? head('Control your Mac') : l.keys ? head('Your Mac', btn('keys', 'wb', 'Done')) : head(live && many_ && !s.state?.locked ? '<span class="live-t">Your Mac</span>' : 'Your Mac', (live && s.state?.running ? '<button type="button" class="ib" data-act="stop" aria-label="Stop"><i class="stopsq"></i></button>' : '') + (live && !s.state?.locked ? seg + icon('lock', 'lock', 'Lock Mac') : '')));
+    part('head', form ? head('Control your Mac') : l.keys ? head('Your Mac', btn('keys', 'wb', 'Done')) : head(live && many_ && !s.state?.locked ? '<span class="live-t">Your Mac</span>' : 'Your Mac', (live && s.state?.running && s.rec !== 'live' ? '<button type="button" class="ib" data-act="stop" aria-label="Stop"><i class="stopsq"></i></button>' : '') + (live && !s.state?.locked ? seg + icon('lock', 'lock', 'Lock Mac') : '')));
     const over = (title, text, act) => `<div class="state" role="status"><b>${title}</b><span>${text}</span>${btn('again', 'wb', act)}</div>`;
     part('over', l.kind === 'connecting' ? '<div class="state" role="status"><i class="spin l"></i><b>Connecting to your Mac</b></div>' : l.kind === 'lost' ? over('The live screen stopped', 'The connection dropped. You can still talk to Dive below.', 'Reconnect')
       : l.kind === 'broken' ? over("The live screen didn't open", 'It could not be loaded from your Mac.', 'Try again') : l.kind === 'sharing-off' ? over('Screen Sharing is off', 'On your Mac, open System Settings, General, Sharing and turn on Screen Sharing.', 'Try again') : l.label ? `<div class="sent" role="status">${esc(l.label)}</div>` : '');
     $('.view').hidden = form; part('note', notice() ? `<div class="sent now" role="status">${esc(notice())}</div>` : '');
     part('form', form ? `<form class="form" data-form="signin"><p>Sign in with the name and password you use on your Mac.</p><label>Name<input name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required value="${esc(l.name)}"></label><label>Password<input name="password" type="password" autocomplete="current-password" required ${l.wrong ? 'aria-invalid="true" aria-describedby="bad"' : ''}></label>${l.wrong ? '<p class="bad" id="bad" role="alert">That name or password isn\'t right. Use the ones you unlock your Mac with.</p>' : ''}<button class="wb">Connect</button><small>Dive doesn't save your password.</small></form>` : '');
     part('last', form || l.keys ? '' : `<div class="last"><span>${esc(lastLine())}</span></div>`);
-    $('.dock').hidden = form || !!l.keys; sides();
+    $('.dock').hidden = form || !!l.keys; part('said', s.rec === 'live' && !l.label ? `<div class="sent said">${esc(talking.words || 'Listening')}</div>` : ''); sides();
+    // Without the dock nobody could see that it still listens.
+    if (form && s.rec === 'live') cut('left');
   },
 };
 const homeHead = state => `<div class="head">${mark_}<h1 class="app-t">BUA Dive</h1>${!state && busy() && !s.off ? `<span class="chip" role="status"><i class="spin"></i>${esc(s.state?.running ? s.state.activity : 'Starting')}</span>` : `<span class="st" role="status">${state ?? (s.off ? 'Offline' : s.state?.locked ? 'Locked' : 'Ready')}</span>`}<span class="gap"></span>${icon('recent', 'recent', 'Recent')}${icon('settings', 'gear', 'Settings')}</div>`;
@@ -231,6 +239,7 @@ function sides() {
   const stop = `<button type="button" class="round" data-act="stop" aria-label="Stop"><i class="stopsq"></i></button>`;
   part('sideL', live ? `<span style="display:contents">${tool('zoom', l.zoom ? 'Fit' : 'Zoom', 'zoom', `aria-pressed="${!!l.zoom}"`)}${tool('keys', 'Keys', 'keys')}</span>` : off ? '' : busy() ? stop : tool('saved', 'Saved', 'star'));
   part('sideR', live ? `<span style="display:contents">${tool('clip', 'Clipboard', 'clip')}${tool('esc', 'Esc', 'esc')}</span>` : off ? '' : tool('clip', 'Clipboard', 'clip'));
+  part('halt', s.rec === 'live' && busy() && !s.off ? '<button type="button" class="tool" data-act="stop"><i class="stopsq"></i>Stop task</button>' : '');
   paint();
 }
 function update() { views[s.screen]?.(); if (sheet?.open && sheet.about) fillMessage(); awake(); }
@@ -239,28 +248,43 @@ function update() { views[s.screen]?.(); if (sheet?.open && sheet.about) fillMes
 const rec = new Recorder(why => cut(why));
 // A long recording on a slow line takes a while, and one that has stopped moving should start over.
 const out = new Outbox((m, sound, abort) => sound ? api('/api/voice?id=' + encodeURIComponent(m.id), { body: sound, abort, wait: 20000 + sound.byteLength / 25 }) : post('/api/text', { id: m.id, text: m.text }, { abort, wait: 20000 }),
-  () => { settle(); update(); if (out.list.some(m => m.state === 'sent')) setTimeout(() => { settle(); update(); }, 4100); });
+  () => { talking.tidy(); settle(); update(); if (out.list.some(m => m.state === 'sent')) setTimeout(() => { settle(); update(); }, 4100); });
 out.paused = true;
+const talking = new Live(rec, { waiting: () => out.ready, onwords: () => update(), onsentence: (m, whole) => { sent(); out.add(m, whole); update(); }, onend: why => over(why) });
+const ENDS = { quiet: 'Live ended after two quiet minutes.', locked: 'Live ended because your Mac is locked.', mic: 'Live ended because something else took the microphone.', left: 'Live has ended.' };
+/** Live can't go on. What was said is sent all the same, or waits on this phone. */
+function over(why) { tell(ENDS[why]); release(true); }
+/** Nobody reads what appears while the phone is away. */
+function tell(text) { if (document.hidden) s.told = text; else toast(text); }
 function paint() {
   const d = $('.dock'); if (!d) return;
-  s.rec ? d.dataset.rec = s.rec : delete d.dataset.rec; const off = !s.state && !s.rec; d.classList.toggle('near', s.left > .75); d.classList.toggle('off', off);
-  for (const [k, v] of [['--x', -s.left * 34 + 'px'], ['--y', -s.up * 26 + 'px'], ['--up', s.up], ['--turn', (s.left ? -118 * Math.min(1, s.left * 1.6) : s.up ? -27 * Math.min(1, s.up * 1.6) : 0) + 'deg']]) d.style.setProperty(k, v);
-  const sec = Math.floor(rec.secs), l = off ? (s.off ? 'Reconnecting' : 'Connecting') : !s.rec ? s.off && s.screen === 'live' ? 'Reconnecting' : 'Hold or tap to talk' : !s.ready ? 'Starting the microphone' : s.left > .75 ? 'Let go to cancel' : sec >= LIMIT - 15 ? `Sends in ${LIMIT - sec} seconds` : s.rec === 'lock' ? 'Tap to send' : 'Let go to send';
+  s.rec ? d.dataset.rec = s.rec : delete d.dataset.rec; const off = !s.state && !s.rec, near = s.aim === 'cancel' && s.n > .75; d.classList.toggle('near', near); d.classList.toggle('off', off);
+  for (const [k, v] of [['--x', s.dx + 'px'], ['--y', s.dy + 'px'], ['--turn', ({ lock: -62, live: 14, cancel: -118 }[s.aim] ?? 0) * Math.min(1, s.n * 1.6) + 'deg']]) d.style.setProperty(k, v);
+  const pads = d.querySelector('.pads'); pads.inert = !s.rec || s.rec === 'hold'; pads.classList.toggle('aim', s.aim === 'lock' || s.aim === 'live');
+  for (const p of pads.children) { const mine = s.aim === p.dataset.i, on = String(s.rec === p.dataset.i); p.classList.toggle('hot', mine && s.n > .4); p.style.setProperty('--n', mine ? s.n : 0); if (p.ariaPressed !== on) p.ariaPressed = on; }
+  const sec = Math.floor(s.rec === 'live' ? rec.total : rec.secs), left = Math.ceil(QUIET - talking.quiet), l = off ? (s.off ? 'Reconnecting' : 'Connecting') : !s.rec ? s.off && s.screen === 'live' ? 'Reconnecting' : 'Hold or tap to talk' : !s.ready ? 'Starting the microphone' : near ? 'Let go to cancel' : s.rec === 'live' ? left <= 15 ? `Ends in ${many(Math.max(0, left), 'second')}` : 'Tap to finish' : sec >= LIMIT - 15 ? `Sends in ${LIMIT - sec} seconds` : s.rec === 'lock' ? 'Tap to send' : s.aim === 'live' && s.n > .3 ? 'Keep going for Live' : s.aim === 'lock' && s.n > .3 ? 'Keep going to lock' : 'Let go to send';
   for (const [q, text] of [['.time', clock(sec)], ['.lab', l]]) { const e = d.querySelector(q); if (e.textContent !== text) e.textContent = text; }
-  const t = d.querySelector('.talk'), name = s.rec === 'lock' ? 'Send' : 'Talk to Dive'; t.disabled = off; if (t.ariaLabel !== name) t.ariaLabel = name;
+  const t = d.querySelector('.talk'), name = s.rec === 'lock' ? 'Send' : s.rec === 'live' ? 'Finish' : 'Talk to Dive'; t.disabled = off; if (t.ariaLabel !== name) t.ariaLabel = name;
 }
 function dance() {
   const t0 = performance.now(), mine = s.dance = {};
   (function move(now) {
     if (!s.rec || mine !== s.dance) return;
-    const c = $('.dock canvas'); if (c) { if (s.ready && rec.secs >= LIMIT - .4) release(true); if (still.matches) ribbon(c, 1.2, .6); else ribbon(c, (now - t0) / 1000, .08 + (s.ready ? rec.level() : 0)); paint(); }
+    const c = $('.dock canvas'); if (c) { if (s.ready && s.rec !== 'live' && rec.secs >= LIMIT - .4) release(true); if (still.matches) ribbon(c, 1.2, .6); else ribbon(c, (now - t0) / 1000, .08 + (s.ready ? rec.level() : 0)); paint(); }
     requestAnimationFrame(move);
   })(t0);
 }
 let from = null;
+const level = () => { s.aim = null; s.n = s.dx = s.dy = 0; };
+/** Goes on without the finger, or changes how: `lock` sends all of it at the next tap, `live` each sentence as it ends. */
+function lock(to) {
+  if (!s.rec || s.rec === to) return; s.rec = to; level(); buzz(to === 'live' ? [15, 60, 15] : 20);
+  if (s.ready) to === 'live' ? goLive() : talking.keep(); update();
+}
+const goLive = () => s.state?.locked ? over('locked') : talking.begin();
 async function press(how) {
   if (s.rec || !s.state) return;
-  quiet(); explained(); s.rec = how; s.ready = s.late = false; s.up = s.left = 0; const mine = s.press = {}; update(); dance();
+  quiet(); explained(); s.rec = how; s.ready = s.late = false; level(); const mine = s.press = {}; update(); dance();
   if (!navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode) { s.rec = null; paint(); return toast("This browser can't record. Type instead, or use Chrome or Safari."); }
   try { await rec.open(); }
   catch (e) {
@@ -270,18 +294,18 @@ async function press(how) {
   if (mine !== s.press || document.hidden) { if (mine === s.press) { s.rec = null; paint(); } if (!s.rec) rec.rest(); return; }
   // The finger may be up again after the permission question.
   if (s.late) { rec.rest(); s.rec = null; paint(); awake(); return toast('The microphone is ready. Hold or tap to talk.'); }
-  rec.start(); s.ready = true; buzz(20); paint();
+  rec.start(); s.ready = true; buzz(20); if (s.rec === 'live') goLive(); paint();
 }
 function release(send) {
-  if (!s.rec) return;
-  from = null; s.up = s.left = 0; s.rec = null; s.spoke = Date.now();
-  if (!s.ready) s.press = null; else if (send) { const { r, whole } = rec.finish(); sent(); out.add(r, whole); announce('Sending'); } else rec.cancel();
+  if (!s.rec) return; const was = s.rec;
+  from = null; level(); s.rec = null; s.spoke = Date.now();
+  if (!s.ready) s.press = null; else if (was === 'live') talking.finish(); else if (send) { const { r, whole } = rec.finish(); sent(); out.add(r, whole); announce('Sending'); } else rec.cancel();
   update(); aloud();
 }
 /** Half a command is never sent by itself: it waits for Send or Discard. */
 function cut(why) {
-  if (!s.rec) return; from = null; s.rec = null; s.up = s.left = 0; s.spoke = Date.now(); if (!s.ready) { s.press = null; return paint(); }
-  out.keep(rec.cut(why)); update(); aloud();
+  if (!s.rec) return; const was = s.rec; from = null; s.rec = null; level(); s.spoke = Date.now(); if (!s.ready) { s.press = null; return paint(); }
+  const r = was === 'live' ? talking.broken(why) : rec.cut(why); if (was === 'live') tell(ENDS[why]); if (r) out.keep(r); update(); aloud();
 }
 function sent() { s.mine++; s.away = null; s.edit = false; }
 function run(text) { quiet(); sent(); out.write(text); if (s.screen !== 'main') go('main'); else update(); }
@@ -303,6 +327,8 @@ const began = x => s.starting = s.starting.filter(y => y !== x);
 /** Lets go of what the Mac has taken over. One without `sentAt` was sent before this page opened. */
 function settle() {
   if (!s.state) return; const queue = s.state.queue ?? [];
+  // Live also catches coughs and doors. Nothing was said, so there is nothing to say about it.
+  for (const q of queue) if (q.reason === 'silence' && out.find(q.id)?.unsure) s.gone.add(q.id);
   for (const q of queue) if (s.gone.has(q.id)) unqueue(q.id);
   for (const m of [...out.list]) {
     const q = queue.find(q => q.id === m.id); if (q) m.seen = true; if (m.state !== 'sent') continue;
@@ -319,18 +345,21 @@ function remove(x) { const tried = out.find(x.id)?.tried; s.gone.add(x.id); out.
 
 app.addEventListener('pointerdown', e => {
   const b = e.target.closest('.talk'); if (!b || b.disabled || e.button) return;
-  if (s.rec === 'lock') { from = { send: true }; return; }
+  if (s.rec && s.rec !== 'hold') { from = { send: true }; return; }
   if (s.rec) return; b.setPointerCapture(e.pointerId); from = { x: e.clientX, y: e.clientY, at: e.timeStamp, id: e.pointerId }; press('hold');
 });
 app.addEventListener('pointermove', e => {
   if (!from || from.send || e.pointerId !== from.id || s.rec !== 'hold') return;
-  const up = Math.max(0, from.y - e.clientY), side = Math.max(0, from.x - e.clientX); s.up = side > up || up < 6 ? 0 : Math.min(1, up / UP); s.left = side > up && side > 6 ? Math.min(1, side / LEFT) : 0;
-  if (s.up === 1) { s.rec = 'lock'; s.up = 0; buzz(20); } paint();
+  const up = from.y - e.clientY, side = e.clientX - from.x; level();
+  if (-side > SLACK && up < -side / 2) { s.aim = 'cancel'; s.n = Math.min(1, -side / LEFT); s.dx = -s.n * 34; }
+  // Straight up is Record, also from a thumb that leans a little.
+  else if (up >= SLACK) { s.aim = side > up * .2 ? 'live' : 'lock'; s.n = Math.min(1, (up - SLACK) / (UP - SLACK)); s.dx = (s.aim === 'live' ? 24 : -24) * s.n; s.dy = -24 * s.n; }
+  if (s.n === 1 && s.aim !== 'cancel') lock(s.aim); else paint();
 });
 app.addEventListener('pointerup', e => {
   s.pointer = Date.now(); const f = from; if (!f || (!f.send && e.pointerId !== f.id)) return; from = null; rec.wake();
-  if (f.send) return e.target.closest('.talk') && release(true); if (s.rec !== 'hold') return; if (s.left > .75) return release(false);
-  if (e.timeStamp - f.at < 300) { s.rec = 'lock'; s.up = s.left = 0; return paint(); }
+  if (f.send) return e.target.closest('.talk') && release(true); if (s.rec !== 'hold') return; if (s.aim === 'cancel' && s.n > .75) return release(false);
+  if (e.timeStamp - f.at < 300) return lock('lock');
   if (!s.ready) { s.late = true; return; } release(true);
 });
 // iPhone forgets between visits that it may speak by itself.
@@ -362,11 +391,11 @@ function aloud() {
 }
 
 /* What the Mac says */
-const link = new Link(take, why => { const was = s.off; s.off = true; s.why = why; if (s.screen === 'loading') enter(); else if (!was || s.screen === 'main') update(); });
+const link = new Link(take, why => { const was = s.off; s.off = true; s.why = why; talking.lose(); if (s.screen === 'loading') enter(); else if (!was || s.screen === 'main') update(); });
 function take(state) {
   const old = s.state, first = !old, back = s.off; s.state = state; s.off = false;
   if (newer(state.version)) return;
-  if (old) follow(old, state); settle();
+  if (old) follow(old, state); settle(); if (back) talking.hurry(); if (state.locked && talking.on) over('locked');
   if (first) rec.warm()?.catch(() => {}); if (out.paused && !s.stopping) out.paused = false; if (back || first || (old.queue?.length ?? 0) > (state.queue?.length ?? 0)) out.hurry();
   // One that was put aside for another command has words too, but no result.
   const t = last(), done = thread().turns.findLast(x => x.dive != null && (x.ok != null || !state.running));
@@ -405,7 +434,7 @@ let looking, shooting;
 /** Each picture costs the Mac one, so none is asked for that nobody would see. */
 async function look() {
   clearTimeout(looking); shooting?.abort(); shooting = null; if (document.hidden || s.screen !== 'main' || prefs.hide) return; let wait = s.state?.running ? 1500 : 3000;
-  if (!s.off && s.state && !s.rec && !app.classList.contains('typing')) {
+  if (!s.off && s.state && (!s.rec || s.rec === 'live') && !app.classList.contains('typing')) {
     const mine = shooting = new AbortController(), px = zoom.pixels, sharp = px > 1280;
     try {
       const blob = await api('/api/screen.jpg' + (sharp ? '?max=' + px : ''), { as: 'blob', wait: sharp ? 20000 : 10000, abort: mine }), img = new Image(); if (mine !== shooting || prefs.hide) return;
@@ -419,7 +448,8 @@ async function look() {
 
 /* Moving between screens. Back on the phone does the same as Back on the screen. */
 function show(screen) {
-  if (s.rec && s.screen !== screen) cut('left');
+  // Live goes on in the other place that has the button.
+  if (s.rec && s.screen !== screen && !(s.rec === 'live' && ['main', 'live'].includes(screen))) cut('left');
   if (s.screen === 'live' && screen !== 'live') { s.live?.screen?.close(); s.live = null; } if (s.screen === 'install' && ios && location.hash) history.replaceState(history.state, '', '/');
   app.querySelector('dialog')?.close(); zoom.reset(); const moved = s.screen !== screen, first = s.screen === 'loading'; s.screen = screen; s.edit = s.tidy = false; if (screen !== 'main') quiet();
   build(screens[screen](), CLASS[screen]); screen === 'live' ? openLive() : update(); load[screen]?.();
@@ -557,6 +587,7 @@ const handlers = {
   },
   askalerts: () => native.askNotifications(), askback: () => native.askBackground(), phonesettings: () => native.openSettings(),
   mic: async () => { try { await rec.open(); rec.close(); go('main'); toast('The microphone is ready.'); } catch (e) { rec.close(); s.mic = e.name; update(); if (!native) toast('Still blocked. Follow the steps, then try again.'); } },
+  mode: to => lock(to),
   stop: async () => {
     // Whatever was said before Stop must not reach the Mac after it.
     quiet(); s.unread = null; const mine = out.ready; out.paused = s.stopping = true;
@@ -661,11 +692,16 @@ visualViewport.addEventListener('resize', measure); visualViewport.addEventListe
 document.addEventListener('focusin', measure); document.addEventListener('focusout', () => setTimeout(measure, 60));
 
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { cut('left'); rec.leave(); quiet(); s.unread = null; return; }
+  if (document.hidden) {
+    quiet(); s.unread = null;
+    // A browser may let Live go on. The Android app gets no sound while it is hidden.
+    if (s.rec === 'live' && s.ready && !native) return void rec.save(); cut('left'); rec.leave(); return;
+  }
+  if (talking.on) setTimeout(() => { if (talking.on && rec.missed > 1.5) cut('left'); }, 500); if (s.told) { toast(s.told); s.told = null; }
   s.fresh = true; link.kick(); out.hurry(); look(); if (s.live?.kind === 'lost') handlers.again();
 });
 addEventListener('pagehide', () => cut('left'));
-addEventListener('online', () => { link.kick(); out.hurry(true); }); addEventListener('offline', () => link.kick());
+addEventListener('online', () => { link.kick(); out.hurry(true); talking.hurry(); }); addEventListener('offline', () => link.kick());
 addEventListener('beforeinstallprompt', e => { e.preventDefault(); s.prompt = e; });
 addEventListener('appinstalled', () => setPref('setup', true));
 window.diveAppChanged = () => { if (s.screen === 'mic') handlers.mic(); else update(); };

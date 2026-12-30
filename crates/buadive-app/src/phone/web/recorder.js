@@ -1,5 +1,6 @@
 // Records speech, and keeps every message on the phone until the Mac has it or it is thrown away.
 import { ApiError } from '/assets/net.js';
+import { Voice } from '/assets/talk.js';
 export const LIMIT = 120;
 const RATE = 16000, SHORTEST = .4;
 /** Seconds after letting go that still count, and seconds before pressing that do. */
@@ -21,8 +22,9 @@ async function store(work) {
   } catch (e) { console.warn('Could not store the message', e); }
 }
 const pieces = id => IDBKeyRange.bound([id, 0], [id, Infinity]);
-const about = ({ id, at, since, state, why, error, text, rate, secs }) => ({ id, at, since, state, why, error, text, rate, secs });
-const length = r => r.parts.reduce((n, p) => n + p.length, 0) / r.rate;
+const about = ({ id, at, since, state, why, error, text, rate, secs, unsure }) => ({ id, at, since, state, why, error, text, rate, secs, unsure });
+const samples = parts => parts.reduce((n, p) => n + p.length, 0), length = r => samples(r.parts) / r.rate;
+const piece = (parts, from, to) => { let at = 0; return parts.flatMap(p => { const a = Math.max(0, from - at), b = Math.min(p.length, to - at); at += p.length; return b > a ? [p.slice(a, b)] : []; }); };
 const mark = (m, state = m.state) => { m.state = state; if (!m.gone) return store(all => all.put(about(m))); };
 const forget = m => { m.gone = true; return store((all, parts) => { all.delete(m.id); parts.delete(pieces(m.id)); }); };
 const load = async m => m.parts ?? await store((_, parts) => parts.getAll(pieces(m.id))) ?? [];
@@ -79,12 +81,14 @@ export class Outbox {
     clearTimeout(this.again); const m = this.ready[0]; if (!m || this.now || this.paused) return;
     const abort = new AbortController(), mine = this.now = { m, abort }; let wait = 0;
     try {
-      await m.whole; const old = this.ready.filter(x => Date.now() - x.since > STALE); let sound = null;
-      if (m.text === undefined && !old.includes(m)) try { sound = await pcm(m); } catch (e) { console.warn(e); throw new ApiError('This phone could not prepare it.', 400); }
+      await m.whole; const old = this.ready.filter(x => Date.now() - x.since > STALE), { take } = m; let sound = null, taken = false;
+      // The Mac may have heard it already. Only the first try counts on that.
+      if (take && !old.includes(m) && this.list.includes(m) && !this.paused) { m.take = null; mine.sent = m.tried = m.taking = true; try { taken = await take(abort); } finally { m.taking = false; } }
+      if (m.text === undefined && !taken && !old.includes(m)) try { sound = await pcm(m); } catch (e) { console.warn(e); throw new ApiError('This phone could not prepare it.', 400); }
       if (old.includes(m)) this.fail(old, "Your Mac couldn't be reached for a while.");
-      else if (m.text === undefined && !sound) this.fail([m], null, 'silence');
-      else if (this.list.includes(m) && !this.paused) {
-        mine.sent = m.tried = true; await this.send(m, sound, abort); this.tries = 0; this.renew(); m.full = m.stuck = false; m.sentAt = Date.now();
+      else if (m.text === undefined && !taken && !sound) m.unsure ? this.drop(m.id) : this.fail([m], null, 'silence');
+      else if (taken || this.list.includes(m) && !this.paused) {
+        if (!taken) { mine.sent = m.tried = true; await this.send(m, sound, abort); } this.tries = 0; this.renew(); m.full = m.stuck = false; m.sentAt = Date.now();
         // The Mac may still fail to write it down, so the sound stays until it has.
         if (this.list.includes(m)) if (m.text === undefined) mark(m, 'sent'); else { m.state = 'sent'; forget(m); }
       }
@@ -103,8 +107,11 @@ export class Outbox {
 
 export class Recorder {
   /** `oncut(why)` is told when the phone takes the microphone away. */
-  constructor(oncut) { this.oncut = oncut; this.heard = []; this.before = []; }
+  constructor(oncut) { this.oncut = oncut; this.heard = []; this.before = []; this.at = this.begun = 0; this.voice = new Voice(); }
   get secs() { return this.now ? length(this.now) : 0; }
+  /** Since `start`, also when what was said first is a message of its own by now. */
+  get total() { return this.now ? (this.at - this.begun) / this.now.rate : 0; }
+  get rate() { return this.sound.sampleRate; }
   level() {
     if (!this.meter || !this.now) return 0;
     this.meter.getFloatTimeDomainData(this.wave); let sum = 0; for (const v of this.wave) sum += v * v;
@@ -119,7 +126,7 @@ export class Recorder {
     if (!this.mic) {
       const mic = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false, noiseSuppression: true, autoGainControl: true } });
       const track = mic.getAudioTracks()[0]; let quiet;
-      track.onended = () => this.lost(); track.onmute = () => quiet = setTimeout(() => this.mic === mic && this.lost(), 1500); track.onunmute = () => clearTimeout(quiet);
+      track.onended = () => this.lost(); this.muted = false; track.onmute = () => { this.muted = true; quiet = setTimeout(() => this.mic === mic && this.lost(), 1500); }; track.onunmute = () => { this.muted = false; clearTimeout(quiet); };
       this.sound.onstatechange = () => { if (this.sound?.state === 'interrupted') this.lost(); };
       await loaded;
       this.from = this.sound.createMediaStreamSource(mic); this.meter = new AnalyserNode(this.sound, { fftSize: 1024 }); this.wave = new Float32Array(1024);
@@ -134,20 +141,37 @@ export class Recorder {
   }
   /** Begins right away, with the moment before: people often speak as they press. `open` comes first. */
   start() {
-    clearTimeout(this.closing); this.eased = 0; this.stored = 0; this.now = { id: crypto.randomUUID(), rate: this.sound.sampleRate, at: now(), parts: this.before }; this.before = [];
+    clearTimeout(this.closing); this.eased = 0; this.stored = 0; this.now = { id: crypto.randomUUID(), rate: this.rate, at: now(), parts: this.before, first: 0, from: this.begun = this.at - samples(this.before) }; this.before = [];
+    this.voice.since(this.begun); this.voice.heard = 0; this.clock = Date.now();
     mark(this.now, 'live');
   }
   /** iPhone may keep sound off until the finger is lifted. */
   wake() { this.sound?.resume(); }
   take(part) {
-    const r = this.now;
+    const r = this.now; this.at += part.length; this.voice.add(part, this.at, this.rate);
     if (!r) { this.before.push(part); let n = this.before.reduce((n, p) => n + p.length, 0); while (n - this.before[0].length > LEAD * this.sound.sampleRate) n -= this.before.shift().length; return; }
     r.parts.push(part); let n = 0; for (let i = this.stored; i < r.parts.length; i++) n += r.parts[i].length;
-    if (n >= r.rate) this.save();
+    if (n >= r.rate) this.save(); this.onpart?.(part);
   }
+  /** Seconds that passed without a sound arriving, as when the phone stops a hidden page. */
+  get missed() { return this.now ? (Date.now() - this.clock) / 1000 - this.total : 0; }
+  /** Makes the sound from `from` up to `to` a message of its own. What came after it goes on being recorded. */
+  split(from, to) {
+    const r = this.now, all = r.parts, end = r.from + samples(all), n = this.now = { id: crypto.randomUUID(), rate: r.rate, state: 'live', parts: piece(all, to - r.from, end - r.from), first: 0, from: to };
+    r.parts = piece(all, from - r.from, to - r.from); r.secs = length(r); r.at = now(); n.at = now(); r.state = 'ready'; r.since = Date.now(); this.stored = n.parts.length; this.voice.since(to);
+    // All at once, so that a page closed right now leaves no word out and none twice.
+    store((every, parts) => { parts.delete(pieces(r.id)); for (const m of [r, n]) { m.parts.forEach((p, i) => parts.put(p, [m.id, i])); every.put(about(m)); } }).then(done => { if (done === undefined) r.unstored = n.unstored = true; else r.parts = null; });
+    return r;
+  }
+  /** Forgets what is older than `from`, give or take one part. */
+  trim(from) {
+    const r = this.now, { first } = r; while (r.parts.length > 1 && r.from + r.parts[0].length <= from) { r.from += r.parts.shift().length; r.first++; this.stored = Math.max(0, this.stored - 1); }
+    if (r.first > first) store((_, parts) => parts.delete(IDBKeyRange.bound([r.id, first], [r.id, r.first], false, true)));
+  }
+  drop(r) { forget(r); }
   save() {
-    const r = this.now, from = this.stored; this.stored = r.parts.length;
-    const fresh = r.parts.slice(from); if (r.gone) return Promise.resolve();
+    const r = this.now, from = r.first + this.stored, fresh = r.parts.slice(this.stored); this.stored = r.parts.length;
+    if (r.gone) return Promise.resolve();
     return store((_, parts) => fresh.forEach((p, i) => parts.put(p, [r.id, from + i]))).then(done => { if (done === undefined) r.unstored = true; });
   }
   /** Hands the recording over at once. `whole` settles when its last word is in, or right as the next recording begins, so each sound is in exactly one of them. */
@@ -160,7 +184,7 @@ export class Recorder {
     whole.finally(() => { if (this.ending === whole) this.ending = null; }); return { r, whole };
   }
   end(r) {
-    r.secs = length(r); this.save().then(() => { if (!r.unstored) r.parts = null; }); mark(r); this.now = null; this.rest();
+    r.secs = length(r); r.length = samples(r.parts); this.save().then(() => { if (!r.unstored) r.parts = null; }); mark(r); this.now = null; this.rest();
   }
   /** Stops in the middle. */
   cut(why) { const r = this.now; r.state = 'cut'; r.why = why; this.end(r); return r; }

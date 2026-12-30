@@ -16,6 +16,8 @@ export class Mock {
   reset() {
     /** How long writing down, the step from the queue to the conversation, and a task take. */
     this.hearing = 60; this.gap = 0; this.lag = 0; this.work = 300; this.taken = new Set(); clearTimeout(this.finishing);
+    /** Live: whether it is offered, says where pauses are, answers `take` (or with `{ status, error }`), how late it answers, and what it has understood after a number of seconds. */
+    this.live = { open: true, pauses: true, answer: true, late: 0, words: null, takes: [], lines: [] };
     this.paired = true; this.why = 'unpaired'; this.faults = {}; this.log = []; this.pairing = { code: 'good', number: '47', state: 'waiting' }; this.down = this.hang = false; this.sockets_down = false; this.auto = true;
     this.heard = 'Open Chrome'; this.reply = 'Chrome is open.'; this.clipboard = 'From the Mac'; this.saved = ['Open my calendar', 'Mute the sound', 'Show my downloads', 'Close all Finder windows'];
     this.models = [['cohere', 'Cohere Transcribe 2 Nano', '14 languages. Fast.', 300, true], ['whisper', 'Whisper v3', 'English. Slower, hears the whole sentence.', 1500, true], ['gigaam', 'GigaAM v4', 'Russian and English.', 220, false]].map(([id, label, about, mb, installed]) => ({ id, label, about, mb, installed, active: id === 'cohere' }));
@@ -31,11 +33,13 @@ export class Mock {
   set(change) { Object.assign(this.state, change); this.tell(); }
   tell() { const news = JSON.stringify(this.state), send = () => { for (const s of this.sockets) frame(s, news); }; this.lag ? setTimeout(send, this.lag) : send(); }
   ping() { for (const s of this.sockets) frame(s, '{"ping":1}'); }
-  cutSockets() { for (const s of this.sockets) s.destroy(); this.sockets.clear(); }
+  cutSockets() { this.cutLive(); for (const s of this.sockets) s.destroy(); this.sockets.clear(); }
   /** The Mac is gone: open lines break and new ones are refused. */
   off() { this.down = true; this.cutSockets(); this.server.closeAllConnections(); } on() { this.down = false; }
   /** The Mac fell asleep: nothing breaks, nothing answers. */
   sleep() { this.hang = true; this.cutSockets(); }
+  /** Ends every Live connection, as a lost network does, or with a code. */
+  cutLive(code) { for (const l of this.live.lines.splice(0)) code ? l.socket.end(Buffer.from([0x88, 2, code >> 8, code & 255])) : l.socket.destroy(); }
   remove() { this.paired = false; this.why = 'removed'; this.cutSockets(); }
   calls(p) { return this.log.filter(x => x.path === p); }
   /** One command after another: the first that waits runs once nothing else does. */
@@ -61,9 +65,35 @@ export class Mock {
   finish(text = this.reply) { clearTimeout(this.finishing); const turns = this.state.thread.turns; turns[turns.length - 1] = { ...turns.at(-1), dive: text, ok: true }; this.set({ running: false, activity: 'Ready', detail: null, approval: null }); this.next(); }
 
   upgrade(q, socket) {
-    socket.on('error', () => {}); if (this.hang) return; if (this.down || this.sockets_down || !this.paired || q.url !== '/api/events' || new URL(q.headers.origin ?? 'x:').host !== q.headers.host) return socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+    const live = q.url === '/api/live'; socket.on('error', () => {}); if (this.hang) return; if (this.down || this.sockets_down || !this.paired || q.url !== '/api/events' && !(live && this.live.open) || new URL(q.headers.origin ?? 'x:').host !== q.headers.host) return socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
     const key = createHash('sha1').update(q.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
-    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${key}\r\n\r\n`); this.sockets.add(socket); socket.on('close', () => this.sockets.delete(socket)); socket.on('data', d => { if ((d[0] & 15) === 8) socket.end(Buffer.from([0x88, 0])); }); frame(socket, JSON.stringify(this.state));
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${key}\r\n\r\n`); if (live) return this.listen_along(socket); this.sockets.add(socket); socket.on('close', () => this.sockets.delete(socket)); socket.on('data', d => { if ((d[0] & 15) === 8) socket.end(Buffer.from([0x88, 0])); }); frame(socket, JSON.stringify(this.state));
+  }
+  /** `/api/live`. A pause is .6 s in which the sound hardly changes. */
+  listen_along(socket) {
+    const l = { socket, sound: Buffer.alloc(0), from: 0, voiced: 0, last: 0, looked: 0, told: '' }, tell = what => { const send = () => socket.destroyed || frame(socket, JSON.stringify(what)); this.live.late ? setTimeout(send, this.live.late) : send(); };
+    if (this.state.locked) return socket.end(Buffer.from([0x88, 2, 4004 >> 8, 4004 & 255])); this.live.lines.push(l); this.live.last = l; let kept = Buffer.alloc(0);
+    socket.on('data', d => {
+      kept = Buffer.concat([kept, d]);
+      for (;;) {
+        if (kept.length < 2) return; let n = kept[1] & 127, at = 2; if (n === 126) { if (kept.length < 4) return; n = kept.readUInt16BE(2); at = 4; } else if (n === 127) { if (kept.length < 10) return; n = Number(kept.readBigUInt64BE(2)); at = 10; }
+        if (kept.length < at + 4 + n) return; const mask = kept.subarray(at, at + 4), body = Buffer.from(kept.subarray(at + 4, at + 4 + n)), kind = kept[0] & 15; for (let i = 0; i < n; i++) body[i] ^= mask[i & 3]; kept = kept.subarray(at + 4 + n);
+        if (kind === 8) return socket.end(Buffer.from([0x88, 0])); if (kind === 2) this.hears(l, body, tell); if (kind === 1) this.takes(l, JSON.parse(body), tell);
+      }
+    });
+  }
+  hears(l, body, tell) {
+    const number = body.readUInt32BE(0); if (number !== l.sound.length / 2) { this.live.gap = [number, l.sound.length / 2]; return l.socket.end(Buffer.from([0x88, 2, 1008 >> 8, 1008 & 255])); }
+    l.sound = Buffer.concat([l.sound, body.subarray(4)]);
+    for (; (l.looked + 320) * 2 <= l.sound.length; l.looked += 320) {
+      let low = 1e9, high = -1e9; for (let i = 0; i < 320; i++) { const v = l.sound.readInt16LE((l.looked + i) * 2); low = Math.min(low, v); high = Math.max(high, v); } if (high - low > 2000) { l.voiced++; l.last = l.looked + 320; }
+      if (this.live.pauses && l.voiced > 5 && l.looked + 320 - l.last >= 9600) { tell({ t: 'pause', at: l.from = l.last + 4800 }); l.voiced = 0; l.told = ''; }
+    }
+    const text = l.voiced > 5 && this.live.words?.(l.voiced / 50, l); if (text && text !== l.told) tell({ t: 'words', from: l.from, text: l.told = text });
+  }
+  takes(l, { t, id, from, to }, tell) {
+    this.live.takes.push({ t, id, from, to, line: l }); if (!this.live.answer) return; const no = this.live.answer.status ? this.live.answer : this.state.locked ? { status: 423, error: 'Your Mac is locked. Unlock it, then ask again.' } : this.full(id) ? { status: 429, error: '50 messages are already waiting.' } : from >= to || to * 2 > l.sound.length ? { status: 410, error: 'Your Mac no longer has this part.' } : null;
+    if (no) return tell({ t: 'refused', id, ...no }); const body = l.sound.subarray(from * 2, to * 2); if (!this.taken.has(id)) { this.log.push({ path: 'take', id, body }); this.take({ id, you: null, state: 'hearing' }); this.write(id, body); } tell({ t: 'taken', id });
   }
   async answer(q, r) {
     const url = new URL(q.url, 'http://x'), p = url.pathname, parts = []; if (this.down) return q.socket.destroy(); if (this.hang) return;
