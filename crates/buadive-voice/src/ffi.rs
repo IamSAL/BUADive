@@ -329,6 +329,13 @@ impl MoonshineWindowedStream {
     }
 }
 
+/// What Whisper writes for breaths and background noise. None of these is a command.
+fn is_whisper_noise(text: &str) -> bool {
+    let words = text.to_lowercase().replace(|c: char| !c.is_alphanumeric() && c != ' ', "");
+    matches!(words.trim(), "thank you" | "thank you very much" | "thank you so much" | "thanks" | "thanks for watching"
+        | "thank you for watching" | "you" | "bye" | "bye bye" | "byebye" | "blankaudio" | "silence" | "music")
+}
+
 fn join_clauses(left: &str, right: &str) -> String {
     let l = left.trim();
     let r = right.trim();
@@ -564,7 +571,8 @@ impl TranscribeEngine {
             if ptr.is_null() {
                 return Ok(String::new());
             }
-            Ok(CStr::from_ptr(ptr).to_string_lossy().trim().to_string())
+            let text = CStr::from_ptr(ptr).to_string_lossy().trim().to_string();
+            Ok(if self.waits_for_sentence() && is_whisper_noise(&text) { String::new() } else { text })
         }
     }
 
@@ -884,6 +892,16 @@ mod tests {
         assert_eq!(qwen.language(), None, "a fixed language makes it translate");
         assert_eq!(qwen.first_decode_len(), 16_000);
         assert_eq!(qwen.max_window_len(), 128_000);
+    }
+
+    #[test]
+    fn whisper_noise_is_not_a_command() {
+        for text in ["Thank you.", " Thanks for watching!", "you", "[BLANK_AUDIO]", "Bye-bye."] {
+            assert!(is_whisper_noise(text), "{text}");
+        }
+        for text in ["Stop.", "Yes.", "Write thank you to Arfin", "Close the music"] {
+            assert!(!is_whisper_noise(text), "{text}");
+        }
     }
 
     #[test]
