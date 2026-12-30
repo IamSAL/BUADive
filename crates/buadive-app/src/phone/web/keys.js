@@ -2,9 +2,10 @@ import Keyboard from './novnc/core/input/keyboard.js';
 import KeyTable from './novnc/core/input/keysym.js';
 
 const MODS = [['⌘', 'Cmd'], ['⌥', 'Option'], ['⌃', 'Ctrl'], ['⇧', 'Shift']];
+const TYPED = [['Space'], ['↩', 'Return']];
 const MOVES = [['Esc'], ['Tab'], ['←', 'Left'], ['↓', 'Down'], ['↑', 'Up'], ['→', 'Right'], ['⌫', 'Delete']];
 const SHORTCUTS = [['Switch app', '⌘ Tab'], ['Spotlight', '⌘ Space'], ['Copy', '⌘ C'], ['Paste', '⌘ V'], ['Close window', '⌘ W'], ['Screenshot', '⇧ ⌘ 5']];
-const MORE = [['F1', 'F2', 'F3', 'F4', 'F5', 'F6'], ['F7', 'F8', 'F9', 'F10', 'F11', 'F12'], ['Home', 'End', 'Page Up', 'Page Down'], ['Forward Delete', 'Space', 'Return']];
+const MORE = [['F1', 'F2', 'F3', 'F4', 'F5', 'F6'], ['F7', 'F8', 'F9', 'F10', 'F11', 'F12'], ['Home', 'End', 'Page Up', 'Page Down'], ['Forward Delete']];
 
 // macOS Screen Sharing takes Super and Alt as Command and Meta as Option. It ignores Mode_switch
 // and ISO_Level3_Shift, which noVNC and TigerVNC send for a Mac or iPhone keyboard's Option.
@@ -20,12 +21,15 @@ const NAMED = {
   'Forward Delete': KeyTable.XK_Delete, Space: KeyTable.XK_space, Return: KeyTable.XK_Return,
 };
 for (let i = 1; i <= 12; i++) NAMED['F' + i] = KeyTable.XK_F1 + i - 1;
+const NAME_OF = new Map([...Object.entries(NAMED).map(([name, keysym]) => [keysym, name]), [KeyTable.XK_KP_Enter, 'Return']]);
 
 // Without Command, macOS drops a held Option or Shift from a character and uses only what that
 // character itself needs. So Option-X has to be sent as the character it types on a US keyboard.
 const pairs = (from, to) => new Map([...from].map((c, i) => [c, [...to][i]]));
 const OPTION = pairs("abcdfghjklmopqrstvwxyz123457890-=[]\\;',./", 'å∫ç∂ƒ©˙∆˚¬µøπœ®ß†√∑≈¥Ω¡™£¢∞¶•ªº–≠“‘«…æ≤≥÷');
 const SHIFT = pairs("1234567890-=[]\\;',./`", '!@#$%^&*()_+{}|:"<>?~');
+
+const UNSHIFT = new Map([...SHIFT].map(([plain, shifted]) => [shifted, plain]));
 
 const DOUBLE_TAP = 400;
 // Something to delete, so a phone keyboard reports every backspace. Line breaks also keep it from
@@ -55,12 +59,13 @@ const clusters = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const strokes = text => [...clusters.segment(text)].flatMap(({ segment }) => /[\u0900-\u0dff]/.test(segment) ? [...segment] : segment);
 
 export class Keys {
-  /// `host` gets focus for a hardware keyboard. `send(keysym, down)` and `sent(label)` belong to the live screen.
-  constructor(host, send, sent) {
-    Object.assign(this, { host, send, sent });
+  /// `host` gets focus for a hardware keyboard. The rest belongs to the live screen: `send(key, down)` with a
+  /// keysym, or a name from the rows once `setNamed`, `write(text)` for names only, and `sent(label)`.
+  constructor(host, { send, write, sent }) {
+    Object.assign(this, { host, send, write, sent });
     this.sticky = new Map();
     this.down = new Map();
-    this.swapped = this.more = this.open = false;
+    this.named = this.swapped = this.more = this.open = false;
 
     this.input = document.createElement('textarea');
     this.input.className = 'vnc-input';
@@ -139,7 +144,13 @@ export class Keys {
       r.append(...buttons);
       return r;
     };
-    this.modButtons = new Map(MODS.map(([glyph, name]) => [glyph, button(`${glyph} ${name}`, () => this.tapMod(glyph), name)]));
+    const labelled = (glyph, name, press) => {
+      const b = button(glyph, press, name), small = document.createElement('small');
+      small.textContent = name;
+      b.append(small);
+      return b;
+    };
+    this.modButtons = new Map(MODS.map(([glyph, name]) => [glyph, labelled(glyph, name, () => this.tapMod(glyph))]));
     this.fn = button('Fn', () => {
       this.more = !this.more;
       this.focus();
@@ -147,7 +158,7 @@ export class Keys {
     }, 'Function keys');
     this.extra = row('kb more', MORE.map(keys => row('', keys.map(k => button(k, () => this.press(k))))));
     const panel = row('keyrows', [
-      row('kr', this.modButtons.values()),
+      row('kr', [...this.modButtons.values(), ...TYPED.map(([key, name]) => name ? labelled(key, name, () => this.press(name)) : button(key, () => this.press(key)))]),
       row('kr ar', [...MOVES.map(([k, name]) => button(k, () => this.press(k), name)), this.fn]),
       row('kr sc', SHORTCUTS.map(([name, keys]) => button(name, () => this.press(keys)))),
       this.extra,
@@ -189,7 +200,7 @@ export class Keys {
 
   pressMod(id, glyph) {
     const other = { '⌘': '⌥', '⌥': '⌘' };
-    const keysym = MOD_KEYS[this.swapped ? other[glyph] ?? glyph : glyph];
+    const keysym = this.named ? glyph : MOD_KEYS[this.swapped ? other[glyph] ?? glyph : glyph];
     this.down.set(id, { keysym, glyph });
     this.send(keysym, true);
   }
@@ -217,7 +228,8 @@ export class Keys {
 
   stroke(key, extra = [], quiet = false) {
     this.wrap(mods => {
-      for (const keysym of NAMED[key] ? [NAMED[key]] : keysyms(shaped(key, mods))) {
+      if (this.named && !NAMED[key]) this.character(key, mods);
+      else for (const keysym of this.named ? [key] : NAMED[key] ? [NAMED[key]] : keysyms(shaped(key, mods))) {
         this.send(keysym, true);
         this.send(keysym, false);
       }
@@ -226,6 +238,22 @@ export class Keys {
       const held = MODS.map(([g]) => g).filter(g => mods.has(g) && !extra.includes(g));
       this.sent([...extra, ...held, key.length === 1 ? key.toUpperCase() : key].join(' '));
     }, extra);
+  }
+
+  /// Text goes as it is, whatever the Mac's layout. Only a shortcut needs the key itself.
+  character(char, mods) {
+    const key = this.shortcut(char, mods);
+    if (!key) return this.write(shaped(char, mods));
+    const shift = UNSHIFT.has(char) && !mods.has('⇧');
+    if (shift) this.send('⇧', true);
+    this.send(key, true);
+    this.send(key, false);
+    if (shift) this.send('⇧', false);
+  }
+
+  shortcut(char, mods) {
+    if (!/^[ -~]$/.test(char) || !['⌘', '⌃', '⌥'].some(g => mods.has(g))) return null;
+    return char === ' ' ? 'Space' : UNSHIFT.get(char) ?? char.toLowerCase();
   }
 
   /// A key as the rows name it, alone or after modifiers: `Esc`, `F5`, `⇧ ⌘ 5`.
@@ -243,6 +271,12 @@ export class Keys {
     if (on === this.swapped) return;
     this.release();
     this.swapped = on;
+  }
+
+  setNamed(on) {
+    if (on === this.named) return;
+    this.release();
+    this.named = on;
   }
 
   /// Lets go of every key and switches the modifiers off.
@@ -271,9 +305,10 @@ export class Keys {
     if (glyph) return void (this.down.has(code) || this.pressMod(code, glyph));
     this.clear();
     this.wrap(mods => {
-      if (this.char) keysym = keysyms(shaped(this.char, mods))[0];
-      this.down.set(code, { keysym });
-      this.send(keysym, true);
+      const key = this.named ? this.char ? this.shortcut(this.char, mods) : NAME_OF.get(keysym) : this.char ? keysyms(shaped(this.char, mods))[0] : keysym;
+      if (this.named && !key) return this.char && this.write(shaped(this.char, mods));
+      this.down.set(code, { keysym: key });
+      this.send(key, true);
       if (this.sticky.size) this.lift(code);
     });
   }
@@ -305,7 +340,12 @@ export class Keys {
     }
     for (let i = 0; i < gone; i++) this.stroke('⌫', [], true);
     // macOS types a separate accent as a key of its own.
-    for (const part of strokes(added.replace(/\p{L}[\u0300-\u036f]+/gu, s => s.normalize('NFC')))) this.stroke(part === '\n' ? 'Return' : part === '\t' ? 'Tab' : part, [], true);
+    added = added.replace(/\p{L}[\u0300-\u036f]+/gu, s => s.normalize('NFC'));
+    const plain = this.named && !mods && !this.down.size;
+    for (const part of plain ? added.split(/([\n\t])/).filter(Boolean) : strokes(added)) {
+      const key = { '\n': 'Return', '\t': 'Tab' }[part];
+      if (plain && !key) this.write(part); else this.stroke(key ?? part, [], true);
+    }
     // Changing the field during its own event confuses some keyboards.
     if (mods || added.includes('\n') || now.length < PAD.length / 2) this.stale ??= setTimeout(() => this.clear());
   }
