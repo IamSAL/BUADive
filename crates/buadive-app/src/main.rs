@@ -10,6 +10,7 @@ mod companion;
 mod instance;
 mod mcp;
 mod notch;
+mod phone;
 mod startup;
 
 use anyhow::Result;
@@ -528,6 +529,12 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         open_companion: Arc::clone(&open_companion),
         quit: Arc::clone(&quit),
     });
+    rt.spawn(phone::run(phone::Phone {
+        harness: harness.clone(),
+        voice: voice.clone(),
+        hub: hub.clone(),
+        config: Arc::clone(&cfg),
+    }));
     app_control::spawn(&rt, &hub, voice.clone(), Arc::clone(&cfg), Arc::clone(&open_companion));
     notch::spawn_dynamic_notch(notch_shared)?;
 

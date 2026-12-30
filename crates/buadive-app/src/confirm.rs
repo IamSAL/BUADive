@@ -703,6 +703,13 @@ unsafe extern "system" fn confirm_wnd_proc(
     }
 }
 
+static WAITING: parking_lot::RwLock<Option<String>> = parking_lot::RwLock::new(None);
+
+/// The action the user is being asked about right now.
+pub fn waiting() -> Option<String> {
+    WAITING.read().clone()
+}
+
 /// Shows the sleek dark monotone confirmation popup (without voice/hub context, e.g. MCP/CLI).
 pub fn request_human_confirmation(req: &ConfirmRequest) -> ConfirmOutcome {
     request_human_confirmation_live(req, None, None)
@@ -724,9 +731,11 @@ pub fn request_human_confirmation_live(
     let script = format!(
         "button returned of (display dialog \"{body}\" with title \"BUA Dive — Confirm\" buttons {{\"Bypass all\", \"Deny\", \"Allow\"}} default button \"Allow\" cancel button \"Deny\")"
     );
+    *WAITING.write() = Some(req.action.clone());
     let out = std::process::Command::new("/usr/bin/osascript")
         .args(["-e", &script])
         .output();
+    *WAITING.write() = None;
     match out {
         Ok(o) if o.status.success() => {
             let txt = String::from_utf8_lossy(&o.stdout);

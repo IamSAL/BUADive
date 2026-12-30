@@ -2684,6 +2684,17 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 k,
             ))
             .child(toggle_row(
+                "Phone page",
+                "Talk to BUA Dive from your phone over Tailscale. Only your own Tailscale login can open it.",
+                s.cfg_snapshot.phone_page,
+                "sw-phone-page",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.phone_page = !s.cfg_snapshot.phone_page;
+                    s.commit_config(true);
+                },
+                k,
+            ))
+            .child(toggle_row(
                 "Start with Windows",
                 "Launch quietly in the background (notch + tray) when you sign in to Windows.",
                 s.cfg_snapshot.launch_at_startup,

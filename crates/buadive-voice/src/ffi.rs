@@ -576,6 +576,11 @@ impl TranscribeEngine {
         }
     }
 
+    /// The words in one finished recording.
+    pub fn transcribe(&mut self, samples_16k: &[f32]) -> Result<String> {
+        self.run_oneshot(samples_16k)
+    }
+
     pub fn begin_stream(&mut self) -> Result<()> {
         if self.stream_active {
             self.reset();

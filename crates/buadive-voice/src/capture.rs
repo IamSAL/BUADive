@@ -38,6 +38,7 @@ enum VoiceCmd {
     StartListening,
     StopListening,
     SetDevice(Option<String>),
+    Transcribe(Vec<f32>, mpsc::Sender<Result<String>>),
     Shutdown,
 }
 
@@ -179,6 +180,13 @@ impl VoiceEngine {
     /// Preserve the current listening state when selecting an input device.
     pub fn set_input_device(&self, device_name: Option<String>) {
         let _ = self.tx.send(VoiceCmd::SetDevice(device_name));
+    }
+
+    /// The words in a recording made elsewhere, at 16 kHz.
+    pub fn transcribe(&self, samples_16k: Vec<f32>) -> mpsc::Receiver<Result<String>> {
+        let (tx, rx) = mpsc::channel();
+        let _ = self.tx.send(VoiceCmd::Transcribe(samples_16k, tx));
+        rx
     }
 
     pub fn toggle_listening(&self) -> bool {
@@ -505,6 +513,22 @@ fn run_with_config(
                     listening_flag.store(false, Ordering::SeqCst);
                 }
             }
+            Ok(VoiceCmd::Transcribe(samples, reply)) => {
+                if engine.is_none() && unloaded_for_idle && cfg.enabled {
+                    engine = TranscribeEngine::load(
+                        Path::new(&cfg.transcribe_dll_path),
+                        Path::new(&cfg.stt_model_path),
+                        cfg.n_threads,
+                        cfg.use_vulkan,
+                    ).ok();
+                    unloaded_for_idle = engine.is_none();
+                    ui.write().unloaded_idle = unloaded_for_idle;
+                    idle_since = Instant::now();
+                }
+                let words = engine.as_mut().ok_or_else(|| anyhow!("The speech model isn't ready. Check Settings, Voice."))
+                    .and_then(|stt| stt.transcribe(&samples));
+                let _ = reply.send(words);
+            }
             Ok(VoiceCmd::SetDevice(dev)) => {
                 selected_device = dev;
             }
@@ -714,6 +738,9 @@ fn run_continuous_listening(
                     switch_now = true;
                 }
                 VoiceCmd::StartListening => {}
+                VoiceCmd::Transcribe(samples, reply) => {
+                    let _ = reply.send(stt.transcribe(&samples));
+                }
             }
         }
         if switch_now || !listening_flag.load(Ordering::SeqCst) {

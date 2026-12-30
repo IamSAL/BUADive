@@ -611,6 +611,9 @@ pub struct AppConfig {
     /// Closing the companion window hides it to the system tray and keeps the Dynamic Notch & hotkeys active
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
+    /// Serve a page on this computer for the user's phone, published with `tailscale serve`
+    #[serde(default)]
+    pub phone_page: bool,
     /// Launch BUA Dive quietly in the background (notch + tray) when Windows starts
     #[serde(default)]
     pub launch_at_startup: bool,
@@ -657,6 +660,7 @@ impl Default for AppConfig {
             hide_notch: false,
             answers_on_screen: false,
             close_to_tray: true,
+            phone_page: false,
             launch_at_startup: false,
             excluded_apps: default_excluded_apps(),
             set_of_mark_enabled: true,
