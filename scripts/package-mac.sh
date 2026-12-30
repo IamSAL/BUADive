@@ -1,7 +1,9 @@
 #!/bin/sh
 # Build BUA Dive.app, the zip used by the updater and a disk image.
 # SIGN_IDENTITY="Developer ID Application: …" signs for distribution. NOTARY_PROFILE names a
-# `notarytool store-credentials` profile. Without them the app is signed for this Mac only.
+# `notarytool store-credentials` profile. Without them the app is signed for this Mac only, with the
+# certificate from make-signing-identity.sh when there is one. Run that once, or macOS forgets
+# BUA Dive's permissions with every build.
 set -eu
 cd "$(dirname "$0")/.."
 [ "$(uname -m)" = arm64 ] || { echo "Build on an Apple Silicon Mac" >&2; exit 1; }
@@ -24,11 +26,18 @@ iconutil -c icns "$stage/icon.iconset" -o "$app/Contents/Resources/buadive.icns"
 sed "s/@VERSION@/$version/g" scripts/Info.plist > "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 
-# The hardened runtime is required for notarization. The entitlements allow the microphone and
-# the voice libraries, which are downloaded after installation.
+apk=android/dist/BUA-Dive.apk
+[ ! -f "$apk" ] || cp "$apk" "$app/Contents/Resources/"
+
+# The hardened runtime is required for notarization and keeps other programs from loading code into
+# BUA Dive to use its permissions. The entitlements allow the microphone and the voice libraries,
+# which are downloaded after installation.
 if [ -n "${SIGN_IDENTITY:-}" ]; then
     codesign --force --timestamp --options runtime --entitlements scripts/entitlements.plist --sign "$SIGN_IDENTITY" "$app"
+elif [ -e "${BUADIVE_SIGNING_DIR:-$HOME/Library/Application Support/BUADive-Signing}" ]; then
+    scripts/sign-local.sh "$app"
 else
+    echo "Signing for this build only, so macOS will ask for every permission again. scripts/make-signing-identity.sh prevents that." >&2
     codesign --force --sign - "$app"
 fi
 codesign --verify --strict "$app"
