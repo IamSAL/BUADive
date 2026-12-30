@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
 
 const CODE_LIFE: Duration = Duration::from_secs(5 * 60);
@@ -46,18 +46,36 @@ struct Book {
     removed: Vec<String>,
 }
 
+/// `Instant` stands still while a Mac sleeps and the clock can be set back, so whichever ends first counts.
+#[derive(Clone, Copy)]
+struct Until(Instant, SystemTime);
+
+impl Until {
+    fn after(life: Duration) -> Self {
+        Self(Instant::now() + life, SystemTime::now() + life)
+    }
+
+    fn left(&self) -> Duration {
+        self.0.saturating_duration_since(Instant::now()).min(self.1.duration_since(SystemTime::now()).unwrap_or_default())
+    }
+
+    fn passed(&self) -> bool {
+        self.left().is_zero()
+    }
+}
+
 struct Ask {
     id: String,
     name: String,
     number: u8,
     allowed: Option<bool>,
-    until: Instant,
+    until: Until,
 }
 
 struct Handoff {
     code: String,
     phone: String,
-    until: Instant,
+    until: Until,
 }
 
 #[derive(Default)]
@@ -67,7 +85,7 @@ struct Inner {
     base: Option<String>,
     problem: Option<Problem>,
     looked: Option<Instant>,
-    code: Option<(String, Instant)>,
+    code: Option<(String, Until)>,
     asks: Vec<Ask>,
     handoffs: Vec<Handoff>,
     wrong: HashMap<IpAddr, (u32, Instant)>,
@@ -121,16 +139,16 @@ impl Access {
         let mut s = self.inner.lock();
         let now = Instant::now();
         let looking = s.looked.replace(now).is_some_and(|at| now - at < LOOKING);
-        s.asks.retain(|a| a.until > now);
+        s.asks.retain(|a| !a.until.passed());
         let asking = s.asks.iter().find(|a| a.allowed.is_none())
             .map(|a| Asking { id: a.id.clone(), name: a.name.clone(), number: a.number });
         let base = s.base.clone().filter(|_| asking.is_none());
         let code = base.map(|base| {
-            if !looking || s.code.as_ref().is_none_or(|(_, until)| *until <= now) {
-                s.code = Some((URL_SAFE_NO_PAD.encode(random::<16>()), now + CODE_LIFE));
+            if !looking || s.code.as_ref().is_none_or(|(_, until)| until.passed()) {
+                s.code = Some((URL_SAFE_NO_PAD.encode(random::<16>()), Until::after(CODE_LIFE)));
             }
             let (code, until) = s.code.as_ref().unwrap();
-            Code { url: format!("{base}/#pair={code}"), left: *until - now }
+            Code { url: format!("{base}/#pair={code}"), left: until.left() }
         });
         let devices = s.book.phones.iter()
             .map(|p| Device { id: p.id.clone(), name: p.name.clone(), added: p.added, last_used: p.last_used }).collect();
@@ -138,9 +156,10 @@ impl Access {
     }
 
     pub fn answer(&self, id: &str, allow: bool) {
-        let now = Instant::now();
-        if let Some(ask) = self.inner.lock().asks.iter_mut().find(|a| a.id == id && a.allowed.is_none() && a.until > now) {
+        if let Some(ask) = self.inner.lock().asks.iter_mut().find(|a| a.id == id && a.allowed.is_none() && !a.until.passed()) {
             ask.allowed = Some(allow);
+            // The phone still has to come and hear it.
+            ask.until = Until::after(ASKING_LIFE);
         }
     }
 
@@ -162,7 +181,10 @@ impl Access {
         let extra = s.book.removed.len().saturating_sub(MAX_REMOVED);
         s.book.removed.drain(..extra);
         if let Err(e) = self.save(&mut s) {
-            tracing::error!("Removing a phone was not saved: {e:#}");
+            tracing::error!("Removing a phone was not saved, so every phone has to connect again if Dive restarts now: {e:#}");
+            // The old file would let the removed phone back in.
+            let _ = std::fs::remove_file(&self.file);
+            s.saved_at = 0;
         }
         drop(s);
         self.changed.send_replace(());
@@ -185,12 +207,7 @@ impl Access {
             }
             removed |= s.book.removed.contains(&token);
         }
-        let (error, reason) = if removed {
-            ("This phone was removed in Dive on your Mac. To connect again, scan the code under Settings, Phone.", "removed")
-        } else {
-            ("Scan the code in Dive on your Mac, under Settings, Phone.", "unpaired")
-        };
-        Err(Reply::json("401 Unauthorized", json!({ "error": error, "reason": reason })).into())
+        Err(refused(removed))
     }
 
     /// Returns once this phone is no longer allowed in.
@@ -214,7 +231,7 @@ impl Access {
             return Reply::error("429 Too Many Requests", "Too many wrong codes. Wait a minute, then scan again.").into();
         }
 
-        s.handoffs.retain(|h| h.until > now);
+        s.handoffs.retain(|h| !h.until.passed());
         if let Some(at) = s.handoffs.iter().position(|h| h.code == code) {
             let phone = s.handoffs.remove(at).phone;
             return match self.admit(&mut s, |book, token| {
@@ -229,7 +246,7 @@ impl Access {
         }
 
         let watched = s.looked.is_some_and(|at| now - at < LOOKING);
-        if s.code.take_if(|(right, until)| right == code && *until > now && watched).is_none() {
+        if s.code.take_if(|(right, until)| right == code && !until.passed() && watched).is_none() {
             s.wrong.entry(from).or_insert((0, now)).0 += 1;
             return Reply::json("410 Gone", json!({
                 "error": "This code has expired. Scan the new one in Dive on your Mac, under Settings, Phone.", "reason": "expired",
@@ -241,7 +258,7 @@ impl Access {
             // Rejecting the uneven tail keeps every number equally likely.
             number: loop { let [n] = random(); if n < 180 { break 10 + n % 90; } },
             allowed: None,
-            until: now + ASKING_LIFE,
+            until: Until::after(ASKING_LIFE),
         };
         let reply = Reply::json("200 OK", json!({ "id": ask.id, "number": ask.number, "state": "waiting" }));
         s.asks.push(ask);
@@ -251,9 +268,8 @@ impl Access {
     /// `GET /api/pair/{id}`
     pub fn poll(&self, id: &str) -> Answer {
         let state = |state| Reply::json("200 OK", json!({ "state": state }));
-        let now = Instant::now();
         let mut s = self.inner.lock();
-        s.asks.retain(|a| a.until > now);
+        s.asks.retain(|a| !a.until.passed());
         let Some(at) = s.asks.iter().position(|a| a.id == id) else { return state("expired").into() };
         match s.asks[at].allowed {
             None => state("waiting").into(),
@@ -277,7 +293,7 @@ impl Access {
         let code = URL_SAFE_NO_PAD.encode(random::<16>());
         let mut s = self.inner.lock();
         s.handoffs.retain(|h| h.phone != visitor.id);
-        s.handoffs.push(Handoff { code: code.clone(), phone: visitor.id.clone(), until: Instant::now() + HANDOFF_LIFE });
+        s.handoffs.push(Handoff { code: code.clone(), phone: visitor.id.clone(), until: Until::after(HANDOFF_LIFE) });
         code
     }
 
@@ -302,16 +318,34 @@ impl Access {
     #[cfg(test)]
     pub fn age(&self, by: Duration) {
         let mut s = self.inner.lock();
-        if let Some((_, until)) = &mut s.code { *until -= by; }
-        for ask in &mut s.asks { ask.until -= by; }
-        for handoff in &mut s.handoffs { handoff.until -= by; }
+        if let Some((_, until)) = &mut s.code { until.0 -= by; }
+        for ask in &mut s.asks { ask.until.0 -= by; }
+        for handoff in &mut s.handoffs { handoff.until.0 -= by; }
         for (_, since) in s.wrong.values_mut() { *since -= by; }
+    }
+
+    /// Only the clock goes on.
+    #[cfg(test)]
+    pub fn sleep(&self, by: Duration) {
+        let mut s = self.inner.lock();
+        if let Some((_, until)) = &mut s.code { until.1 -= by; }
+        for ask in &mut s.asks { ask.until.1 -= by; }
+        for handoff in &mut s.handoffs { handoff.until.1 -= by; }
     }
 
     #[cfg(test)]
     pub fn look_away(&self) {
         self.inner.lock().looked = None;
     }
+}
+
+pub(super) fn refused(removed: bool) -> Answer {
+    let (error, reason) = if removed {
+        ("This phone was removed in Dive on your Mac. To connect again, scan the code under Settings, Phone.", "removed")
+    } else {
+        ("Scan the code in Dive on your Mac, under Settings, Phone.", "unpaired")
+    };
+    Reply::json("401 Unauthorized", json!({ "error": error, "reason": reason })).into()
 }
 
 pub(super) fn cookie(token: &str, seconds: u32) -> String {

@@ -29,6 +29,11 @@ impl App for Fake {
     async fn respond(&self, request: Request) -> Option<Reply> {
         match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/api/state") => Some(Reply::json("200 OK", self.state())),
+            ("POST", "/api/text") => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                *self.says.lock() = "ran".into();
+                Some(Reply::json("200 OK", json!({})))
+            }
             ("POST", "/api/voice") => Some(Reply::json("200 OK", json!({ "query": request.query, "bytes": request.body.len() }))),
             _ => None,
         }
@@ -74,7 +79,7 @@ impl Mac {
         std::fs::write(dir.join("serve"), "{}").unwrap();
         std::fs::write(dir.join("served"), served(HOST, port).to_string()).unwrap();
         let program = dir.join("tailscale");
-        std::fs::write(&program, "#!/bin/sh\ncd \"$(dirname \"$0\")\"\ncase \"$*\" in\n'status --json') cat status;;\n\
+        std::fs::write(&program, "#!/bin/sh\n[ \"$TAILSCALE_BE_CLI\" = true ] || exit 1\ncd \"$(dirname \"$0\")\"\ncase \"$*\" in\n'status --json') cat status;;\n\
             'serve status --json') cat serve;;\n*) echo \"$*\" >> calls; [ -f broken ] && exit 1; cp served serve;;\nesac\n").unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
         let config = AppConfig { phone_page: true, phone_mode: mode, phone_wifi_network: Some("home".into()), ..Default::default() };
@@ -308,6 +313,92 @@ async fn an_app_joins_its_phone_and_leaves_with_it() {
     assert!(left.head.contains("Set-Cookie: dive=; ") && left.head.contains("Max-Age=0"));
     assert_eq!(mac.call("GET", "/api/state", &browser, b"").await.json()["reason"], "unpaired");
     assert_eq!(mac.call("GET", "/api/state", &app, b"").await.json()["reason"], "removed");
+}
+
+#[tokio::test]
+async fn a_removed_phone_cannot_finish_what_it_started() {
+    let mac = Mac::new(PhoneMode::Tailscale);
+    let head = |cookie: &str, path: &str| format!("POST {path} HTTP/1.1\r\nHost: {HOST}\r\nTailscale-User-Login: {LOGIN}\r\nX-Dive: 1\r\n\
+        Cookie: dive={cookie}\r\nContent-Length: 4\r\n\r\n");
+    for (path, before, after) in [("/api/voice", "ab", "cd"), ("/api/text", "abcd", "")] {
+        let cookie = mac.pair("Stolen").await;
+        let mut stream = mac.connect().await;
+        stream.write_all(format!("{}{before}", head(&cookie, path)).as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        mac.access.remove(&mac.access.status().devices[0].id);
+        let got = send(stream, after.as_bytes()).await;
+        assert_eq!((got.status, got.json()["reason"].as_str()), (401, Some("removed")), "{path}");
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(*mac.app.says.lock(), "");
+}
+
+#[tokio::test]
+async fn a_removed_phone_stays_out_when_the_disk_is_full() {
+    let mac = Mac::new(PhoneMode::Tailscale);
+    let cookie = mac.pair("Stolen").await;
+    std::fs::create_dir_all(mac.dir.join("phones.part/in the way")).unwrap();
+    mac.access.remove(&mac.access.status().devices[0].id);
+    let restarted = Access::load(&mac.dir);
+    assert!(restarted.visitor(Some(&format!("dive={cookie}"))).is_err());
+}
+
+#[tokio::test]
+async fn codes_and_questions_run_out_while_the_mac_sleeps() {
+    let mac = Mac::new(PhoneMode::Tailscale);
+    let cookie = mac.pair("OnePlus").await;
+    let url = mac.call("POST", "/api/handoff", &cookie, b"").await.json()["url"].as_str().unwrap().to_owned();
+    let code = mac.code().await;
+    mac.access.sleep(Duration::from_secs(10 * 60));
+    assert_eq!(mac.ask(&code, "Late").await.status, 410);
+    assert_eq!(mac.ask(url.rsplit('=').next().unwrap(), "Late").await.status, 410);
+    mac.ask(&mac.code().await, "Late").await;
+    assert!(mac.access.status().asking.is_some());
+    mac.access.sleep(Duration::from_secs(2 * 60));
+    assert_eq!(mac.access.status().asking, None);
+}
+
+#[tokio::test]
+async fn an_answer_in_the_last_second_still_reaches_the_phone() {
+    let mac = Mac::new(PhoneMode::Tailscale);
+    let id = mac.ask(&mac.code().await, "OnePlus").await.json()["id"].as_str().unwrap().to_owned();
+    mac.access.age(Duration::from_secs(119));
+    mac.access.answer(&id, true);
+    mac.access.age(Duration::from_secs(5));
+    assert_eq!(mac.call("GET", &format!("/api/pair/{id}"), "", b"").await.json()["state"], "allowed");
+}
+
+#[tokio::test]
+async fn phones_get_in_soon_after_tailscale_comes_back() {
+    let mut mac = Mac::new(PhoneMode::Tailscale);
+    mac._task = JoinSet::new();
+    let running = std::fs::read(mac.dir.join("status")).unwrap();
+    std::fs::write(mac.dir.join("status"), json!({ "BackendState": "Starting" }).to_string()).unwrap();
+    mac.start(SocketAddr::from(([127, 0, 0, 1], 1)));
+    mac.until(|s| s.problem == Some(Problem::TailscaleOff)).await;
+    mac.access.look_away();
+    std::fs::write(mac.dir.join("status"), running).unwrap();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(TcpStream::connect(("127.0.0.1", mac.port)).await.is_ok());
+}
+
+#[tokio::test]
+async fn one_slow_answer_from_tailscale_disconnects_nobody() {
+    let mac = Mac::new(PhoneMode::Tailscale);
+    let cookie = mac.pair("First").await;
+    let mut events = mac.socket("/api/events", &cookie).await;
+    assert!(events.next().await.unwrap().unwrap().is_text());
+    let asked = mac.ask(&mac.code().await, "Second").await.json();
+    let (program, slow) = (mac.dir.join("tailscale"), mac.dir.join("slow"));
+    let script = std::fs::read_to_string(&program).unwrap();
+    std::fs::write(&slow, "").unwrap();
+    std::fs::write(&program, script.replace("case ", "[ -f slow ] && rm slow && exec sleep 9\ncase ")).unwrap();
+    while slow.exists() {
+        mac.access.status();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(timeout(Duration::from_secs(10), events.next()).await.is_err(), "the page stays connected");
+    assert_eq!(mac.access.status().asking.unwrap().id, asked["id"].as_str().unwrap());
 }
 
 #[tokio::test]

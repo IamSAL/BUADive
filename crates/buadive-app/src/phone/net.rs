@@ -159,11 +159,18 @@ async fn publish(machine: &Machine, program: &Path, host: &str) -> Result<(), Pr
 }
 
 async fn read(program: &Path, args: &[&str]) -> Result<Value> {
-    Ok(serde_json::from_slice(&run(program, args, Duration::from_secs(8)).await?)?)
+    let limit = Duration::from_secs(8);
+    // Without an answer every phone is disconnected, so a busy Mac gets a second try.
+    let answer = match run(program, args, limit).await {
+        Err(_) => run(program, args, limit).await?,
+        Ok(answer) => answer,
+    };
+    Ok(serde_json::from_slice(&answer)?)
 }
 
 async fn run(program: &Path, args: &[&str], limit: Duration) -> Result<Vec<u8>> {
-    let output = tokio::process::Command::new(program).args(args).stdin(Stdio::null()).kill_on_drop(true).output();
+    // The program inside Tailscale.app opens its window instead when it doesn't think a terminal started it.
+    let output = tokio::process::Command::new(program).args(args).env("TAILSCALE_BE_CLI", "true").stdin(Stdio::null()).kill_on_drop(true).output();
     let output = tokio::time::timeout(limit, output).await.context("no answer")??;
     ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr).trim());
     Ok(output.stdout)
