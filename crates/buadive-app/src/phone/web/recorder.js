@@ -51,23 +51,27 @@ export class Recorder {
     this.meter.getFloatTimeDomainData(this.wave); let sum = 0; for (const v of this.wave) sum += v * v;
     const loud = Math.min(1, Math.sqrt(sum / this.wave.length) * 7); this.eased += (loud - this.eased) * .3; return this.eased;
   }
-  async open() {
+  /** One question to the phone at a time: a second microphone would stay on for good. */
+  open() { clearTimeout(this.closing); return this.opening ??= this.prepare().finally(() => this.opening = null); }
+  async prepare() {
     this.sound ??= new AudioContext(); this.sound.resume();
     if (!this.mic) {
       const mic = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false, noiseSuppression: true, autoGainControl: true } });
       const track = mic.getAudioTracks()[0]; let quiet;
-      track.onended = () => this.lost(); track.onmute = () => quiet = setTimeout(() => this.lost(), 1500); track.onunmute = () => clearTimeout(quiet);
-      this.sound.onstatechange = () => { if (this.sound.state === 'interrupted') this.lost(); };
+      track.onended = () => this.lost(); track.onmute = () => quiet = setTimeout(() => this.mic === mic && this.lost(), 1500); track.onunmute = () => clearTimeout(quiet);
+      this.sound.onstatechange = () => { if (this.sound?.state === 'interrupted') this.lost(); };
       await (this.loaded ??= this.sound.audioWorklet.addModule('/assets/tap.js').catch(e => { this.loaded = null; throw e; }));
       this.from = this.sound.createMediaStreamSource(mic); this.meter = new AnalyserNode(this.sound, { fftSize: 1024 }); this.wave = new Float32Array(1024);
       this.tap = new AudioWorkletNode(this.sound, 'tap'); this.tap.port.onmessage = e => e.data ? this.take(e.data) : this.flushed?.();
       // Browsers only run what leads to the speaker. The tap itself stays silent.
       this.from.connect(this.meter); this.from.connect(this.tap).connect(this.sound.destination); this.mic = mic;
     }
-    await this.sound.resume();
+    // After a phone call iPhone may never start this sound again, so the next try gets a new one.
+    await Promise.race([this.sound.resume(), new Promise((_, fail) => setTimeout(() => fail(new DOMException('No sound', 'NotReadableError')), 5000))])
+      .catch(e => { this.close(); this.sound.close(); this.sound = this.loaded = null; throw e; });
   }
-  async start() {
-    clearTimeout(this.closing); await this.open();
+  /** Begins right away. `open` comes first. */
+  start() {
     this.eased = 0; this.stored = 0; this.now = { id: crypto.randomUUID(), rate: this.sound.sampleRate, at: Date.now(), parts: [] };
     mark(this.now, 'live');
   }
@@ -91,9 +95,11 @@ export class Recorder {
   }
   end(state, why) {
     const r = this.now; if (!r) return null;
-    this.save(); this.now = null; mark(r, state, why); this.closing = setTimeout(() => this.close(), 30000); return r;
+    this.save(); this.now = null; mark(r, state, why); this.rest(); return r;
   }
-  cancel() { const r = this.now; this.now = null; if (r) forget(r); this.closing = setTimeout(() => this.close(), 30000); }
+  cancel() { const r = this.now; this.now = null; if (r) forget(r); this.rest(); }
+  /** Stays ready for a while, for the next command. */
+  rest() { clearTimeout(this.closing); if (document.hidden) this.close(); else this.closing = setTimeout(() => this.close(), 30000); }
   lost() { this.close(); this.oncut('mic'); }
   close() {
     clearTimeout(this.closing); this.mic?.getTracks().forEach(t => { t.onended = t.onmute = null; t.stop(); });
