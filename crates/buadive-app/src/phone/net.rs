@@ -163,7 +163,8 @@ async fn read(program: &Path, args: &[&str]) -> Result<Value> {
 }
 
 async fn run(program: &Path, args: &[&str], limit: Duration) -> Result<Vec<u8>> {
-    let output = tokio::process::Command::new(program).args(args).stdin(Stdio::null()).kill_on_drop(true).output();
+    // The program inside Tailscale.app opens its window instead when it doesn't think a terminal started it.
+    let output = tokio::process::Command::new(program).args(args).env("TAILSCALE_BE_CLI", "true").stdin(Stdio::null()).kill_on_drop(true).output();
     let output = tokio::time::timeout(limit, output).await.context("no answer")??;
     ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr).trim());
     Ok(output.stdout)

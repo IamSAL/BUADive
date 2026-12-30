@@ -146,8 +146,10 @@ async fn supervise<A: App>(app: A, config: Arc<RwLock<AppConfig>>, access: Arc<A
         }
         let checked = Instant::now();
         let same = async {
-            // Leaving the agreed network has to be noticed soon. Tailscale can wait unless someone is looking.
-            while checked.elapsed() < Duration::from_secs(if matches!(wanted, Wanted::Wifi(_)) || access.watched() { 5 } else { 60 }) {
+            // Leaving the agreed network has to be noticed soon, and so does Tailscale coming back.
+            // While it works, Tailscale can wait unless someone is looking.
+            let soon = matches!(wanted, Wanted::Wifi(_)) || listening.is_none();
+            while checked.elapsed() < Duration::from_secs(if soon || access.watched() { 5 } else { 60 }) {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         };
@@ -244,8 +246,22 @@ async fn answer<A: App>(stream: &mut (impl AsyncRead + AsyncWrite + Unpin + Send
     }
     let limit = if visitor.is_some() { MAX_BODY } else { MAX_STRANGER_BODY };
     request.body = timeout(BODY_TIME, read_body(stream, &request, rest, limit)).await.map_err(slow)??;
-    Err(timeout(REPLY_TIME, site.respond(request, visitor, from)).await
-        .unwrap_or_else(|_| Reply::error("503 Service Unavailable", "Your Mac took too long to answer. Try again.").into()))
+    // The phone may have been removed while it was sending, and may still be while it waits.
+    site.admit(&request)?;
+    let phone = visitor.clone();
+    let gone = async {
+        match &phone {
+            Some(phone) => site.access.gone(phone).await,
+            None => std::future::pending().await,
+        }
+    };
+    Err(tokio::select! {
+        // A phone that disconnects itself still gets its answer.
+        biased;
+        answer = timeout(REPLY_TIME, site.respond(request, visitor, from)) => answer
+            .unwrap_or_else(|_| Reply::error("503 Service Unavailable", "Your Mac took too long to answer. Try again.").into()),
+        () = gone => pair::refused(true),
+    })
 }
 
 async fn write(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), Answer { reply, headers }: Answer, host: &str) -> Result<()> {
