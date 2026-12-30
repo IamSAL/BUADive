@@ -2505,7 +2505,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                                     .color(text_primary()),
                             )
                             .child(
-                                text("Cohere Transcribe 2 Nano (14 languages, recommended — ~2x faster & half the errors of Moonshine), Moonshine Medium (EN), GigaAM v4 (RU+EN), or Qwen3-ASR (ID+EN). All run locally.")
+                                text("Cohere Transcribe 2 Nano (14 languages, recommended — ~2x faster & half the errors of Moonshine), Moonshine Medium (EN), GigaAM v4 (RU+EN), Qwen3-ASR (ID+EN), or Whisper v3 (EN, slower, hears the whole sentence). All run locally.")
                                     .font(inter_style(11.5, 400.0).lh(15.0))
                                     .color(text_dim())
                                     .wrap(),
@@ -2522,6 +2522,20 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                         .build(k),
                     ),
             )
+            .children(cfg!(target_os = "macos").then(|| toggle_row(
+                "Claude Code dictation",
+                "Uses your Claude Code login. While BUA Dive listens, the Mac's default microphone is sent to Anthropic. The speech model above steps in when it doesn't answer.",
+                s.cfg_snapshot.voice.claude_dictation,
+                "sw-claude-dictation",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.voice.claude_dictation = !s.cfg_snapshot.voice.claude_dictation;
+                    s.commit_config(true);
+                    if let Some(ref deps) = s.deps {
+                        deps.voice.reload(s.cfg_snapshot.voice.clone());
+                    }
+                },
+                k,
+            )))
             .child(toggle_row(
                 "Listen on startup",
                 "The shortcut toggles listening. Stop cancels the task.",

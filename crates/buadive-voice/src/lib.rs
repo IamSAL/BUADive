@@ -1,4 +1,6 @@
 pub mod capture;
+#[cfg(target_os = "macos")]
+mod claude_voice;
 pub mod corrector;
 #[cfg(target_os = "macos")]
 mod echo;

@@ -294,10 +294,18 @@ fn run_with_config(
         st.backend_label = "Voice disabled in settings".into();
     }
 
+    #[cfg(target_os = "macos")]
+    let mut claude = (cfg.enabled && cfg.claude_dictation).then(crate::claude_voice::ClaudeVoice::start)
+        .and_then(|started| started.inspect_err(|e| tracing::warn!("Claude Code dictation is unavailable: {e:#}")).ok());
+
+    let wait_for_sentence = cfg.claude_dictation || engine.as_ref().is_some_and(TranscribeEngine::waits_for_sentence);
+    // People pause to think. Without early steps to gain, let them.
+    let silence_ms = if wait_for_sentence { 1100 } else { cfg.vad_silence_ms.clamp(380, 1100) };
+
     let mut steerer = IncrementalWordSteerer::new(cfg.steer_word_stride);
     let mut vad: Option<VadEngine> = Some(VadEngine::load_or_fallback(
         Path::new(&cfg.vad_model_path),
-        cfg.vad_silence_ms.clamp(380, 1100),
+        silence_ms,
         32,
     ));
 
@@ -371,7 +379,7 @@ fn run_with_config(
             let vad_ref = vad.get_or_insert_with(|| {
                 VadEngine::load_or_fallback(
                     Path::new(&cfg.vad_model_path),
-                    cfg.vad_silence_ms.clamp(380, 1100),
+                    silence_ms,
                     32,
                 )
             });
@@ -400,9 +408,16 @@ fn run_with_config(
                 corrector,
                 &speaker_verifier,
                 speech_guard,
+                wait_for_sentence,
                 #[cfg(target_os = "macos")]
                 &mut quiet_mic,
+                #[cfg(target_os = "macos")]
+                &mut claude,
             );
+            #[cfg(target_os = "macos")]
+            if let Some(claude) = &mut claude {
+                claude.finish(Instant::now());
+            }
 
             stt.reset();
             idle_since = Instant::now();
@@ -635,7 +650,9 @@ fn run_continuous_listening(
     corrector: &ContextSpeechCorrector,
     speaker_verifier: &SpeakerVerifier,
     speech_guard: &SpeechFeedbackGuard,
+    wait_for_sentence: bool,
     #[cfg(target_os = "macos")] quiet_mic: &mut Option<crate::echo::QuietMic>,
+    #[cfg(target_os = "macos")] claude: &mut Option<crate::claude_voice::ClaudeVoice>,
 ) -> Result<ListenExit> {
     let device = select_input_device(selected_device.as_deref())?;
     let dev_name = device.name().unwrap_or_else(|_| "Default Mic".into());
@@ -666,6 +683,8 @@ fn run_continuous_listening(
     let mut session_samples_16k: u64 = 0;
     let mut speech_epoch = hub.cancel_epoch();
     let mut stream_active = false;
+    #[cfg(target_os = "macos")]
+    let mut speech_started = Instant::now();
     let mut last_partial = String::new();
     let mut speech_frames = 0usize;
     let mut quiet_frames = 0usize;
@@ -746,8 +765,15 @@ fn run_continuous_listening(
                 st.waveform[15] = (rms * 32.0).clamp(0.06, 1.0);
             }
 
+            #[cfg(target_os = "macos")]
+            if !stream_active && let Some(claude) = claude {
+                claude.hold();
+            }
+
             if !stream_active {
                 if voiced {
+                    #[cfg(target_os = "macos")]
+                    { speech_started = Instant::now(); }
                     // Cancel any active spoken feedback immediately on user barge-in!
                     speech_guard.cancel_on_barge_in();
                     stt.begin_stream()?;
@@ -812,6 +838,8 @@ fn run_continuous_listening(
                         // Ignore our own spoken playback echo
                     } else if speech_epoch != hub.cancel_epoch() {
                         // Discard the rest of an utterance interrupted by Stop.
+                    } else if wait_for_sentence {
+                        // Only the final words are good enough to act on.
                     } else {
                         let corrected_out = if contextual_correction {
                             corrector.correct_with(&last_partial, fuzzy_names)
@@ -913,7 +941,14 @@ fn run_continuous_listening(
             let vad_done = ended || quiet_frames >= silence_limit;
             let max_len = speech_frames >= 900;
             if vad_done || max_len {
-                let final_text = stt.finalize().unwrap_or_else(|_| last_partial.clone());
+                #[cfg(target_os = "macos")]
+                let heard = claude.as_mut().and_then(|c| c.finish(speech_started));
+                #[cfg(not(target_os = "macos"))]
+                let heard: Option<String> = None;
+                // A spoken yes or no is matched against the words shown while speaking.
+                let heard = heard.filter(|_| !confirm_intercept.load(Ordering::Relaxed));
+                tracing::info!("Final words from {}", if heard.is_some() { "Claude Code" } else { stt.model_label() });
+                let final_text = heard.unwrap_or_else(|| stt.finalize().unwrap_or_else(|_| last_partial.clone()));
                 let chosen_raw = if final_text.trim().is_empty() {
                     last_partial.trim().to_string()
                 } else {

@@ -251,6 +251,9 @@ pub struct VoiceConfig {
     pub input_device: Option<String>,
     pub transcribe_dll_path: String,
     pub stt_model_path: String,
+    /// macOS: take the final words from Claude Code's own dictation. The speech model is the fallback.
+    #[serde(default)]
+    pub claude_dictation: bool,
     pub vad_model_path: String,
     /// Number of new words before firing an incremental mid-flight steer
     pub steer_word_stride: usize,
@@ -340,6 +343,7 @@ impl Default for VoiceConfig {
             input_device: None,
             transcribe_dll_path,
             stt_model_path,
+            claude_dictation: false,
             vad_model_path,
             steer_word_stride: 3,
             vad_silence_ms: 780,
@@ -362,10 +366,11 @@ pub enum SpeechModel {
     Moonshine,
     GigaAm,
     Qwen3Asr,
+    WhisperV3,
 }
 
 impl SpeechModel {
-    pub const ALL: [Self; 4] = [Self::Cohere2Nano, Self::Moonshine, Self::GigaAm, Self::Qwen3Asr];
+    pub const ALL: [Self; 5] = [Self::Cohere2Nano, Self::Moonshine, Self::GigaAm, Self::Qwen3Asr, Self::WhisperV3];
 
     pub fn from_path(path: &str) -> Self {
         let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase();
@@ -375,6 +380,8 @@ impl SpeechModel {
             Self::GigaAm
         } else if name.contains("qwen3-asr") {
             Self::Qwen3Asr
+        } else if name.contains("whisper-large-v3") {
+            Self::WhisperV3
         } else if name.contains("moonshine") {
             Self::Moonshine
         } else {
@@ -388,6 +395,7 @@ impl SpeechModel {
             Self::Moonshine => "Moonshine Medium",
             Self::GigaAm => "GigaAM v4",
             Self::Qwen3Asr => "Qwen3-ASR",
+            Self::WhisperV3 => "Whisper Large v3 Turbo",
         }
     }
 
@@ -397,13 +405,14 @@ impl SpeechModel {
             Self::Moonshine => "Moonshine (EN)",
             Self::GigaAm => "GigaAM (RU+EN)",
             Self::Qwen3Asr => "Qwen3 (ID+EN)",
+            Self::WhisperV3 => "Whisper v3 (EN)",
         }
     }
 
     pub fn quant_label(self) -> &'static str {
         match self {
             Self::Cohere2Nano | Self::Qwen3Asr => "Q4_K_M",
-            Self::Moonshine | Self::GigaAm => "Q8_0",
+            Self::Moonshine | Self::GigaAm | Self::WhisperV3 => "Q8_0",
         }
     }
 
@@ -413,6 +422,7 @@ impl SpeechModel {
             Self::Moonshine => "moonshine-streaming-medium-Q8_0.gguf",
             Self::GigaAm => "gigaam-v4-e2e-rnnt-Q8_0.gguf",
             Self::Qwen3Asr => "Qwen3-ASR-0.6B-Q4_K_M.gguf",
+            Self::WhisperV3 => "whisper-large-v3-turbo-Q8_0.gguf",
         }
     }
 
@@ -420,7 +430,7 @@ impl SpeechModel {
         match self {
             Self::Cohere2Nano => find_cohere_2_nano(),
             Self::Moonshine => find_moonshine_medium(),
-            Self::GigaAm | Self::Qwen3Asr => {
+            Self::GigaAm | Self::Qwen3Asr | Self::WhisperV3 => {
                 let base = crate::paths::local_data_root()?.join("BUADive-Computer");
                 ["models", "voice-0.6"]
                     .iter()

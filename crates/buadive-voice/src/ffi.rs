@@ -167,6 +167,7 @@ enum SttModelFamily {
     ParakeetNemotron,
     GigaAm,
     Qwen3Asr,
+    WhisperV3,
     Generic,
 }
 
@@ -180,14 +181,15 @@ impl SttModelFamily {
             // Wait 500 ms before the first Cohere 2 partial so clicks/breaths never trigger junk.
             Self::CohereTranscribe2 => 8_000,
             // Below about a second Qwen3 turns Indonesian speech into unrelated words.
-            Self::Qwen3Asr => 16_000,
+            Self::Qwen3Asr | Self::WhisperV3 => 16_000,
             _ => 0,
         }
     }
 
     /// Has no usable streaming mode here, so partials come from repeated `transcribe_run()` calls.
     fn is_windowed(self) -> bool {
-        matches!(self, Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::GigaAm | Self::Qwen3Asr)
+        matches!(self, Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::GigaAm | Self::Qwen3Asr
+            | Self::WhisperV3)
     }
 
     /// Moonshine is English-only and GigaAM detects its two languages itself. Both reject a language tag.
@@ -196,7 +198,7 @@ impl SttModelFamily {
     fn language(self) -> Option<&'static CStr> {
         match self {
             Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::GigaAm | Self::Qwen3Asr => None,
-            Self::ParakeetNemotron | Self::Generic => Some(c"en"),
+            Self::ParakeetNemotron | Self::WhisperV3 | Self::Generic => Some(c"en"),
         }
     }
 
@@ -210,6 +212,7 @@ impl SttModelFamily {
     fn max_window_len(self) -> usize {
         match self {
             Self::Qwen3Asr => 128_000,
+            Self::WhisperV3 => 480_000,
             _ => 192_000,
         }
     }
@@ -224,7 +227,7 @@ impl SttModelFamily {
         } else {
             16_000 // 1000ms @ 16kHz
         };
-        if self == Self::Qwen3Asr {
+        if matches!(self, Self::Qwen3Asr | Self::WhisperV3) {
             base.max((last_decode.as_secs_f64() * 1.5 * 16_000.0) as usize)
         } else {
             base
@@ -263,6 +266,8 @@ fn detect_model_family_and_label(model_path: &Path) -> (SttModelFamily, String) 
         (SttModelFamily::GigaAm, label.to_string())
     } else if lower.contains("qwen3-asr") {
         (SttModelFamily::Qwen3Asr, "Qwen3-ASR".to_string())
+    } else if lower.contains("whisper-large-v3") {
+        (SttModelFamily::WhisperV3, "Whisper Large v3 Turbo".to_string())
     } else if lower.contains("nemotron") {
         (
             SttModelFamily::ParakeetNemotron,
@@ -448,8 +453,12 @@ impl TranscribeEngine {
 
             let mut load_params = std::mem::zeroed::<TranscribeModelLoadParams>();
             fn_load_init(&mut load_params);
+            let (model_family, model_label) = detect_model_family_and_label(model_path);
             load_params.backend = if use_vulkan {
                 TRANSCRIBE_BACKEND_VULKAN
+            } else if cfg!(target_os = "macos") && model_family == SttModelFamily::WhisperV3 {
+                // Metal. This model is too slow on the CPU.
+                TRANSCRIBE_BACKEND_AUTO
             } else {
                 TRANSCRIBE_BACKEND_CPU
             };
@@ -470,8 +479,6 @@ impl TranscribeEngine {
                     rc
                 ));
             }
-
-            let (model_family, model_label) = detect_model_family_and_label(model_path);
 
             Ok(Self {
                 _lib: lib,
@@ -512,6 +519,11 @@ impl TranscribeEngine {
     /// Indonesian word into a similar app name.
     pub fn allows_fuzzy_names(&self) -> bool {
         self.model_family != SttModelFamily::Qwen3Asr
+    }
+
+    /// Whisper hears the whole sentence at once, so its words can change until the end.
+    pub fn waits_for_sentence(&self) -> bool {
+        self.model_family == SttModelFamily::WhisperV3
     }
 
     fn uses_windowed_run(&self) -> bool {
@@ -597,6 +609,7 @@ impl TranscribeEngine {
                 SttModelFamily::CohereTranscribe2
                 | SttModelFamily::GigaAm
                 | SttModelFamily::Qwen3Asr
+                | SttModelFamily::WhisperV3
                 | SttModelFamily::Generic => {}
             }
 
@@ -681,8 +694,8 @@ impl TranscribeEngine {
             // - >=224ms dip after >=3.2s of audio, OR
             // - >=128ms dip once window >=6.0s (eagerly seeks the nearest word boundary), OR
             // - hard cap at 12.0s (8.0s for Qwen3) if speaking nonstop without any pause.
-            let pause_commit = (cur_len >= 51_200 && voiced_len >= 16_000 && quiet_len >= 3_584)
-                || (cur_len >= 96_000 && voiced_len >= 32_000 && quiet_len >= 2_048);
+            let pause_commit = !self.waits_for_sentence() && ((cur_len >= 51_200 && voiced_len >= 16_000 && quiet_len >= 3_584)
+                || (cur_len >= 96_000 && voiced_len >= 32_000 && quiet_len >= 2_048));
             let hard_commit = cur_len >= self.model_family.max_window_len();
             if pause_commit || hard_commit {
                 let pcm = std::mem::take(&mut self.moonshine_window.window_pcm);
@@ -857,6 +870,7 @@ mod tests {
             ("cohere-transcribe-2.0-Q4_K_M.gguf", SttModelFamily::CohereTranscribe2, "Cohere Transcribe 2"),
             ("gigaam-v4-e2e-rnnt-Q8_0.gguf", SttModelFamily::GigaAm, "GigaAM v4"),
             ("Qwen3-ASR-0.6B-Q4_K_M.gguf", SttModelFamily::Qwen3Asr, "Qwen3-ASR"),
+            ("whisper-large-v3-turbo-Q8_0.gguf", SttModelFamily::WhisperV3, "Whisper Large v3 Turbo"),
             ("moonshine-streaming-medium-Q8_0.gguf", SttModelFamily::MoonshineStreaming, "Moonshine Medium Streaming"),
         ] {
             assert_eq!(detect_model_family_and_label(Path::new(file)), (family, label.to_string()));

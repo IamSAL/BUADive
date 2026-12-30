@@ -18,3 +18,5 @@ tracing.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 coreaudio-rs = { version = "0.11", default-features = false, features = ["audio_unit", "core_audio"] }
 objc2 = "0.6"
+libc = "0.2"
+vt100 = "0.16"
