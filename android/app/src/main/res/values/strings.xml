@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Dive</string>
+
+    <string name="connecting">Connecting to your Mac</string>
+    <string name="welcome_title">Connect to your Mac</string>
+    <string name="welcome_text">Go back to your browser and tap Open Dive. Or scan the code in Dive on your Mac, under Settings, Phone.</string>
+    <string name="scan_code">Scan the code</string>
+    <string name="try_again">Try again</string>
+    <string name="scan_new_code">Scan a new code</string>
+
+    <string name="unreachable_title">Can\'t reach your Mac</string>
+    <string name="unreachable_tailscale">Check that this phone is online and Tailscale is connected. Your Mac may also be asleep.</string>
+    <string name="unreachable_wifi">Check that this phone is on the same Wi-Fi as your Mac. Your Mac may also be asleep.</string>
+    <string name="closed_title">Dive isn\'t running on your Mac</string>
+    <string name="closed_text">Open BUA Dive on your Mac, then try again.</string>
+    <string name="untrusted_title">This may not be your Mac</string>
+    <string name="untrusted_text">Its certificate isn\'t the one this phone trusts, so Dive didn\'t connect. If you set up Dive again on your Mac, connect this phone again.</string>
+    <string name="crashed_title">Dive stopped working</string>
+    <string name="crashed_text">The page closed unexpectedly. Nothing on your Mac was changed.</string>
+    <string name="nearby_title">Let Dive find your Mac</string>
+    <string name="nearby_text">Android needs your permission before Dive can connect to devices near you, and it counts your Mac as one. Allow Nearby devices.</string>
+    <string name="allow">Allow</string>
+
+    <string name="replace_title">Connect to a different Mac?</string>
+    <string name="replace_text">This phone uses Dive on %1$s. Connecting to %2$s replaces it.</string>
+    <string name="replace_same_text">This link has the same address as your Mac but identifies itself differently. Connect only if you just set up Dive again.</string>
+    <string name="replace">Connect</string>
+    <string name="keep">Keep the current Mac</string>
+    <string name="bad_link_title">This link doesn\'t work</string>
+    <string name="bad_link_text">Scan the new code in Dive on your Mac, under Settings, Phone.</string>
+    <string name="go_back">Go back</string>
+
+    <string name="scan_hint">Point the camera at the code on your Mac</string>
+    <string name="scan_not_dive">That isn\'t a Dive code. Use the one in Dive on your Mac, under Settings, Phone.</string>
+    <string name="scan_wifi">This Mac uses same Wi-Fi. Scan the code with your phone\'s normal camera, then tap Open Dive in the browser.</string>
+    <string name="camera_denied">Dive can\'t use the camera. Allow it in Dive\'s settings, or scan the code with your phone\'s normal camera.</string>
+    <string name="camera_failed">The camera didn\'t start. Scan the code with your phone\'s normal camera instead.</string>
+    <string name="open_settings">Open settings</string>
+    <string name="cancel">Cancel</string>
+
+    <string name="channel_connection">Connection</string>
+    <string name="channel_connection_about">Keeps the connection to your Mac open</string>
+    <string name="channel_approvals">Approvals</string>
+    <string name="channel_approvals_about">When Dive needs your approval</string>
+    <string name="channel_finished">Finished</string>
+    <string name="channel_finished_about">When Dive finishes</string>
+    <string name="channel_lost">Lost connection</string>
+    <string name="channel_lost_about">When your Mac can\'t be reached for two minutes</string>
+
+    <string name="connected">Connected to your Mac</string>
+    <string name="reconnecting">Reconnecting to your Mac</string>
+    <string name="approval_title">Dive needs your approval</string>
+    <string name="approval_hidden">Unlock to see what it wants to do</string>
+    <string name="deny">Deny</string>
+    <string name="unlock">Unlock</string>
+    <string name="sending">Sending your answer</string>
+    <string name="finished_title">Dive finished</string>
+    <string name="finished_hidden">Unlock to see the answer</string>
+    <string name="lost_title">Lost connection to your Mac</string>
+    <string name="lost_text">It may be asleep or offline. Dive will reconnect by itself.</string>
+    <string name="answered_title">Already answered</string>
+    <string name="answered_text">It no longer needs an answer. Open Dive to see what happened.</string>
+    <string name="unsent_title">Your answer may not have arrived</string>
+    <string name="unsent_text">Dive couldn\'t reach your Mac. If it still asks, answer again.</string>
+    <string name="locked_title">Unlock your phone first</string>
+    <string name="locked_text">Then allow or deny again.</string>
+</resources>
