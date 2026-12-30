@@ -38,6 +38,7 @@ pub struct Phone {
 struct Request {
     method: String,
     path: String,
+    query: String,
     headers: HashMap<String, String>,
     body: Vec<u8>,
 }
@@ -128,7 +129,8 @@ async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> Result<Request> 
     let mut lines = head.split("\r\n");
     let mut first = lines.next().unwrap_or_default().split(' ');
     let (method, path) = (first.next().unwrap_or_default().to_owned(), first.next().context("no path")?);
-    let path = path.split('?').next().unwrap_or_default().to_owned();
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let (path, query) = (path.to_owned(), query.to_owned());
     let mut headers = HashMap::new();
     for (name, value) in lines.filter_map(|line| line.split_once(':')) {
         // Two of the same header could mean two different visitors.
@@ -143,7 +145,7 @@ async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> Result<Request> 
         body.extend_from_slice(&chunk[..n]);
     }
     body.truncate(length);
-    Ok(Request { method, path, headers, body })
+    Ok(Request { method, path, query, headers, body })
 }
 
 fn refusal(request: &Request, owner: &str) -> Option<&'static str> {
