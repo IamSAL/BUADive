@@ -35,10 +35,11 @@ Wrong codes are rate limited with 429. Codes and tokens come from the system's r
 |---|---|---|
 | `GET /api/state` | | `State` |
 | `GET /api/screen.jpg` | | JPEG, or 503 with a reason |
-| `POST /api/text` | `{"id","text"}` | `{"heard"}`, 423 while the Mac is locked, 413 over 64 KB |
-| `POST /api/voice?id=…` | 16 kHz mono i16 little-endian PCM, at most two minutes | `{"heard"}`, 422 `{"reason":"silence"}`, 423, 503, 409 when Stop came first |
-| `POST /api/stop` | | `{}` |
-| `POST /api/new` | | `{}`; the next command starts a fresh thread |
+| `POST /api/text` | `{"id","text"}` | `{"state":"running"\|"waiting"}`, 423 while the Mac is locked, 413 over 64 KB, 429 with 50 messages waiting |
+| `POST /api/voice?id=…` | 16 kHz mono i16 little-endian PCM, at most two minutes | `202 {"state":"hearing"}` as soon as the sound has arrived, 423, 429 |
+| `POST /api/queue` | `{"id","do":"now"\|"remove"}` | `{}`, 409 when it is no longer waiting |
+| `POST /api/stop` | | `{"removed":n}`; ends the task and drops everything waiting |
+| `POST /api/new` | | `{}`; messages sent from now on belong to a fresh thread, those already waiting to the old one |
 | `GET /api/threads` | | `{"threads":[{"id","title","count","at","open","running"}]}` newest first |
 | `GET /api/threads/{id}` | | `Thread` |
 | `POST /api/approval` | `{"id","allow"}` | `{}`, 409 when it was already answered |
@@ -53,12 +54,18 @@ Wrong codes are rate limited with 429. Codes and tokens come from the system's r
 | `POST /api/disconnect` | | removes the asking phone |
 | `GET /app.apk` | | the Android app, 404 when this build has none |
 
-`id` in `text` and `voice` is made by the phone. Repeating an `id` returns the first answer without running the command again, so a retry after a lost connection is safe.
+`id` in `text` and `voice` is made by the phone. Repeating an `id` never runs or queues it twice, so a retry after a lost connection is safe.
+
+### Messages wait their turn
+
+A phone never waits for Dive. Each message is taken at once and run in the order it was sent, after the task that is running. Sound is written down in the background, in order, while tasks run. `do: "now"` hands a waiting message to the running task immediately, as speaking at the Mac does. A message that only means Stop acts as soon as it is understood: it ends the task and drops what was sent before it. Commands spoken at the Mac are not queued.
 
 ```
 State {
   running: bool, activity: "Ready"|"Starting"|"Reading"|"Thinking"|"Acting"|"Watching"|"Verifying"|"Waiting",
-  detail: string|null, locked: bool, thread: Thread, approval: {id, action, target, detail}|null,
+  detail: string|null, locked: bool, thread: Thread,
+  queue: [{id, you: string|null, state: "hearing"|"waiting"|"failed", reason: "silence"|"stopped"|string|null}],  // oldest first
+  control: bool,                           // this phone has signed in to the Mac once approval: {id, action, target, detail}|null,
   speech: {id, label, claude: bool, download: {id, percent}|null, error: {id, message}|null},
   monitors: [{id, main, x, y, w, h}],      // points, same space as the live screen
   screen_sharing: bool, android_app: bool, version: string
@@ -69,7 +76,24 @@ Thread { id: string|null, turns: [{id, you, dive: string|null, ok: bool|null, at
 ## WebSockets
 
 - `/api/events`: the server sends `State` as JSON on connect and whenever it changes, at most four times a second, and `{"ping":n}` every 20 seconds. The phone sends nothing.
-- `/api/vnc`: closes with 4001 when Screen Sharing is off. Binary frames, bytes to and from this Mac's Screen Sharing on `127.0.0.1:5900`. noVNC signs in with the Mac's own name and password. Dive never sees them outside this pipe and never stores them.
+- `/api/vnc`: binary frames, bytes to and from this Mac's Screen Sharing on `127.0.0.1:5900`; closes with 4001 when Screen Sharing is off. Used to sign in the first time and while the Mac is locked. noVNC signs in with the Mac's own name and password, which Dive neither keeps nor logs. Dive only watches the reply: when Screen Sharing accepts the sign-in, the phone is remembered as allowed to control (`control` in `phones.json`, cleared when the phone is removed).
+- `/api/control`: Dive's own fast picture and input, for a phone with `control`. Closes with 4003 without it, 4004 while the Mac is locked, 4005 without Screen Recording permission, 4006 without Accessibility permission.
+
+### `/api/control`
+
+From the Mac, text frames are JSON and binary frames are pictures.
+
+- `{"t":"video","codec":"avc1.…","w","h","monitor":id,"x","y","pw","ph"}` before the first picture and whenever the size, monitor or encoder changes. `w`,`h` are pixels in the video, `x`,`y`,`pw`,`ph` the shown part of the desktop in points.
+- `{"t":"cursor","x","y"}` in points, when the Mac's cursor moved for another reason than this phone. The cursor is never in the picture.
+- Binary: `u8` 1 for a key frame, `u32` big-endian number, `u64` big-endian capture time in microseconds, then H.264 in Annex B with SPS and PPS before each key frame. No B-frames.
+
+From the phone, JSON:
+
+- `{"t":"show","monitor":id|"all","max":pixels}` first, and to change monitor. `max` is the longest side worth sending. `{"t":"key frame"}` after a decoder error. `{"t":"rest"}` and `{"t":"go"}` while hidden.
+- `{"t":"ack","n":number}` for each shown picture. The Mac keeps few pictures on the way, drops old ones instead of queueing, and lowers the bitrate when acks fall behind.
+- `{"t":"move","x","y"}`, `{"t":"down"|"up","b":"left"|"right","x","y","clicks":1|2|3}`, `{"t":"scroll","dx","dy"}` in points. A move with a button down drags.
+- `{"t":"key","k":name,"down":bool}` with the names on the key rows (`"⌘"`, `"⌥"`, `"⌃"`, `"⇧"`, `"Esc"`, `"Tab"`, `"Space"`, `"Return"`, `"←"`, `"F5"`, …) or one character for its key on a US layout; `{"t":"text","s"}` types any text.
+- Everything held is let go when the socket closes, rests, or is silent for five seconds.
 
 ## Bridge offered by the Android app
 
