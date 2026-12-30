@@ -2,8 +2,8 @@
 use super::{Phone, Reply, Request};
 use anyhow::Context;
 use buadive_agent::harness::{Activity, LiveStatus};
-use buadive_core::{SteerEvent, SteerSignal, SteeringHub};
-use buadive_voice::{classify_speech_signal, next_session};
+use buadive_core::{SpeechModel, SteerEvent, SteerSignal, SteeringHub, VoiceConfig};
+use buadive_voice::{ContextSpeechCorrector, classify_speech_signal, next_session};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -18,6 +18,8 @@ mod speech;
 mod threads;
 
 const MAX_CLIPBOARD: usize = 1 << 20;
+/// Every state sent to a phone repeats the conversation, and the last answers are kept.
+const MAX_COMMAND: usize = 64 * 1024;
 
 /// Whether this build carries the Android app, which `/app.apk` serves.
 static ANDROID_APP: LazyLock<bool> = LazyLock::new(|| std::env::current_exe().ok()
@@ -133,12 +135,14 @@ async fn text(request: &Request, phone: &Phone) -> Result<Reply, Reply> {
     let Text { id, text } = json_body(request)?;
     let text = text.trim();
     if text.is_empty() { return Err(Reply::error("400 Bad Request", "Type a command first.")); }
+    if text.len() > MAX_COMMAND { return Err(Reply::error("413 Content Too Large", "That is too long for one command.")); }
     HEARD.once(&id, async { command(&phone.hub, text, mac::locked()) }).await
 }
 
 async fn voice(request: &Request, phone: &Phone) -> Result<Reply, Reply> {
     let id = request.query.split('&').find_map(|part| part.strip_prefix("id=")).unwrap_or_default();
     HEARD.once(id, async {
+        let stops = phone.hub.cancel_epoch();
         let words = phone.voice.transcribe(samples(&request.body));
         let words = tokio::task::spawn_blocking(move || words.recv_timeout(Duration::from_secs(60))).await;
         let words = match words {
@@ -149,8 +153,22 @@ async fn voice(request: &Request, phone: &Phone) -> Result<Reply, Reply> {
         if words.trim().is_empty() {
             return Err(Reply::json("422 Unprocessable Content", json!({ "error": "Didn't catch that. Try again.", "reason": "silence" })));
         }
-        command(&phone.hub, phone.voice.corrector().correct(&words).corrected.trim(), mac::locked())
+        let voice = phone.config.read().voice.clone();
+        spoken(&phone.hub, phone.voice.corrector(), &voice, &words, stops, mac::locked())
     }).await
+}
+
+/// Follows the settings for speech at the Mac. `stops` is the hub's cancel epoch from when the recording arrived.
+fn spoken(hub: &SteeringHub, corrector: &ContextSpeechCorrector, voice: &VoiceConfig, words: &str, stops: u64, locked: bool) -> Result<String, Reply> {
+    let corrected = voice.contextual_correction.then(|| {
+        // The same rule as `TranscribeEngine::allows_fuzzy_names`, which only the voice thread can ask.
+        corrector.correct_with(words, SpeechModel::from_path(&voice.stt_model_path) != SpeechModel::Qwen3Asr).corrected
+    });
+    let text = corrected.as_deref().unwrap_or(words).trim();
+    if stops != hub.cancel_epoch() && classify_speech_signal(text) != SteerSignal::Stop {
+        return Err(Reply::json("409 Conflict", json!({ "heard": text, "error": "Dive was stopped before it heard this. Send it again if you still want it." })));
+    }
+    command(hub, text, locked)
 }
 
 fn samples(pcm: &[u8]) -> Vec<f32> {
@@ -264,7 +282,7 @@ fn activity(status: &LiveStatus, asking: bool) -> (&'static str, Option<String>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use buadive_core::{AppConfig, RunTrace, TraceEvent, TraceEventKind, TraceStore, VoiceConfig};
+    use buadive_core::{AppConfig, RunTrace, TraceEvent, TraceEventKind, TraceStore};
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     fn body(reply: &Reply) -> Value {
@@ -340,6 +358,44 @@ mod tests {
         assert!(app.try_recv().is_ok() && events.try_recv().is_err());
         assert!(command(&hub, "Stop", true).is_ok(), "Stop also works while locked");
         assert!(hub.is_cancelled());
+    }
+
+    #[test]
+    fn a_recording_is_dropped_when_stop_came_after_it() {
+        let hub = SteeringHub::new();
+        let mut events = hub.subscribe();
+        let (corrector, voice) = (ContextSpeechCorrector::new(), VoiceConfig::default());
+        let stops = hub.cancel_epoch();
+        hub.request_cancel();
+        let _ = events.try_recv();
+        let late = spoken(&hub, &corrector, &voice, "Hide the notch", stops, false);
+        assert_eq!(late.err().map(|r| r.status), Some("409 Conflict"));
+        assert!(spoken(&hub, &corrector, &voice, "Stop", stops, false).is_ok());
+        let _ = hub.subscribe_app_commands();
+        assert!(spoken(&hub, &corrector, &voice, "Hide the notch", hub.cancel_epoch(), false).is_ok());
+    }
+
+    #[test]
+    fn a_recording_is_corrected_like_speech_at_the_mac() {
+        let hub = SteeringHub::new();
+        let corrector = ContextSpeechCorrector::new();
+        corrector.set_installed_apps(vec!["Kalendar".into()]);
+        let mut voice = VoiceConfig { stt_model_path: SpeechModel::GigaAm.file_name().into(), ..Default::default() };
+        // Locked, so nothing is sent on.
+        let heard = |voice: &VoiceConfig| body(&spoken(&hub, &corrector, voice, "Buka kalender", 0, true).err().unwrap())["heard"].clone();
+        assert_eq!(heard(&voice), "Buka Kalendar");
+        voice.contextual_correction = false;
+        assert_eq!(heard(&voice), "Buka kalender");
+        voice = VoiceConfig { stt_model_path: SpeechModel::Qwen3Asr.file_name().into(), ..Default::default() };
+        assert_eq!(heard(&voice), "Buka kalender", "an Indonesian word is not an app name");
+    }
+
+    #[tokio::test]
+    #[ignore = "writes to the home folder: point HOME at a temporary buadive-test- folder first"]
+    async fn a_command_of_absurd_length_is_refused() {
+        let phone = phone();
+        let long = json!({ "id": "long", "text": "a".repeat(MAX_COMMAND + 1) }).to_string();
+        assert_eq!(call(&phone, "POST", "/api/text", &long).await.status, "413 Content Too Large");
     }
 
     #[test]
@@ -443,7 +499,7 @@ mod tests {
         let hub = phone.hub.clone();
         let said = |n: u64, text: &str| SteerEvent::text_final(text, 4).in_session(n);
         tokio::spawn(async move {
-            for answer in ["", "Second item checked", "First item checked", "Third item checked"] {
+            for answer in ["6", "Second item checked", "First item checked", "Third item checked", "Fourth item checked", "", "stop"] {
                 let mut stream = BufReader::new(listener.accept().await.unwrap().0);
                 let mut length = 0;
                 loop {
@@ -453,8 +509,10 @@ mod tests {
                     if let Some(n) = line.to_lowercase().strip_prefix("content-length: ") { length = n.trim().parse().unwrap(); }
                 }
                 stream.read_exact(&mut vec![0; length]).await.unwrap();
-                if answer.is_empty() {
-                    hub.send(SteerEvent::voice_final("Check the second item", 4).in_session(2));
+                if answer == "stop" { return hub.request_cancel(); }
+                let interruption = match answer { "6" => Some((2, "Check the second item")), "" => Some((6, "Check the sixth item")), _ => None };
+                if let Some((n, text)) = interruption {
+                    hub.send(SteerEvent::voice_final(text, 4).in_session(n));
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 }
@@ -467,7 +525,10 @@ mod tests {
         let mut events = phone.hub.subscribe();
         // An invalid window keeps the test from reading the real desktop.
         let first = phone.harness.run_with_events(said(1, "Check the first item"), cfg.clone(), Some(-1), None, &mut events).await.unwrap();
-        phone.harness.run_with_events(said(3, "Check the third item"), cfg, Some(-1), Some(&first), &mut events).await.unwrap();
+        phone.harness.run_with_events(said(3, "Check the third item"), cfg.clone(), Some(-1), Some(&first), &mut events).await.unwrap();
+        let broken_off = SteerEvent::voice_partial("Check the fourth", "Check the fourth", 3).in_session(4);
+        phone.harness.run_with_events(broken_off, cfg.clone(), Some(-1), Some(&first), &mut events).await.unwrap();
+        phone.harness.run_with_events(said(5, "Check the fifth item"), cfg, Some(-1), Some(&first), &mut events).await.unwrap();
         let thread = super::state(&phone)["thread"].clone();
         let read: Vec<_> = thread["turns"].as_array().unwrap().iter()
             .map(|t| (t["you"].as_str().unwrap(), t["dive"].as_str().unwrap(), t["ok"].as_bool().unwrap())).collect();
@@ -475,6 +536,9 @@ mod tests {
             ("Check the first item", "First item checked", true),
             ("Check the second item", "Second item checked", true),
             ("Check the third item", "Third item checked", true),
+            ("Check the fourth", "Fourth item checked", true),
+            ("Check the fifth item", "Stopped.", false),
+            ("Check the sixth item", "Stopped.", false),
         ]);
     }
 }

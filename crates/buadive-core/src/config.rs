@@ -845,9 +845,19 @@ impl AppConfig {
                 .with_context(|| format!("failed to create config dir {}", parent.display()))?;
         }
         let body = serde_json::to_string_pretty(self)?;
-        std::fs::write(&path, body)
-            .with_context(|| format!("failed to write config {}", path.display()))?;
-        Ok(())
+        // Replaced in one step, so a full disk or a crash can't leave an empty file, which loads as defaults.
+        static SAVING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _one = SAVING.lock();
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        let stage = path.with_extension("json.new");
+        std::fs::write(&stage, body)
+            .and_then(|()| match std::fs::metadata(&path) {
+                Ok(old) => std::fs::set_permissions(&stage, old.permissions()),
+                Err(_) => Ok(()),
+            })
+            .and_then(|()| std::fs::rename(&stage, &path))
+            .inspect_err(|_| { let _ = std::fs::remove_file(&stage); })
+            .with_context(|| format!("failed to write config {}", path.display()))
     }
 
     pub fn model_display_name(&self) -> String {
@@ -891,6 +901,18 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run it as: `HOME=<temporary buadive-test- folder> sh -c 'ulimit -f 0; trap "" XFSZ; <test binary> --ignored settings_survive'`
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs a full disk, which a file size limit stands in for"]
+    fn settings_survive_a_save_that_fails() {
+        let path = AppConfig::config_path();
+        assert!(path.to_string_lossy().contains("buadive-test-"), "point HOME at a temporary buadive-test- folder first");
+        let before = std::fs::read(&path).expect("put a config.json there first");
+        assert!(AppConfig::default().save().is_err(), "the limit is missing");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
 
     #[test]
     fn accounts_keep_separate_models_and_api_settings() {

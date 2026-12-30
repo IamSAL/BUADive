@@ -744,13 +744,25 @@ pub fn request_human_confirmation_live(
     // The text is an argument, so nothing in it can run as AppleScript.
     let dialog = std::process::Command::new("/usr/bin/osascript")
         .args(["-e", "on run argv", "-e", "button returned of (display dialog (item 1 of argv) with title \"BUA Dive — Confirm\" buttons {\"Bypass all\", \"Deny\", \"Allow\"} default button \"Allow\" cancel button \"Deny\")", "-e", "end run"])
-        .arg(req.format_body())
+        .arg(on_screen(req))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn();
     match dialog {
         Ok(dialog) => first_answer(req, dialog, || hub.as_ref().is_some_and(SteeringHub::is_cancelled)),
         Err(_) => ConfirmOutcome::Denied,
+    }
+}
+
+/// The question as the dialog can show it. Longer text pushes the buttons off the screen, and macOS
+/// refuses to start `osascript` with very long text or a NUL.
+#[cfg(not(windows))]
+fn on_screen(req: &ConfirmRequest) -> String {
+    const MOST: usize = 2000;
+    let body = req.format_body().replace('\0', " ");
+    match body.char_indices().nth(MOST) {
+        Some((end, _)) => format!("{}… ({} more characters)", &body[..end], body[end..].chars().count()),
+        None => body,
     }
 }
 
@@ -946,6 +958,22 @@ mod tests {
             assert_eq!(buadive_cursor::confirm_dialog_hwnd(), 0x7777);
         }
         assert_eq!(buadive_cursor::confirm_dialog_hwnd(), 0);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_long_or_odd_question_can_still_be_asked() {
+        let ask = |detail: String| {
+            let shown = on_screen(&ConfirmRequest { action: "Type".into(), target: "Mail".into(), detail });
+            let out = std::process::Command::new("/bin/echo").arg(&shown).output();
+            (shown, out.map(|o| o.status.success()).unwrap_or(false))
+        };
+        assert_eq!(ask("Hi \"Kari\"".into()), ("Action: Type\nTarget: Mail\nDetails: Hi \"Kari\"".into(), true));
+        let (shown, started) = ask("å".repeat(2_000_000));
+        assert!(started, "macOS refuses arguments this long");
+        assert!(shown.chars().count() < 2_100, "the buttons must stay on the screen");
+        assert!(shown.ends_with("more characters)"), "it says that something is missing");
+        assert!(ask("a\0b".into()).1);
     }
 
     #[cfg(not(windows))]

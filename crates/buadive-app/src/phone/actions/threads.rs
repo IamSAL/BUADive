@@ -59,12 +59,16 @@ fn turns(run: &RunTrace) -> Vec<Turn> {
     let mut paused: Vec<usize> = Vec::new();
     let mut attempts = run.metrics.attempts.iter();
     let mut attempt = None;
+    let mut result = None;
     for ev in &run.events {
         match ev.kind {
             _ if starts_attempt(ev) => {
-                if let Some(turn) = turns.get_mut(now) { finish(turn, attempt); }
+                if let Some(turn) = turns.get_mut(now) { finish(turn, attempt, result.take()); }
+                abandon(&mut turns, &mut paused);
                 attempt = attempts.next();
             }
+            TraceEventKind::RunCompleted => result = Some((ev.content.as_str(), true)),
+            TraceEventKind::RunCancelled => result = Some(("Stopped.", false)),
             TraceEventKind::UserUtterance => {
                 let spoken = ev.correlation.as_ref().map_or((None, None), |c| (c.session_id, c.utterance_id));
                 if let Some(turn) = turns.get_mut(now).filter(|t| spoken.0.is_some() && t.spoken == spoken) {
@@ -100,13 +104,20 @@ fn turns(run: &RunTrace) -> Vec<Turn> {
                     let at = paused.iter().rposition(|&i| turns[i].you == ev.content).unwrap_or(paused.len() - 1);
                     turns[paused.remove(at)].close("Stopped.", Some(false));
                 },
+                "Needs Input" => result = Some((ev.content.as_str(), false)),
+                "Ready" => { result.get_or_insert(("Something went wrong. Try again.", false)); }
                 _ => {}
             },
             _ => {}
         }
     }
-    if let Some(turn) = turns.get_mut(now) { finish(turn, attempt); }
+    if turns.get_mut(now).is_some_and(|turn| finish(turn, attempt, result)) { abandon(&mut turns, &mut paused); }
     turns
+}
+
+/// A run that ends takes its paused tasks with it.
+fn abandon(turns: &mut [Turn], paused: &mut Vec<usize>) {
+    for i in paused.drain(..) { turns[i].close("Stopped.", Some(false)); }
 }
 
 fn starts_attempt(ev: &TraceEvent) -> bool {
@@ -114,10 +125,17 @@ fn starts_attempt(ev: &TraceEvent) -> bool {
         || ev.kind == TraceEventKind::WordSteer && ev.title.starts_with("Live continuation")
 }
 
-fn finish(turn: &mut Turn, attempt: Option<&AttemptSpan>) {
-    let Some(attempt) = attempt.filter(|a| a.outcome != AttemptOutcome::InProgress) else { return };
+/// `false` while Dive is still working on it. `result` is what the run itself reported.
+fn finish(turn: &mut Turn, attempt: Option<&AttemptSpan>, result: Option<(&str, bool)>) -> bool {
+    let Some(attempt) = attempt.filter(|a| a.outcome != AttemptOutcome::InProgress) else { return false };
     let ok = attempt.outcome == AttemptOutcome::Completed;
     let note = attempt.note.as_deref().unwrap_or_default().trim();
+    // The harness closes this attempt early, then carries on with the words it has.
+    if attempt.outcome == AttemptOutcome::Incomplete && note.starts_with("speech stream") {
+        let Some((dive, ok)) = result else { return false };
+        turn.close(dive, Some(ok));
+        return true;
+    }
     turn.close(match attempt.outcome {
         AttemptOutcome::Cancelled => "Stopped.",
         // The note says how the run broke off, not what the user should know.
@@ -127,6 +145,7 @@ fn finish(turn: &mut Turn, attempt: Option<&AttemptSpan>) {
         _ if ok => "Done.",
         _ => "Dive couldn't finish this. Try again.",
     }, Some(ok));
+    true
 }
 
 #[cfg(test)]
@@ -230,6 +249,30 @@ mod tests {
             turn("Open mail", "Mail is open.", Some(true)),
             ("Thanks, now close Finder".into(), None, None),
         ]);
+    }
+
+    #[test]
+    fn a_paused_task_ends_with_the_run() {
+        let mut s = Script::new();
+        s.start(1, "Rename my photos").status("Paused task", "Rename my photos").status("New active task", "Open mail").said(2, "Open mail")
+            .end(AttemptOutcome::Cancelled, "Cancelled by user.");
+        let stopped = [turn("Rename my photos", "Stopped.", Some(false)), turn("Open mail", "Stopped.", Some(false))];
+        assert_eq!(s.read(), stopped);
+        s.start(3, "Open Chrome");
+        assert_eq!(s.read()[..2], stopped);
+    }
+
+    #[test]
+    fn speech_that_broke_off_is_answered_by_what_dive_did_about_it() {
+        let mut s = Script::new();
+        s.start(1, "Open my calendar and").end(AttemptOutcome::Incomplete, "speech stream ended without final transcript")
+            .status("Lost speech stream", "");
+        assert_eq!(s.read(), [("Open my calendar and".into(), None, None)], "Dive is still working on it");
+        s.event(TraceEventKind::RunCompleted, "Done", "Your calendar is open.").status("Ready", "");
+        let answered = turn("Open my calendar and", "Your calendar is open.", Some(true));
+        assert_eq!(s.read(), [answered.clone()]);
+        s.start(2, "Open mail").end(AttemptOutcome::Incomplete, "speech stream timed out on empty plan").status("Ready", "");
+        assert_eq!(s.read(), [answered, turn("Open mail", "Something went wrong. Try again.", Some(false))]);
     }
 
     #[test]
