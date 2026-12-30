@@ -14,16 +14,24 @@ const setPref = (k, v) => { prefs[k] = v; remember('prefs', prefs); };
 const s = { screen: 'loading', state: null, off: false, why: null, rec: null, ready: false, up: 0, left: 0, held: [], sent: null, fail: null, retry: null, none: false, edit: false, away: null, say: null, sayNote: '', saved: null, tidy: false, pair: null, models: null, live: null, draft: { text: '', fix: '' }, shot: null, shotWhy: null };
 const thread = () => s.state?.thread ?? { id: null, turns: [] }, last = () => thread().turns.at(-1), busy = () => !!(s.state?.running || s.sent);
 
-/* Drawing. A part is replaced only when its markup changed, so typing, focus and scrolling survive updates. */
+/* Drawing. A part changes only where its markup did, so typing, taps, focus and scrolling survive updates. */
 let parts = {};
+function morph(a, b) {
+  if (a.nodeName !== b.nodeName || a.dataset?.act !== b.dataset?.act || a.dataset?.i !== b.dataset?.i) { a.replaceWith(b); return b; }
+  if (a.nodeType !== 1) { if (a.data !== b.data) a.data = b.data; return a; }
+  for (const { name } of [...a.attributes]) if (!b.hasAttribute(name)) a.removeAttribute(name);
+  for (const { name, value } of b.attributes) if (a.getAttribute(name) !== value) { a.setAttribute(name, value); if (name === 'value' && a.value !== value) a.value = value; }
+  if (a.type === 'checkbox') a.checked = b.checked;
+  const old = [...a.childNodes], now = [...b.childNodes]; now.forEach((n, i) => old[i] ? morph(old[i], n) : a.append(n)); old.slice(now.length).forEach(n => n.remove()); return a;
+}
 function build(html, cls = 'scr') { parts = {}; $('.scr')?.remove(); app.insertAdjacentHTML('afterbegin', `<main class="${cls}">${html}</main>`); }
 const slot = name => `<i data-part="${name}" hidden></i>`;
 function part(name, html) {
   html ||= slot(name); if (parts[name]?.html === html) return parts[name].node;
   const old = parts[name]?.node ?? $(`[data-part="${name}"]`); if (!old) return null;
   const at = document.activeElement, focus = old.contains(at) && (at.dataset.act ? `[data-act="${at.dataset.act}"]` + (at.dataset.i ? `[data-i="${CSS.escape(at.dataset.i)}"]` : '') : at.name && `[name="${at.name}"]`), caret = focus && at.name ? [at.selectionStart, at.selectionEnd] : null;
-  const t = document.createElement('template'); t.innerHTML = html.trim(); const node = t.content.firstElementChild; old.replaceWith(node); parts[name] = { html, node };
-  const to = focus && (node.matches(focus) ? node : node.querySelector(focus)); if (to) { to.focus({ preventScroll: true }); if (caret) to.setSelectionRange(...caret); }
+  const t = document.createElement('template'); t.innerHTML = html.trim(); const node = morph(old, t.content.firstElementChild); parts[name] = { html, node };
+  const to = focus && document.activeElement !== at && ((node.matches(focus) ? node : node.querySelector(focus)) ?? $('.talk')); if (to) { to.focus({ preventScroll: true }); if (caret) to.setSelectionRange?.(...caret); }
   return node;
 }
 
@@ -79,9 +87,9 @@ const BARRED = new Set(['loading', 'scan', 'pairing', 'pair', 'denied', 'expired
 function turnsHtml(turns, now) {
   const n = turns.length - 1;
   return turns.map((t, i) => {
-    const end = now && i === n, text = t.dive ?? (end && s.state?.running && !t.fresh ? s.state.detail : '') ?? '';
+    const end = now && i === n, fix = now && s.edit === t.id, text = fix ? '' : t.dive ?? (end && s.state?.running && !t.fresh ? s.state.detail : '') ?? '';
     const acts = end && t.dive && !busy() && !s.held.length && !s.fail && !s.none && !s.off, kept = s.saved?.includes(t.you);
-    return (now && s.away === t.id ? '<div class="away">While you were away</div>' : '') + `<div class="turn">${now && s.edit === t.id
+    return (now && s.away === t.id ? '<div class="away">While you were away</div>' : '') + `<div class="turn">${fix
       ? `<form class="fix" data-form="fix"><input name="text" value="${esc(s.draft.fix)}" autocomplete="off" enterkeyhint="send" aria-label="Edit your command"><div class="two"><button class="wb">Send again</button>${btn('edit', 'gb', 'Cancel')}</div></form>`
       : `<span class="q">${esc(t.you)}</span>`}${text ? `<p${text.length > 90 ? ' class="long"' : ''}>${esc(text)}</p>` : ''}${acts && !s.edit
       ? `<div class="acts">${btn('edit', '', I.edit + 'Edit')}<button type="button" data-act="star" aria-pressed="${!!kept}">${I.star}${kept ? 'Saved' : 'Save'}</button><button type="button" data-act="say" aria-pressed="${s.say === t.id}">${I.speak}${s.say === t.id ? 'Stop reading' : 'Read aloud'}</button></div>${s.sayNote ? `<small role="status">${esc(s.sayNote)}</small>` : ''}` : ''}</div>`;
@@ -101,18 +109,19 @@ const reach = () => prefs.mode === 'wifi' ? 'Check that this phone is on the sam
 
 const views = {
   main() {
+    const list = shown(); if (s.edit && !list.some(t => t.id === s.edit)) s.edit = false;
+    const old = $('.log'), before = parts.log?.html, gap = old ? old.scrollHeight - old.scrollTop - old.clientHeight : 0;
     part('head', homeHead());
     const locked = s.state?.locked;
     part('pic', s.off ? `<div class="pic nopic"><b>Can't reach your Mac</b><span class="why">${esc(s.why ?? reach())}</span></div>`
-      : `<button type="button" class="pic${s.shot ? '' : ' nopic'}" data-act="live" aria-label="${locked ? 'Unlock' : 'Control'} your Mac">${s.shot ? '<img class="shot" alt="">' : `<span class="why">${esc(s.shotWhy ?? (locked ? 'Your Mac is locked.' : 'Loading the picture'))}</span>`}<span class="ctl">${locked ? I.lock + 'Unlock' : I.open + 'Control'}</span></button>`);
-    const img = $('.shot'); if (img && s.shot && img.src !== s.shot) img.src = s.shot;
+      : `<button type="button" class="pic${s.shot ? '' : ' nopic'}" data-act="live" aria-label="${locked ? 'Unlock' : 'Control'} your Mac">${s.shot ? `<img class="shot" alt="" src="${s.shot}">` : `<span class="why">${esc(s.shotWhy ?? (locked ? 'Your Mac is locked.' : 'Loading the picture'))}</span>`}<span class="ctl">${locked ? I.lock + 'Unlock' : I.open + 'Control'}</span></button>`);
     const a = s.state?.approval;
-    part('ask', a && !s.off ? `<div class="ask" role="alert"><b>Dive needs your approval</b><span tabindex="0">${esc([a.action, a.target].filter(Boolean).join(': ') + (a.detail ? '\n' + a.detail : ''))}</span><div class="two">${btn('allow', 'wb', 'Allow', a.id)}${btn('deny', 'gb', 'Deny', a.id)}</div>${btn('live', 'see', 'See it on your Mac')}</div>` : '');
-    const old = $('.log'), y = old?.scrollTop, low = !old || old.scrollHeight - y - old.clientHeight < 40, list = shown(), what = list.at(-1)?.id + ':' + s.held.length + !!s.fail + s.none + s.edit;
+    part('ask', a && !s.off ? `<div class="ask" role="alert" data-i="${esc(a.id)}"><b>Dive needs your approval</b><span tabindex="0">${esc([a.action, a.target].filter(Boolean).join(': ') + (a.detail ? '\n' + a.detail : ''))}</span><div class="two">${btn('allow', 'wb', 'Allow', a.id)}${btn('deny', 'gb', 'Deny', a.id)}</div>${btn('live', 'see', 'See it on your Mac')}</div>` : '');
+    const what = list.at(-1)?.id + ':' + s.held.length + !!s.fail + s.none + s.edit;
     const log = part('log', `<div class="log">${list.length || s.held.length || s.fail || s.none ? turnsHtml(list, true) + cards() : '<div class="turn"><p>What should Dive do?</p></div>'}</div>`);
-    if (log !== old) log.scrollTop = low || what + a?.id !== s.what ? 1e6 : y;
-    if (what + a?.id !== s.what && app.classList.contains('big')) $('.scr').scrollTop = a ? 0 : 1e6; s.what = what + a?.id;
+    if (what + a?.id !== s.what && app.classList.contains('big')) $('.scr').scrollTop = a ? 0 : 1e6;
     const box = part('txt', prefs.text ? txt() : ''); box.hidden = !prefs.text || s.edit; if (prefs.text) fill(box);
+    if (what + a?.id !== s.what || gap < (parts.log.html === before ? 3 : 40)) log.scrollTop = 1e6; s.what = what + a?.id;
     sides();
   },
   mic() {
@@ -159,7 +168,7 @@ const views = {
     const l = s.live, many_ = (s.state?.monitors?.length ?? 0) > 1, form = l.kind === 'signin', live = l.kind === 'live', main = $('.scr');
     main.classList.toggle('signin', form); main.classList.toggle('keys', !!l.keys);
     const seg = many_ ? `<div class="seg" role="group" aria-label="Monitor">${[['all', 'All', 'All monitors'], ...monitors().map((m, i) => [m.id, i + 1, 'Monitor ' + (i + 1)])].map(([id, n, name]) => `<button type="button" data-act="mon" data-i="${esc(id)}" aria-pressed="${String(l.mon) === String(id)}" aria-label="${name}">${n}</button>`).join('')}</div>` : '';
-    part('head', form ? head('Control your Mac') : l.keys ? head('Your Mac', btn('keys', 'wb', 'Done')) : head(live && many_ && !s.state?.locked ? '<span class="live-t">Your Mac</span>' : 'Your Mac', (s.state?.running ? '<button type="button" class="ib" data-act="stop" aria-label="Stop"><i class="stopsq"></i></button>' : '') + (live && !s.state?.locked ? seg + icon('lock', 'lock', 'Lock Mac') : '')));
+    part('head', form ? head('Control your Mac') : l.keys ? head('Your Mac', btn('keys', 'wb', 'Done')) : head(live && many_ && !s.state?.locked ? '<span class="live-t">Your Mac</span>' : 'Your Mac', (live && s.state?.running ? '<button type="button" class="ib" data-act="stop" aria-label="Stop"><i class="stopsq"></i></button>' : '') + (live && !s.state?.locked ? seg + icon('lock', 'lock', 'Lock Mac') : '')));
     const over = (title, text, act) => `<div class="state" role="status"><b>${title}</b><span>${text}</span>${btn('again', 'wb', act)}</div>`;
     part('over', l.kind === 'connecting' ? '<div class="state" role="status"><i class="spin l"></i><b>Connecting to your Mac</b></div>' : l.kind === 'lost' ? over('The live screen stopped', 'The connection dropped. You can still talk to Dive below.', 'Reconnect')
       : l.kind === 'broken' ? over("The live screen didn't open", 'It could not be loaded from your Mac.', 'Try again') : l.kind === 'sharing-off' ? over('Screen Sharing is off', 'On your Mac, open System Settings, General, Sharing and turn on Screen Sharing.', 'Try again') : l.label ? `<div class="sent" role="status">${esc(l.label)}</div>` : '');
@@ -183,10 +192,10 @@ function lastLine() {
   const t = shown().at(-1); return t?.dive ?? ((s.state?.running && s.state.detail) || t?.you || '');
 }
 function sides() {
-  const l = s.live, live = s.screen === 'live', off = live ? l.kind !== 'live' : s.off;
+  const l = s.live, live = s.screen === 'live' && l.kind === 'live', off = !live && s.off;
   const stop = `<button type="button" class="round" data-act="stop" aria-label="Stop"><i class="stopsq"></i></button>`;
-  part('sideL', live && !off ? `<span style="display:contents">${tool('zoom', l.zoom ? 'Fit' : 'Zoom', 'zoom', `aria-pressed="${!!l.zoom}"`)}${tool('keys', 'Keys', 'keys')}</span>` : off && !live ? '' : busy() ? stop : live ? '' : tool('saved', 'Saved', 'star'));
-  part('sideR', live && !off ? `<span style="display:contents">${tool('clip', 'Clipboard', 'clip')}${tool('esc', 'Esc', 'esc')}</span>` : off ? '' : tool('clip', 'Clipboard', 'clip'));
+  part('sideL', live ? `<span style="display:contents">${tool('zoom', l.zoom ? 'Fit' : 'Zoom', 'zoom', `aria-pressed="${!!l.zoom}"`)}${tool('keys', 'Keys', 'keys')}</span>` : off ? '' : busy() ? stop : tool('saved', 'Saved', 'star'));
+  part('sideR', live ? `<span style="display:contents">${tool('clip', 'Clipboard', 'clip')}${tool('esc', 'Esc', 'esc')}</span>` : off ? '' : tool('clip', 'Clipboard', 'clip'));
   paint();
 }
 function update() { views[s.screen]?.(); awake(); }
@@ -212,17 +221,17 @@ function dance() {
 let from = null;
 async function press(how) {
   if (s.rec || s.off || !s.state) return;
-  quiet(); s.none = false; s.rec = how; s.ready = s.late = false; s.up = s.left = 0; const mine = s.press = {}; paint(); dance(); awake();
+  quiet(); s.none = false; s.rec = how; s.ready = s.late = false; s.up = s.left = 0; const mine = s.press = {}; update(); dance();
   if (!navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode) { s.rec = null; paint(); return toast("This browser can't record. Type instead, or use Chrome or Safari."); }
-  try { await rec.start(); }
+  try { await rec.open(); }
   catch (e) {
     console.warn(e); rec.close(); if (mine !== s.press || !s.rec) return; s.rec = null; from = null; awake(); paint();
     return /NotAllowed|Security|NotFound/.test(e.name) ? (s.mic = e.name, go('mic')) : toast('The microphone is busy. Close other apps that use it, then try again.');
   }
-  if (mine !== s.press || !s.rec || document.hidden) { rec.cancel(); if (mine === s.press) { s.rec = null; paint(); } return; }
+  if (mine !== s.press || document.hidden) { if (mine === s.press) { s.rec = null; paint(); } if (!s.rec) rec.rest(); return; }
   // The finger may be up again after the permission question.
-  if (s.late) { rec.cancel(); s.rec = null; paint(); awake(); return toast('The microphone is ready. Hold or tap to talk.'); }
-  s.ready = true; buzz(20); paint();
+  if (s.late) { rec.rest(); s.rec = null; paint(); awake(); return toast('The microphone is ready. Hold or tap to talk.'); }
+  rec.start(); s.ready = true; buzz(20); paint();
 }
 async function release(send) {
   if (!s.rec || s.rec === 'wait') return;
@@ -263,7 +272,7 @@ async function run(text) {
 app.addEventListener('pointerdown', e => {
   const b = e.target.closest('.talk'); if (!b || b.disabled || e.button || s.rec === 'wait') return;
   if (s.rec === 'lock') { from = { send: true }; return; }
-  if (s.rec) return; b.setPointerCapture(e.pointerId); from = { x: e.clientX, y: e.clientY, at: Date.now(), id: e.pointerId }; press('hold');
+  if (s.rec) return; b.setPointerCapture(e.pointerId); from = { x: e.clientX, y: e.clientY, at: e.timeStamp, id: e.pointerId }; press('hold');
 });
 app.addEventListener('pointermove', e => {
   if (!from || from.send || e.pointerId !== from.id || s.rec !== 'hold') return;
@@ -273,9 +282,11 @@ app.addEventListener('pointermove', e => {
 app.addEventListener('pointerup', e => {
   s.pointer = Date.now(); const f = from; if (!f || (!f.send && e.pointerId !== f.id)) return; from = null; rec.wake();
   if (f.send) return e.target.closest('.talk') && release(true); if (s.rec !== 'hold') return; if (s.left > .75) return release(false);
-  if (Date.now() - f.at < 300) { s.rec = 'lock'; s.up = s.left = 0; return paint(); }
+  if (e.timeStamp - f.at < 300) { s.rec = 'lock'; s.up = s.left = 0; return paint(); }
   if (!s.ready) { s.late = true; return; } release(true);
 });
+// iPhone forgets between visits that it may speak by itself.
+addEventListener('pointerup', () => { if (prefs.aloud) unlock(); }, { once: true });
 app.addEventListener('pointercancel', () => { if (!from) return; from = null; if (s.rec !== 'hold') return; if (s.ready) cut('mic'); else s.late = true; });
 app.addEventListener('contextmenu', e => { if (e.target.closest('.dock')) e.preventDefault(); });
 app.addEventListener('keydown', e => {
@@ -284,11 +295,11 @@ app.addEventListener('keydown', e => {
   const to = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key]; if (to && e.target.matches('[role=radio]')) { e.preventDefault(); const all = [...app.querySelectorAll('[role=radio]')]; all[(all.indexOf(e.target) + to + all.length) % all.length].focus(); }
 });
 
-let lockHeld = null, lockWanted = false;
+let lockHeld = null, lockWanted = false, lit = false;
 async function awake() {
-  const want = !!(s.rec || (prefs.awake && s.state?.running && !s.off)); if (want === lockWanted) return; lockWanted = want; native?.keepAwake(want);
+  const want = !!(s.rec || (prefs.awake && s.state?.running && !s.off)); if (want !== lit) native?.keepAwake(lit = want); if (want === lockWanted) return; lockWanted = want;
   if (!want) { lockHeld?.release(); lockHeld = null; return; }
-  try { const l = await navigator.wakeLock.request('screen'); if (lockWanted) { lockHeld = l; l.onrelease = () => { if (lockHeld === l) { lockHeld = null; lockWanted = false; } }; } else l.release(); } catch { lockWanted = false; /* hidden page or low battery: the next change asks again */ }
+  try { const l = await navigator.wakeLock.request('screen'); if (lockWanted && !lockHeld) { lockHeld = l; l.onrelease = () => { if (lockHeld === l) { lockHeld = null; lockWanted = false; } }; } else l.release(); } catch { lockWanted = false; /* hidden page or low battery: the next change asks again */ }
 }
 
 /* Reading aloud */
@@ -307,7 +318,8 @@ function take(state) {
   if (!document.hidden && t) remember('seen', { id: t.id, done: t.dive != null, at: t.at });
   if (first) s.doneAt = t ? t.at - (t.dive == null) : 0;
   else if (t?.dive != null && !state.running && t.at > s.doneAt) { s.doneAt = t.at; if (s.screen === 'main' || s.screen === 'live') announce(t.dive); if (prefs.aloud && !document.hidden && !s.rec) read(t); }
-  if (state.approval && state.approval.id !== old?.approval?.id) buzz([40, 60, 40]);
+  if (state.approval && state.approval.id !== old?.approval?.id) { s.asked = Date.now(); buzz([40, 60, 40]); }
+  if (s.screen === 'recent' && old && JSON.stringify([old.running, old.thread.id, old.thread.turns.length]) !== JSON.stringify([state.running, state.thread.id, state.thread.turns.length])) load.recent();
   if (s.live?.screen && JSON.stringify(state.monitors) !== JSON.stringify(old?.monitors)) { if (!monitors().some(m => m.id === s.live.mon) && s.live.mon !== 'all') s.live.mon = monitors()[0]?.id ?? 'all'; s.live.screen.setMonitors(state.monitors, s.live.mon); }
   if (s.screen === 'model' && old && JSON.stringify([old.speech.id, old.speech.download?.id]) !== JSON.stringify([state.speech.id, state.speech.download?.id])) load.model();
   if (s.screen === 'loading') enter(); else update();
@@ -321,7 +333,7 @@ function awaySince(seen) {
 /** An updated Dive brings its own interface, so an open page starts over once it is idle. */
 function newer(version) {
   const known = remembered('version', null); if (known === version) return false;
-  if (known && (s.rec || s.edit || app.querySelector('dialog') || [...app.querySelectorAll('input:not([type=checkbox])')].some(i => i.value))) return false;
+  if (known && (s.rec || s.edit || s.fail || app.querySelector('dialog') || [...app.querySelectorAll('input:not([type=checkbox])')].some(i => i.value))) return false;
   remember('version', version); if (!known) return false; location.reload(); return true;
 }
 // Before the first touch the browser refuses, and writes an error each time.
@@ -330,8 +342,8 @@ let line; function announce(text) { line.textContent = ''; setTimeout(() => line
 
 let looking;
 async function look() {
-  clearTimeout(looking); let wait = s.state?.running ? 1500 : 3000;
-  if (s.screen === 'main' && !document.hidden && !s.off && s.state && !s.rec && !app.classList.contains('typing')) {
+  clearTimeout(looking); if (document.hidden || s.screen !== 'main') return; let wait = s.state?.running ? 1500 : 3000;
+  if (!s.off && s.state && !s.rec && !app.classList.contains('typing')) {
     try { const blob = await api('/api/screen.jpg', { as: 'blob', wait: 10000 }), old = s.shot, url = URL.createObjectURL(blob); s.shot = url; if (s.screen === 'main') { views.main(); await $('.shot')?.decode().catch(() => {}); } if (old) URL.revokeObjectURL(old); }
     catch (e) { if (s.shot) URL.revokeObjectURL(s.shot); s.shot = null; s.shotWhy = e.status ? e.message : 'No picture right now'; if (s.screen === 'main') update(); }
   } else wait = 500;
@@ -348,23 +360,25 @@ function show(screen) {
 }
 function go(screen) {
   const now = history.state?.depth ?? 0, to = DEPTH[screen] ?? 0;
-  if (to > now) history.pushState({ screen, depth: to, up: now }, ''); else if (to < now) { s.next = screen; return history.go(-hops(now, to)); } else history.replaceState({ screen, depth: to, up: history.state?.up }, '', location.hash.startsWith('#pair') && ios ? location.href : '/');
+  if (to > now) history.pushState({ screen, depth: to, up: now }, ''); else if (to < now) { s.next = screen; s.moving = Date.now(); return history.go(-hops(now, to)); } else history.replaceState({ screen, depth: to, up: history.state?.up }, '', location.hash.startsWith('#pair') && ios ? location.href : '/');
   show(screen);
 }
 /** Going straight from the main screen to a second-level one takes one step, not two. */
 const hops = (now, to) => now === 2 && to === 0 && history.state?.up === 1 ? 2 : 1;
 addEventListener('popstate', e => {
+  s.moving = 0;
   const open = app.querySelector('dialog'); const next = s.next; s.next = null; const to = next ?? e.state?.screen ?? 'main';
   if (open && !next && to === s.screen) return open.close(); if (BARRED.has(s.screen) && !next) return;
   if (next && (DEPTH[next] ?? 0) === (e.state?.depth ?? 0)) history.replaceState({ ...e.state, screen: next, depth: DEPTH[next] ?? 0 }, ''); show(screens[to] && !BARRED.has(to) || next ? to : 'main');
 });
 
 const load = {
-  async list(name, get) { s.listError = null; try { await get(); } catch (e) { s.listError = e.message; } if (s.screen === name) update(); },
-  recent: () => load.list('recent', async () => { s.threads = (await api('/api/threads')).threads; }),
-  thread: () => { s.past = null; return load.list('thread', async () => { s.past = await api('/api/threads/' + encodeURIComponent(history.state.id)); }); },
-  saved: () => load.list('saved', async () => { const got = (await api('/api/saved')).items; if (!s.tidy) s.saved = got; }),
-  model: () => load.list('model', async () => { s.models = (await api('/api/models')).models; }),
+  /** Only the newest question counts, so a slow answer never lands on another screen. */
+  async list(name, path, keep) { const mine = s.loading = {}; s.listError = null; try { const got = await api(path); if (mine !== s.loading) return; keep(got); } catch (e) { if (mine !== s.loading) return; s.listError = e.message; } if (s.screen === name) update(); },
+  recent: () => load.list('recent', '/api/threads', got => s.threads = got.threads),
+  thread: () => { s.past = null; return load.list('thread', '/api/threads/' + encodeURIComponent(history.state.id), got => s.past = got); },
+  saved: () => load.list('saved', '/api/saved', got => { if (!s.tidy) s.saved = got.items; }),
+  model: () => load.list('model', '/api/models', got => s.models = got.models),
   settings: async () => { try { s.phone = await api('/api/phone'); setPref('mode', s.phone.mode); if (s.screen === 'settings') update(); } catch { /* the last known answer stays */ } },
   main: () => look(),
   /** iPhone keeps a home screen app apart from Safari, so the address it saves carries its own way in. */
@@ -426,20 +440,27 @@ function openSheet(kind, note = '', text = null) {
         : `<button type="button" class="li" data-act="paste"><span>Paste to Mac<small>Puts the text you copied on this phone where the cursor is</small></span>${I.up}</button><button type="button" class="li" data-act="copy"><span>Copy from Mac<small>Gets the text you last copied on your Mac</small></span>${I.down}</button>`}`;
   sheet.text = text; sheet.onclose = e => e.target.remove(); sheet.onclick = e => { const b = sheet.getBoundingClientRect(); if (e.target === sheet && (e.clientY < b.top || e.clientX < b.left || e.clientX > b.right)) sheet.close(); }; app.append(sheet); sheet.showModal();
 }
+let pasting = false;
 async function toMac(text) {
-  if (!text) return openSheet('clip', "There's no copied text on this phone. Copy some, then try again.");
-  try { await post('/api/clipboard', { text }, { wait: 30000 }); sheet?.close(); toast('Pasted on your Mac'); } catch (e) { openSheet('byhand', e.message); sheet.querySelector('textarea').value = text; }
+  if (pasting) return; if (!text) return openSheet('clip', "There's no copied text on this phone. Copy some, then try again.");
+  pasting = true; try { await post('/api/clipboard', { text }, { wait: 30000 }); sheet?.close(); toast('Pasted on your Mac'); } catch (e) { openSheet('byhand', e.message); sheet.querySelector('textarea').value = text; } finally { pasting = false; }
 }
 let fading;
-function toast(text) { app.querySelector('.toast')?.remove(); clearTimeout(fading); const t = document.createElement('div'); t.className = 'toast'; t.role = 'status'; app.append(t); t.textContent = text; fading = setTimeout(() => t.remove(), Math.max(2600, text.length * 70)); }
+function toast(text) { app.querySelector('.toast')?.remove(); clearTimeout(fading); const t = document.createElement('div'); t.className = 'toast'; t.role = 'status'; t.onclick = () => t.remove(); app.append(t); t.textContent = text; fading = setTimeout(() => t.remove(), Math.max(2600, text.length * 70)); }
 
-async function keep(change) {
-  const old = s.saved;
-  try { s.saved = change(old ?? (await api('/api/saved')).items); update(); s.saved = (await post('/api/saved', { items: s.saved })).items; } catch (e) { s.saved = old; toast(e.message); }
-  update();
+let keeping = Promise.resolve();
+/** Shown at once, then made on the list the Mac has by now: another phone may have changed it. */
+function keep(change) {
+  const old = s.saved, mine = s.keeping = {}; if (old) { s.saved = change(old); update(); }
+  keeping = keeping.then(async () => {
+    try { const { items } = await post('/api/saved', { items: change((await api('/api/saved')).items) }); if (mine === s.keeping) s.saved = items; }
+    catch (e) { if (mine === s.keeping) s.saved = old; toast(e.message); }
+    update();
+  });
 }
+const place = (list, text, i) => list[i] === text ? i : list.indexOf(text);
 const handlers = {
-  back: () => history.state?.depth ? history.back() : go('main'),
+  back: () => { if (!history.state?.depth) return go('main'); s.moving = Date.now(); history.back(); },
   recent: () => go('recent'), settings: () => go('settings'), saved: () => go('saved'), live: () => go('live'), notif: () => go('notif'), model: () => go('model'), install: () => go('install'), open: () => go('main'),
   thread: id => { history.pushState({ screen: 'thread', depth: 2, up: 1, id }, ''); show('thread'); },
   load: name => { s.listError = null; update(); load[name](); },
@@ -464,7 +485,7 @@ const handlers = {
   cancel: () => release(false),
   allow: (id, b) => answer(id, true, b), deny: (id, b) => answer(id, false, b),
   edit: () => { s.edit = s.edit ? false : last().id; s.draft.fix = last()?.you ?? ''; quiet(); update(); const i = $('.fix input'); if (i) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); } else $('[data-act=edit]')?.focus(); },
-  star: () => { const q = last().you; keep(list => list.includes(q) ? list.filter(x => x !== q) : [q, ...list]); },
+  star: () => { const q = last().you, had = s.saved?.includes(q); keep(list => had ? list.filter(x => x !== q) : list.includes(q) ? list : [q, ...list]); },
   say: () => { if (s.say) { quiet(); update(); } else read(last()); },
   resend: async id => {
     if (id === 'text') return run(s.fail.text); if (s.rec) return;
@@ -473,8 +494,8 @@ const handlers = {
   drop: id => { if (id === 'text') s.fail = s.retry = null; else { forget(s.held.find(x => x.id === id)); s.held = s.held.filter(x => x.id !== id); } update(); },
   new: async () => { try { await post('/api/new'); s.away = null; go('main'); } catch (e) { toast(e.message); } },
   run: i => run(s.saved[i]), tidy: () => { s.tidy = !s.tidy; update(); },
-  del: async i => { await keep(list => list.filter((_, n) => n !== +i)); (app.querySelectorAll('[data-act=del]')[Math.min(i, s.saved.length - 1)] ?? $('.back'))?.focus(); },
-  rise: async i => { await keep(list => list.with(i - 1, list[i]).with(+i, list[i - 1])); app.querySelector(`[data-act=${i > 1 ? 'rise' : 'del'}][data-i="${i - 1}"]`)?.focus(); },
+  del: i => { const t = s.saved[i]; keep(list => list.filter((_, n) => n !== place(list, t, +i))); (app.querySelectorAll('[data-act=del]')[Math.min(i, s.saved.length - 1)] ?? $('.back'))?.focus(); },
+  rise: i => { const t = s.saved[i]; keep(list => { const n = place(list, t, +i); return n > 0 ? list.with(n - 1, t).with(n, list[n - 1]) : list; }); app.querySelector(`[data-act=${i > 1 ? 'rise' : 'del'}][data-i="${i - 1}"]`)?.focus(); },
   pick: async id => { try { await post('/api/model', { id }); } catch (e) { toast(e.message); } load.model(); },
   stopmodel: async () => { try { await post('/api/model/cancel'); } catch (e) { toast(e.message); } load.model(); },
   bye: () => openSheet('bye'), shut: () => sheet.close(),
@@ -482,7 +503,7 @@ const handlers = {
   clip: () => openSheet('clip'),
   paste: async () => {
     let text; try { text = await navigator.clipboard.readText(); } catch { return openSheet('byhand', "This phone didn't let Dive read what you copied. Paste it here yourself."); }
-    toMac(text);
+    return toMac(text);
   },
   copy: async () => {
     let failed, got; const text = api('/api/clipboard', { wait: 30000 }).then(r => got = r.text, e => { failed = e; throw e; }); text.catch(() => {});
@@ -498,12 +519,21 @@ const handlers = {
   again: () => { const l = s.live; if (!l.screen || s.state?.screen_sharing === false) return openLive(); l.kind = 'connecting'; update(); l.screen.connect(); },
 };
 async function answer(id, allow, b) {
+  // Nobody has read a question that appeared under the finger a moment ago.
+  if (allow && Date.now() - s.asked < 400) return;
   const both = b.parentElement.querySelectorAll('button'); both.forEach(x => x.disabled = true);
   try { await post('/api/approval', { id: s.state.approval?.id ?? id, allow }); if (String(s.state.approval?.id) === id) { s.state = { ...s.state, approval: null }; update(); $('.talk')?.focus({ preventScroll: true }); } }
   catch (e) { both.forEach(x => x.disabled = false); toast(e.status === 409 ? 'That was already answered.' : e.message); if (e.status === 409) link.kick(); }
 }
+const ONCE = new Set(['run', 'drop', 'del', 'allow', 'deny']), going = new Set(); let tapped = {};
+/** A double tap, or a tap while the first is still on its way, does nothing more. */
+function act(b) {
+  const { act: name, i } = b.dataset, key = name + ' ' + i, again = ONCE.has(name) && name === tapped.name && Date.now() - tapped.at < 400; tapped = { name, at: Date.now() };
+  if (again || going.has(key) || Date.now() - s.moving < 500) return;
+  const done = handlers[name](i, b); if (done?.then) { going.add(key); done.finally(() => going.delete(key)); }
+}
 app.addEventListener('click', e => {
-  const b = e.target.closest('[data-act]'); if (b && !b.disabled) return handlers[b.dataset.act](b.dataset.i, b);
+  const b = e.target.closest('[data-act]'); if (b && !b.disabled) return act(b);
   // Keyboards and screen readers click without a finger ever touching the button.
   if (e.target.closest('.talk') && !(Date.now() - s.pointer < 700)) s.rec ? release(true) : press('lock');
 });
@@ -516,7 +546,7 @@ app.addEventListener('submit', e => {
 app.addEventListener('input', e => { const kind = e.target.form?.dataset.form; if (kind in s.draft) s.draft[kind] = e.target.value; });
 app.addEventListener('change', e => {
   const { set, name } = e.target.dataset, on = e.target.checked;
-  if (name !== undefined) { const v = e.target.value.trim(); if (!v) e.target.value = s.saved[name]; else keep(list => list.with(+name, v)); }
+  if (name !== undefined) { const v = e.target.value.trim(); if (!v) e.target.value = s.saved[name]; else { const t = s.saved[name]; keep(list => { const n = place(list, t, +name); return n < 0 ? list : list.with(n, v); }); } }
   if (set === 'approvals' || set === 'finished') { const a = { ...notifying(), [set]: on }; native.setAlerts(a.approvals, a.finished); } else if (set) { setPref(set, on); if (set === 'aloud' && on) unlock(); }
   if (set) update();
 });
