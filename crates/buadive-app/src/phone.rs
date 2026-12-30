@@ -1,28 +1,51 @@
-//! A page for talking to BUA Dive from the user's own phone.
+//! Dive on the user's own phone: the listener, who gets past it, and what it serves.
 //!
-//! It listens on this Mac only. `tailscale serve` publishes it to the tailnet over HTTPS and names the
-//! visitor in a header it sets itself, so only the login this Mac uses gets in. Everything is plain
-//! request and response over TCP.
-use anyhow::{Context, Result, ensure};
+//! `docs/phone.md` describes the whole interface. Over Tailscale it listens on this Mac only and
+//! `tailscale serve` publishes it, naming the visitor in a header it sets itself. On the same Wi-Fi it
+//! listens on the network the user agreed to, with Dive's own certificate. Either way only paired
+//! phones get further than the interface itself. Every connection carries one request.
+use anyhow::Result;
 use buadive_agent::AgentHarness;
 use buadive_core::{AppConfig, SteeringHub};
 use buadive_voice::VoiceEngine;
 use parking_lot::RwLock;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
 
 mod actions;
+mod assets;
+mod net;
+mod pair;
 pub mod setup;
+mod socket;
+#[cfg(all(test, unix))]
+mod tests;
 
-pub const ADDRESS: &str = "127.0.0.1:8788";
-const PAGE: &str = include_str!("phone/page.html");
+use net::{Machine, Route, Via, Wanted};
+use pair::{Access, Visitor};
+
 /// Two minutes of 16 kHz 16-bit speech.
 const MAX_BODY: usize = 2 * 60 * 16_000 * 2;
+/// For requests from phones that aren't paired yet.
+const MAX_STRANGER_BODY: usize = 4 * 1024;
 const MAX_HEAD: usize = 32 * 1024;
+const MAX_CONNECTIONS: usize = 96;
+/// One device on the Wi-Fi must not be able to keep the others out.
+const MAX_CONNECTIONS_EACH: usize = 24;
+const HEAD_TIME: Duration = Duration::from_secs(10);
+const BODY_TIME: Duration = Duration::from_secs(60);
+const REPLY_TIME: Duration = Duration::from_secs(120);
+/// For each 64 KB, so a slow phone can still download the Android app.
+const SEND_TIME: Duration = Duration::from_secs(20);
 /// Tells the page two equal answers apart.
 static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
 
@@ -35,9 +58,26 @@ pub struct Phone {
     pub new_session: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// What a paired phone talks to. Tests bring their own.
+trait App: Clone + Send + Sync + 'static {
+    fn state(&self) -> Value;
+    fn respond(&self, request: Request) -> impl Future<Output = Option<Reply>> + Send;
+}
+
+impl App for Phone {
+    fn state(&self) -> Value {
+        actions::state(self)
+    }
+
+    async fn respond(&self, request: Request) -> Option<Reply> {
+        actions::respond(request, self).await
+    }
+}
+
 struct Request {
     method: String,
     path: String,
+    query: String,
     headers: HashMap<String, String>,
     body: Vec<u8>,
 }
@@ -58,148 +98,292 @@ impl Reply {
     }
 }
 
-/// Serves the page while its setting is on.
+/// A reply with header lines of its own, each ending in `\r\n`.
+struct Answer {
+    reply: Reply,
+    headers: String,
+}
+
+impl From<Reply> for Answer {
+    fn from(reply: Reply) -> Self {
+        Self { reply, headers: "Cache-Control: no-store\r\n".into() }
+    }
+}
+
+/// Serves phones while the setting is on, and follows the settings and the network as they change.
 pub async fn run(phone: Phone) {
     LazyLock::force(&STARTED);
+    let config = Arc::clone(&phone.config);
+    supervise(phone, config, Arc::clone(&setup::ACCESS), Machine::this()).await;
+}
+
+async fn supervise<A: App>(app: A, config: Arc<RwLock<AppConfig>>, access: Arc<Access>, machine: Machine) {
+    let mut listening: Option<(Route, JoinSet<()>)> = None;
     loop {
-        if phone.config.read().phone_page && let Err(e) = serve(&phone).await {
-            tracing::warn!("The phone page stopped: {e:#}");
+        let wanted = Wanted::by(&config.read());
+        let route = tokio::select! {
+            route = net::route(&machine, &wanted) => route,
+            () = changed(&config, &wanted) => {
+                stop(&mut listening).await;
+                access.offline(None);
+                continue;
+            }
+        };
+        if listening.as_ref().is_some_and(|(old, task)| route.as_ref().ok() != Some(&Some(old.clone())) || task.is_empty()) {
+            stop(&mut listening).await;
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        match route {
+            Ok(None) => access.offline(None),
+            Err(problem) => access.offline(Some(problem)),
+            Ok(Some(route)) if listening.is_none() => match listen(&app, &access, &machine, &route).await {
+                Ok(task) => {
+                    access.online(&route.base());
+                    listening = Some((route, task));
+                }
+                Err(e) => {
+                    tracing::warn!("The phone page can't start: {e:#}");
+                    access.offline(Some(setup::Problem::Failed(format!("Dive can't listen for phones: {e:#}"))));
+                }
+            },
+            Ok(Some(_)) => {}
+        }
+        let checked = Instant::now();
+        let same = async {
+            // Leaving the agreed network has to be noticed soon. Tailscale can wait unless someone is looking.
+            while checked.elapsed() < Duration::from_secs(if matches!(wanted, Wanted::Wifi(_)) || access.watched() { 5 } else { 60 }) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        };
+        tokio::select! {
+            () = same => {}
+            () = changed(&config, &wanted) => {
+                stop(&mut listening).await;
+                access.offline(None);
+            }
+        }
     }
 }
 
-async fn serve(phone: &Phone) -> Result<()> {
-    let owner = Arc::new(tailscale_login().await?);
-    let listener = TcpListener::bind(ADDRESS).await?;
-    while phone.config.read().phone_page {
-        let Ok(accepted) = tokio::time::timeout(Duration::from_secs(1), listener.accept()).await else { continue };
-        let (stream, _) = accepted?;
-        let (phone, owner) = (phone.clone(), Arc::clone(&owner));
-        tokio::spawn(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(90), answer(stream, phone, &owner)).await;
+async fn changed(config: &RwLock<AppConfig>, wanted: &Wanted) {
+    while Wanted::by(&config.read()) == *wanted {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+async fn stop(listening: &mut Option<(Route, JoinSet<()>)>) {
+    if let Some((_, mut task)) = listening.take() {
+        task.shutdown().await;
+    }
+}
+
+struct Site<A> {
+    app: A,
+    access: Arc<Access>,
+    route: Route,
+    /// SHA-256 of Dive's own certificate, on Wi-Fi.
+    pin: Option<String>,
+    screen_sharing: SocketAddr,
+}
+
+async fn listen<A: App>(app: &A, access: &Arc<Access>, machine: &Machine, route: &Route) -> Result<JoinSet<()>> {
+    let (tls, pin) = match route.via {
+        Via::Tailscale(_) => (None, None),
+        Via::Wifi(_) => net::certificate(&machine.dir, route.bind.ip()).map(|(tls, pin)| (Some(tls), Some(pin)))?,
+    };
+    let listener = TcpListener::bind(route.bind).await?;
+    let site = Site { app: app.clone(), access: Arc::clone(access), route: route.clone(), pin, screen_sharing: machine.screen_sharing };
+    let mut task = JoinSet::new();
+    task.spawn(accept(listener, tls, Arc::new(site)));
+    Ok(task)
+}
+
+async fn accept<A: App>(listener: TcpListener, tls: Option<TlsAcceptor>, site: Arc<Site<A>>) {
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut each: HashMap<IpAddr, Arc<()>> = HashMap::new();
+    // Ends with this task, so turning the setting off also ends open connections.
+    let mut open = JoinSet::new();
+    loop {
+        let Ok(slot) = Arc::clone(&slots).acquire_owned().await else { return };
+        while open.try_join_next().is_some() {}
+        let (stream, from) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                tracing::debug!("A phone's connection failed: {e}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+        };
+        each.retain(|_, held| Arc::strong_count(held) > 1);
+        let held = Arc::clone(each.entry(from.ip()).or_default());
+        // Over Tailscale everyone arrives from `tailscale serve` on this Mac.
+        if tls.is_some() && Arc::strong_count(&held) > MAX_CONNECTIONS_EACH + 1 { continue; }
+        let (tls, site) = (tls.clone(), Arc::clone(&site));
+        open.spawn(async move {
+            let _ = stream.set_nodelay(true);
+            match tls {
+                None => converse(stream, from.ip(), &site).await,
+                Some(tls) => if let Ok(Ok(stream)) = timeout(HEAD_TIME, tls.accept(stream)).await {
+                    converse(stream, from.ip(), &site).await;
+                },
+            }
+            drop((slot, held));
         });
     }
-    Ok(())
 }
 
-async fn tailscale_login() -> Result<String> {
-    let path = ["/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
-        .into_iter().find(|p| std::path::Path::new(p).is_file()).context("Tailscale is not installed")?;
-    let output = tokio::process::Command::new(path).args(["status", "--json"]).output().await?;
-    let status: Value = serde_json::from_slice(&output.stdout).context("Tailscale is not running")?;
-    let user = status["Self"]["UserID"].to_string();
-    let login = status["User"][user.as_str()]["LoginName"].as_str().context("Tailscale is signed out")?;
-    ensure!(login.contains('@'), "this Mac has no personal Tailscale login");
-    Ok(login.to_owned())
+async fn converse<A: App>(mut stream: impl AsyncRead + AsyncWrite + Unpin + Send, from: IpAddr, site: &Site<A>) {
+    if let Err(answer) = answer(&mut stream, from, site).await {
+        let _ = write(&mut stream, answer, &site.route.host).await;
+    }
 }
 
-async fn answer(mut stream: TcpStream, phone: Phone, owner: &str) -> Result<()> {
-    let reply = match read_request(&mut stream).await {
-        Ok(request) => match refusal(&request, owner) {
-            Some(reason) => Reply::error("403 Forbidden", reason),
-            None => respond(request, phone).await,
-        },
-        Err(e) => Reply::error("400 Bad Request", format!("{e:#}")),
-    };
+/// `Ok` when the connection became a WebSocket and is over. `Err` is what still has to be sent.
+async fn answer<A: App>(stream: &mut (impl AsyncRead + AsyncWrite + Unpin + Send), from: IpAddr, site: &Site<A>) -> Result<(), Answer> {
+    let slow = |_| Reply::error("408 Request Timeout", "The connection is too slow. Try again.");
+    let (mut request, rest) = timeout(HEAD_TIME, read_head(stream)).await.map_err(slow)??;
+    let visitor = site.admit(&request)?;
+    if let Some(visitor) = visitor.as_ref().filter(|_| socket::wanted(&request)) {
+        return socket::open(stream, &request, rest, visitor, site).await;
+    }
+    let limit = if visitor.is_some() { MAX_BODY } else { MAX_STRANGER_BODY };
+    request.body = timeout(BODY_TIME, read_body(stream, &request, rest, limit)).await.map_err(slow)??;
+    Err(timeout(REPLY_TIME, site.respond(request, visitor, from)).await
+        .unwrap_or_else(|_| Reply::error("503 Service Unavailable", "Your Mac took too long to answer. Try again.").into()))
+}
+
+async fn write(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), Answer { reply, headers }: Answer, host: &str) -> Result<()> {
+    // Safari doesn't count wss as 'self'.
     let head = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\
-         X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n\
-         Cross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: default-src 'none'; \
-         style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\
+         X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\n\
+         Cross-Origin-Resource-Policy: same-origin\r\nCross-Origin-Opener-Policy: same-origin\r\n\
+         Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+         font-src 'self'; img-src 'self' blob: data:; connect-src 'self' wss://{host}; manifest-src 'self'; \
+         worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n",
         reply.status, reply.kind, reply.body.len());
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(&reply.body).await?;
-    stream.shutdown().await?;
+    timeout(SEND_TIME, stream.write_all(head.as_bytes())).await??;
+    for part in reply.body.chunks(64 * 1024) {
+        timeout(SEND_TIME, stream.write_all(part)).await??;
+    }
+    timeout(SEND_TIME, stream.shutdown()).await??;
+    // Closing with unread input would reset the connection and could take the answer with it.
+    let _ = timeout(Duration::from_secs(2), tokio::io::copy(&mut stream.take(MAX_BODY as u64), &mut tokio::io::sink())).await;
     Ok(())
 }
 
-async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> Result<Request> {
+/// The request without its body, and what was read of that.
+async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> Result<(Request, Vec<u8>), Reply> {
+    let bad = |message: &str| Reply::error("400 Bad Request", message);
     let mut data = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
     let end = loop {
-        if let Some(at) = data.windows(4).position(|w| w == b"\r\n\r\n") { break at; }
-        ensure!(data.len() < MAX_HEAD, "headers too long");
-        let n = stream.read(&mut chunk).await?;
-        ensure!(n > 0, "incomplete request");
+        if data.len() > MAX_HEAD { return Err(Reply::error("431 Request Header Fields Too Large", "The request's headers are too long.")); }
+        let n = stream.read(&mut chunk).await.unwrap_or(0);
+        if n == 0 { return Err(bad("The request was cut off.")); }
+        let from = data.len().saturating_sub(3);
         data.extend_from_slice(&chunk[..n]);
+        if let Some(at) = data[from..].windows(4).position(|w| w == b"\r\n\r\n") { break from + at; }
     };
-    let head = std::str::from_utf8(&data[..end])?;
+    let rest = data.split_off(end + 4);
+    let head = std::str::from_utf8(&data[..end]).map_err(|_| bad("The request can't be read."))?;
     let mut lines = head.split("\r\n");
     let mut first = lines.next().unwrap_or_default().split(' ');
-    let (method, path) = (first.next().unwrap_or_default().to_owned(), first.next().context("no path")?);
-    let path = path.split('?').next().unwrap_or_default().to_owned();
+    let (Some(method), Some(target), Some("HTTP/1.1" | "HTTP/1.0"), None) = (first.next(), first.next(), first.next(), first.next()) else {
+        return Err(bad("The request can't be read."));
+    };
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let mut headers = HashMap::new();
-    for (name, value) in lines.filter_map(|line| line.split_once(':')) {
+    for line in lines {
         // Two of the same header could mean two different visitors.
-        ensure!(headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned()).is_none(), "repeated header");
-    }
-    let length: usize = headers.get("content-length").map_or(Ok(0), |n| n.parse())?;
-    ensure!(length <= MAX_BODY, "too long");
-    let mut body = data.split_off(end + 4);
-    while body.len() < length {
-        let n = stream.read(&mut chunk).await?;
-        ensure!(n > 0, "incomplete request");
-        body.extend_from_slice(&chunk[..n]);
-    }
-    body.truncate(length);
-    Ok(Request { method, path, headers, body })
-}
-
-fn refusal(request: &Request, owner: &str) -> Option<&'static str> {
-    if !request.headers.get("tailscale-user-login").is_some_and(|login| login.eq_ignore_ascii_case(owner)) {
-        return Some("Open this page through Tailscale, signed in with the same account as this Mac.");
-    }
-    // Another website can send a request here, but not with this header.
-    (request.method != "GET" && !request.headers.contains_key("x-dive")).then_some("Open the page again.")
-}
-
-async fn respond(request: Request, phone: Phone) -> Reply {
-    if (request.method.as_str(), request.path.as_str()) == ("GET", "/") {
-        return Reply { status: "200 OK", kind: "text/html; charset=utf-8", body: PAGE.into() };
-    }
-    actions::respond(request, &phone).await.unwrap_or_else(|| Reply::error("404 Not Found", "Not found"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    async fn read(raw: &[u8]) -> Result<Request> {
-        read_request(&mut std::io::Cursor::new(raw.to_vec())).await
-    }
-
-    #[tokio::test]
-    async fn only_the_owner_gets_in_and_only_the_page_can_send() {
-        let owner = "me@example.com";
-        let get = |login: &str| format!("GET /state?x=1 HTTP/1.1\r\nHost: mac\r\n{login}\r\n");
-        for (login, allowed) in [
-            ("Tailscale-User-Login: me@example.com\r\n", true),
-            ("tailscale-user-login: ME@example.com\r\n", true),
-            ("Tailscale-User-Login: other@example.com\r\n", false),
-            ("Tailscale-User-Login: me@example.com.evil.com\r\n", false),
-            ("Tailscale-User-Login:\r\n", false),
-            ("", false),
-        ] {
-            let request = read(get(login).as_bytes()).await.unwrap();
-            assert_eq!(request.path, "/state");
-            assert_eq!(refusal(&request, owner).is_none(), allowed, "{login}");
+        match line.split_once(':') {
+            Some((name, value)) if !name.is_empty() && !name.contains(char::is_whitespace)
+                && headers.insert(name.to_ascii_lowercase(), value.trim().to_owned()).is_none() => {}
+            _ => return Err(bad("The request's headers can't be read.")),
         }
-        let twice = get("Tailscale-User-Login: me@example.com\r\nTailscale-User-Login: other@example.com\r\n");
-        assert!(read(twice.as_bytes()).await.is_err());
+    }
+    Ok((Request { method: method.into(), path: path.into(), query: query.into(), headers, body: Vec::new() }, rest))
+}
 
-        let post = |extra: &str| format!("POST /text HTTP/1.1\r\nTailscale-User-Login: me@example.com\r\n{extra}Content-Length: 5\r\n\r\nhello");
-        let request = read(post("X-Dive: 1\r\n").as_bytes()).await.unwrap();
-        assert_eq!(request.body, b"hello");
-        assert!(refusal(&request, owner).is_none());
-        assert!(refusal(&read(post("").as_bytes()).await.unwrap(), owner).is_some());
+async fn read_body(stream: &mut (impl AsyncRead + Unpin), request: &Request, mut body: Vec<u8>, limit: usize) -> Result<Vec<u8>, Reply> {
+    if request.headers.contains_key("transfer-encoding") {
+        return Err(Reply::error("411 Length Required", "The request doesn't say how long it is."));
+    }
+    let length = match request.headers.get("content-length").map(|n| n.parse::<usize>()) {
+        None => 0,
+        Some(Ok(length)) => length,
+        Some(Err(_)) => return Err(Reply::error("400 Bad Request", "The request's length can't be read.")),
+    };
+    if length > limit { return Err(Reply::error("413 Content Too Large", "That is too long to send.")); }
+    let missing = length.saturating_sub(body.len());
+    let read = stream.take(missing as u64).read_to_end(&mut body).await.unwrap_or(0);
+    if read < missing { return Err(Reply::error("400 Bad Request", "The request was cut off.")); }
+    body.truncate(length);
+    Ok(body)
+}
+
+impl<A: App> Site<A> {
+    /// Who is asking, or `None` for what anyone who reaches the listener may see.
+    fn admit(&self, request: &Request) -> Result<Option<Visitor>, Answer> {
+        let header = |name: &str| request.headers.get(name).map(String::as_str);
+        let refuse = |message: &str| Err(Reply::error("403 Forbidden", message).into());
+        // A website that points its own name at this Mac must not get in.
+        if !header("host").is_some_and(|host| host.eq_ignore_ascii_case(&self.route.host)) {
+            return refuse("Open Dive with the code on your Mac, under Settings, Phone.");
+        }
+        if let Via::Tailscale(owner) = &self.route.via
+            && !header("tailscale-user-login").is_some_and(|login| login.eq_ignore_ascii_case(owner)) {
+            return refuse("Open this page through Tailscale, signed in with the same account as this Mac.");
+        }
+        let (sends, socket) = (request.method != "GET", socket::wanted(request));
+        // Another website can send a request here, but not with this header.
+        if sends && header("x-dive") != Some("1") { return refuse("Open the page again."); }
+        if (sends || socket) && header("origin").map_or(socket, |origin| !origin.eq_ignore_ascii_case(&self.route.base())) {
+            return refuse("Open the page again.");
+        }
+        let public = match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/" | "/manifest.webmanifest" | "/sw.js") | ("POST", "/api/pair") => true,
+            ("GET", path) => path.starts_with("/assets/") || path.starts_with("/api/pair/"),
+            _ => false,
+        };
+        if public { Ok(None) } else { self.access.visitor(header("cookie")).map(Some) }
     }
 
-    #[tokio::test]
-    async fn oversized_and_cut_off_requests_are_refused() {
-        assert!(read(format!("POST /voice HTTP/1.1\r\nContent-Length: {}\r\n\r\n", MAX_BODY + 1).as_bytes()).await.is_err());
-        assert!(read(b"POST /voice HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc").await.is_err());
-        assert!(read(b"GET / HTTP/1.1\r\nHost: mac").await.is_err());
-        assert!(read(&vec![b'a'; MAX_HEAD * 2]).await.is_err());
+    async fn respond(&self, request: Request, visitor: Option<Visitor>, from: IpAddr) -> Answer {
+        let missing = || Reply::error("404 Not Found", "Not found").into();
+        let Some(visitor) = visitor else {
+            return match (request.method.as_str(), request.path.strip_prefix("/api/pair")) {
+                ("POST", _) => self.access.pair(&request.body, from),
+                (_, Some(id)) => self.access.poll(id.trim_start_matches('/')),
+                _ => assets::serve(&request.path, request.headers.get("if-none-match").map(String::as_str)).unwrap_or_else(missing),
+            };
+        };
+        match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/api/phone") => {
+                let mac = tokio::task::spawn_blocking(net::computer_name).await.unwrap_or_default();
+                let mode = if self.pin.is_some() { "wifi" } else { "tailscale" };
+                Reply::json("200 OK", json!({ "name": visitor.name, "mode": mode, "mac": mac, "pin": self.pin })).into()
+            }
+            ("POST", "/api/handoff") => {
+                let base = self.route.base().replace(':', "%3A").replace('/', "%2F");
+                let mut url = format!("buadive://open?base={base}&code={}", self.access.handoff(&visitor));
+                if let Some(pin) = &self.pin { url += &format!("&pin={pin}"); }
+                Reply::json("200 OK", json!({ "url": url })).into()
+            }
+            ("POST", "/api/disconnect") => {
+                self.access.disconnect(&visitor);
+                Answer { reply: Reply::json("200 OK", json!({})), headers: pair::cookie("", 0) }
+            }
+            ("GET", "/app.apk") => match assets::android_app() {
+                Some(file) => match tokio::fs::read(file).await {
+                    Ok(body) => Answer {
+                        reply: Reply { status: "200 OK", kind: "application/vnd.android.package-archive", body },
+                        headers: "Content-Disposition: attachment; filename=\"BUA-Dive.apk\"\r\nCache-Control: no-store\r\n".into(),
+                    },
+                    Err(e) => Reply::error("503 Service Unavailable", format!("The Android app can't be read: {e}")).into(),
+                },
+                None => Reply::error("404 Not Found", "This version of Dive comes without the Android app.").into(),
+            },
+            _ => self.app.respond(request).await.map_or_else(missing, Into::into),
+        }
     }
 }

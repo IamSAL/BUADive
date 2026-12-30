@@ -1,4 +1,7 @@
 //! What the Phone tab of the Mac window shows and does. The window polls [`status`].
+use super::pair::Access;
+use buadive_core::AppConfig;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +36,7 @@ pub struct Asking {
 pub struct Device {
     pub id: String,
     pub name: String,
+    /// Milliseconds since 1970, like `last_used`.
     pub added: i64,
     pub last_used: Option<i64>,
 }
@@ -45,16 +49,24 @@ pub struct Status {
     pub devices: Vec<Device>,
 }
 
+pub(super) static ACCESS: LazyLock<Arc<Access>> = LazyLock::new(|| {
+    Arc::new(Access::load(AppConfig::config_path().parent().expect("the settings file has a folder")))
+});
+
 /// Cheap enough for every frame. Codes only exist while this is being called and nothing is wrong.
 pub fn status() -> Status {
-    Status::default()
+    ACCESS.status()
 }
 
-pub fn answer(_id: &str, _allow: bool) {}
+pub fn answer(id: &str, allow: bool) {
+    ACCESS.answer(id, allow);
+}
 
-pub fn remove(_id: &str) {}
+pub fn remove(id: &str) {
+    ACCESS.remove(id);
+}
 
 /// Identifies the network this Mac is on now, for `phone_wifi_network`. `None` without one.
 pub fn current_network() -> Option<String> {
-    None
+    super::net::network().map(|n| n.id)
 }

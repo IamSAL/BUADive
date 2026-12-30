@@ -3,6 +3,8 @@ use std::path::PathBuf;
 fn main() {
     let source = "../../assets/logo.png";
     println!("cargo:rerun-if-changed={source}");
+    // `include_dir!` doesn't notice files that are added or removed.
+    println!("cargo:rerun-if-changed=src/phone/web");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let logo = image::open(source).unwrap().thumbnail(256, 256).into_rgba8();
     std::fs::write(out.join("logo.rgba"), logo.as_raw()).unwrap();

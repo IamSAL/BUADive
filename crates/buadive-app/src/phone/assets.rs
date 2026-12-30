@@ -1,0 +1,62 @@
+//! The web interface built into Dive, and the Android app that ships beside it.
+use super::{Answer, Reply, pair::hex};
+use include_dir::{Dir, include_dir};
+use sha2::{Digest, Sha256};
+use std::path::PathBuf;
+
+static WEB: Dir = include_dir!("$CARGO_MANIFEST_DIR/src/phone/web");
+
+/// `None` when `path` is not part of the interface.
+pub(super) fn serve(path: &str, if_none_match: Option<&str>) -> Option<Answer> {
+    let name = match path {
+        "/" => "index.html",
+        "/manifest.webmanifest" | "/sw.js" => &path[1..],
+        _ => path.strip_prefix("/assets/")?,
+    };
+    let body = read(name)?;
+    let etag = format!("\"{}\"", hex(&Sha256::digest(&body)[..16]));
+    // The phone asks every time and only downloads what an update changed.
+    let headers = format!("ETag: {etag}\r\nCache-Control: no-cache\r\n");
+    // Proxies that compress an answer mark its tag as weak.
+    let known = if_none_match.is_some_and(|tags| tags.split(',').any(|t| t.trim().trim_start_matches("W/") == etag));
+    let reply = if known {
+        Reply { status: "304 Not Modified", kind: kind(name), body: Vec::new() }
+    } else {
+        Reply { status: "200 OK", kind: kind(name), body }
+    };
+    Some(Answer { reply, headers })
+}
+
+fn read(name: &str) -> Option<Vec<u8>> {
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("BUADIVE_WEB_DIR") {
+        let inside = std::path::Path::new(name).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+        return if inside { std::fs::read(PathBuf::from(dir).join(name)).ok() } else { None };
+    }
+    WEB.get_file(name).map(|f| f.contents().to_vec())
+}
+
+fn kind(name: &str) -> &'static str {
+    match name.rsplit('.').next().unwrap_or_default() {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json",
+        "webmanifest" => "application/manifest+json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "wasm" => "application/wasm",
+        "txt" | "md" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// The Android app inside the Mac app, if this build has one.
+pub(super) fn android_app() -> Option<PathBuf> {
+    let file = std::env::current_exe().ok()?.parent()?.parent()?.join("Resources/BUA-Dive.apk");
+    file.is_file().then_some(file)
+}
