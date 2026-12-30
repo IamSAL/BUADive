@@ -106,7 +106,7 @@ pub async fn screen() -> Result<Vec<u8>> {
 
 /// Counts as someone using the Mac for a moment, so the display is on for the task.
 pub fn wake_display() {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(test)))]
     if let Ok(mut child) = std::process::Command::new("/usr/bin/caffeinate").args(["-u", "-t", "30"]).spawn() {
         std::thread::spawn(move || child.wait());
     }

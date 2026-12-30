@@ -2,17 +2,20 @@
 use super::{Phone, Reply, Request};
 use anyhow::Context;
 use buadive_agent::harness::{Activity, LiveStatus};
-use buadive_core::{SpeechModel, SteerEvent, SteerSignal, SteeringHub, VoiceConfig};
-use buadive_voice::{ContextSpeechCorrector, classify_speech_signal, next_session};
+use buadive_core::{SpeechModel, VoiceConfig};
+use buadive_voice::ContextSpeechCorrector;
+use queue::QUEUE;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
-use std::sync::{Arc, LazyLock};
+use std::fs::File;
+use std::io::Read;
+use std::sync::LazyLock;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 mod mac;
+mod queue;
 mod saved;
 mod speech;
 mod threads;
@@ -27,6 +30,11 @@ static ANDROID_APP: LazyLock<bool> = LazyLock::new(|| std::env::current_exe().ok
 
 #[derive(Deserialize)]
 struct Text { id: String, text: String }
+#[derive(Deserialize)]
+struct Waiting { id: String, #[serde(rename = "do")] action: Action }
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Action { Now, Remove }
 #[derive(Deserialize)]
 struct Approval { id: String, allow: bool }
 #[derive(Deserialize)]
@@ -46,12 +54,13 @@ pub(super) async fn respond(request: Request, phone: &Phone) -> Option<Reply> {
         }),
         ("POST", "/api/text") => text(&request, phone).await,
         ("POST", "/api/voice") => voice(&request, phone).await,
-        ("POST", "/api/stop") => {
-            phone.hub.request_cancel();
-            Ok(ok(json!({})))
-        }
+        ("POST", "/api/queue") => json_body::<Waiting>(&request).and_then(|w| match w.action {
+            Action::Now => QUEUE.now(&phone.desk(), &w.id),
+            Action::Remove => QUEUE.remove(&phone.desk(), &w.id),
+        }).map(|()| ok(json!({}))),
+        ("POST", "/api/stop") => Ok(ok(json!({ "removed": QUEUE.stop(&phone.desk()) }))),
         ("POST", "/api/new") => {
-            phone.new_session.store(true, Ordering::SeqCst);
+            QUEUE.new_page(&phone.desk());
             Ok(ok(json!({})))
         }
         ("GET", "/api/threads") => {
@@ -102,95 +111,50 @@ async fn blocking(work: impl FnOnce() -> Reply + Send + 'static) -> Reply {
     tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Reply::error("500 Internal Server Error", "Something went wrong. Try again."))
 }
 
-/// Commands by the id the phone gave them, so sending one again never runs it twice.
-struct Heard(parking_lot::Mutex<VecDeque<(String, Slot)>>);
-type Slot = Arc<tokio::sync::Mutex<Option<String>>>;
-
-static HEARD: Heard = Heard::new();
-
-impl Heard {
-    const fn new() -> Self { Self(parking_lot::Mutex::new(VecDeque::new())) }
-
-    /// A repeat waits for the first one. A refused command did not run, so it may be tried again.
-    async fn once(&self, id: &str, run: impl Future<Output = Result<String, Reply>>) -> Result<Reply, Reply> {
-        if id.is_empty() || id.len() > 100 { return Err(Reply::error("400 Bad Request", "Dive didn't understand this phone. Open the page again.")); }
-        let slot = {
-            let mut slots = self.0.lock();
-            match slots.iter().find(|(known, _)| known == id) {
-                Some((_, slot)) => Arc::clone(slot),
-                None => {
-                    if slots.len() >= 500 { slots.pop_front(); }
-                    slots.push_back((id.to_owned(), Slot::default()));
-                    Arc::clone(&slots[slots.len() - 1].1)
-                }
-            }
-        };
-        let mut heard = slot.lock().await;
-        if heard.is_none() { *heard = Some(run.await?); }
-        Ok(ok(json!({ "heard": *heard })))
-    }
-}
-
 async fn text(request: &Request, phone: &Phone) -> Result<Reply, Reply> {
     let Text { id, text } = json_body(request)?;
     let text = text.trim();
     if text.is_empty() { return Err(Reply::error("400 Bad Request", "Type a command first.")); }
     if text.len() > MAX_COMMAND { return Err(Reply::error("413 Content Too Large", "That is too long for one command.")); }
-    HEARD.once(&id, async { command(&phone.hub, text, mac::locked()) }).await
+    Ok(ok(json!({ "state": QUEUE.text(&phone.desk(), &id, text)? })))
 }
 
 async fn voice(request: &Request, phone: &Phone) -> Result<Reply, Reply> {
     let id = request.query.split('&').find_map(|part| part.strip_prefix("id=")).unwrap_or_default();
-    HEARD.once(id, async {
-        let stops = phone.hub.cancel_epoch();
-        let words = phone.voice.transcribe(samples(&request.body));
-        let words = tokio::task::spawn_blocking(move || words.recv_timeout(Duration::from_secs(60))).await;
-        let words = match words {
-            Ok(Ok(Ok(words))) => words,
-            Ok(Ok(Err(e))) => return Err(Reply::error("503 Service Unavailable", format!("{e:#}"))),
-            _ => return Err(Reply::error("503 Service Unavailable", "The speech model didn't answer. Try again.")),
-        };
-        if words.trim().is_empty() {
-            return Err(Reply::json("422 Unprocessable Content", json!({ "error": "Didn't catch that. Try again.", "reason": "silence" })));
-        }
-        let voice = phone.config.read().voice.clone();
-        spoken(&phone.hub, phone.voice.corrector(), &voice, &words, stops, mac::locked())
-    }).await
+    if QUEUE.voice(&phone.desk(), id, &request.body)? {
+        let phone = phone.clone();
+        tokio::spawn(async move {
+            let ears = phone.clone();
+            QUEUE.hear(&phone, move |sound| write_down(&ears, sound)).await;
+        });
+    }
+    Ok(Reply::json("202 Accepted", json!({ "state": "hearing" })))
 }
 
-/// Follows the settings for speech at the Mac. `stops` is the hub's cancel epoch from when the recording arrived.
-fn spoken(hub: &SteeringHub, corrector: &ContextSpeechCorrector, voice: &VoiceConfig, words: &str, stops: u64, locked: bool) -> Result<String, Reply> {
-    let corrected = voice.contextual_correction.then(|| {
-        // The same rule as `TranscribeEngine::allows_fuzzy_names`, which only the voice thread can ask.
-        corrector.correct_with(words, SpeechModel::from_path(&voice.stt_model_path) != SpeechModel::Qwen3Asr).corrected
-    });
-    let text = corrected.as_deref().unwrap_or(words).trim();
-    if stops != hub.cancel_epoch() && classify_speech_signal(text) != SteerSignal::Stop {
-        return Err(Reply::json("409 Conflict", json!({ "heard": text, "error": "Dive was stopped before it heard this. Send it again if you still want it." })));
+fn write_down(phone: &Phone, mut sound: File) -> Result<String, String> {
+    let mut pcm = Vec::new();
+    sound.read_to_end(&mut pcm).map_err(|e| format!("Your Mac couldn't read this recording: {e}"))?;
+    // The same model writes down what is said at the Mac. Let someone who is talking there finish.
+    for _ in 0..150 {
+        if !phone.voice.is_listening() || phone.voice.ui_state().partial_transcript.trim().is_empty() { break; }
+        std::thread::sleep(Duration::from_millis(100));
     }
-    command(hub, text, locked)
+    // Loading another model or a long recording on a slow Mac takes a while.
+    let words = phone.voice.transcribe(samples(&pcm)).recv_timeout(Duration::from_secs(300))
+        .map_err(|_| "The speech model didn't answer. Try again.")?.map_err(|e| format!("{e:#}"))?;
+    let voice = phone.config.read().voice.clone();
+    Ok(correct(phone.voice.corrector(), &voice, words))
+}
+
+/// Follows the settings for speech at the Mac.
+fn correct(corrector: &ContextSpeechCorrector, voice: &VoiceConfig, words: String) -> String {
+    if !voice.contextual_correction { return words; }
+    // The same rule as `TranscribeEngine::allows_fuzzy_names`, which only the voice thread can ask.
+    corrector.correct_with(&words, SpeechModel::from_path(&voice.stt_model_path) != SpeechModel::Qwen3Asr).corrected
 }
 
 fn samples(pcm: &[u8]) -> Vec<f32> {
     pcm.chunks_exact(2).map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.).collect()
-}
-
-/// Does what the words say, as if they were said at the Mac. Sent while a task runs, they steer it.
-fn command(hub: &SteeringHub, text: &str, locked: bool) -> Result<String, Reply> {
-    if classify_speech_signal(text) == SteerSignal::Stop {
-        hub.request_cancel();
-        return Ok(text.to_owned());
-    }
-    if locked {
-        return Err(Reply::json("423 Locked", json!({ "heard": text, "error": "Your Mac is locked. Unlock it, then ask again." })));
-    }
-    if let Some(commands) = buadive_core::app_command::parse(text) {
-        hub.send_app_commands(&commands);
-    } else {
-        mac::wake_display();
-        hub.send(SteerEvent::text_final(text, text.split_whitespace().count()).in_session(next_session()));
-    }
-    Ok(text.to_owned())
 }
 
 fn save(path: &std::path::Path, items: Vec<String>) -> Reply {
@@ -247,12 +211,15 @@ pub(super) fn state(phone: &Phone) -> Value {
     let voice = phone.config.read().voice.clone();
     let approval = crate::confirm::waiting();
     let (activity, detail) = activity(&status, approval.is_some());
+    // Before the conversation, so a message on its way there is in one of them.
+    let queue = QUEUE.state(&phone.desk());
     json!({
         "running": status.running,
         "activity": activity,
         "detail": detail,
         "locked": mac::locked(),
         "thread": current_run(phone, status.running).and_then(|id| threads::one(&phone.harness.traces, &id)).unwrap_or_else(threads::empty),
+        "queue": queue,
         "approval": approval.map(|(id, asked)| json!({ "id": id, "action": asked.action, "target": asked.target, "detail": asked.detail })),
         "speech": speech::state(&voice, &phone.voice.ui_state()),
         "monitors": mac::monitors(),
@@ -282,8 +249,21 @@ fn activity(status: &LiveStatus, asking: bool) -> (&'static str, Option<String>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use buadive_core::{AppConfig, RunTrace, TraceEvent, TraceEventKind, TraceStore};
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use buadive_core::{AppConfig, RunTrace, SteerEvent, SteeringHub, TraceEvent, TraceEventKind, TraceStore};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    /// What tests see instead of the real lock screen.
+    pub static LOCKED: AtomicBool = AtomicBool::new(false);
+    /// These tests share the one queue.
+    static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn alone() -> tokio::sync::MutexGuard<'static, ()> {
+        let alone = ALONE.lock().await;
+        LOCKED.store(false, Ordering::SeqCst);
+        QUEUE.clear();
+        alone
+    }
 
     fn body(reply: &Reply) -> Value {
         serde_json::from_slice(&reply.body).unwrap()
@@ -316,73 +296,12 @@ mod tests {
         respond(request(method, path, body), phone).await.unwrap()
     }
 
-    #[tokio::test]
-    async fn a_repeated_command_waits_for_the_first_and_runs_once() {
-        let heard = Heard::new();
-        let runs = AtomicUsize::new(0);
-        let (go, wait) = tokio::sync::oneshot::channel::<()>();
-        let first = heard.once("a", async { let _ = wait.await; runs.fetch_add(1, Ordering::SeqCst); Ok("Open Chrome".into()) });
-        let again = heard.once("a", async { runs.fetch_add(1, Ordering::SeqCst); Ok("something else".into()) });
-        let other = async {
-            assert!(heard.once("b", async { Ok("Open mail".into()) }).await.is_ok(), "another command doesn't wait");
-            go.send(()).unwrap();
-        };
-        let (first, again, ()) = tokio::join!(first, again, other);
-        for reply in [first, again, heard.once("a", async { panic!("ran again") }).await] {
-            assert_eq!(body(&reply.ok().unwrap()), json!({ "heard": "Open Chrome" }));
-        }
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
-        assert!(heard.once("", async { panic!("no id") }).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn a_command_that_did_not_run_can_be_sent_again() {
-        let heard = Heard::new();
-        let refused = heard.once("a", async { Err(Reply::error("423 Locked", "Locked")) }).await.err().unwrap();
-        assert_eq!(refused.status, "423 Locked");
-        // The first one is given up while the words are being written down.
-        let gone = tokio::time::timeout(Duration::from_millis(5), heard.once("a", std::future::pending())).await;
-        assert!(gone.is_err());
-        assert_eq!(body(&heard.once("a", async { Ok("Open Chrome".into()) }).await.ok().unwrap())["heard"], "Open Chrome");
-    }
-
-    #[test]
-    fn words_go_where_they_would_at_the_mac() {
-        let hub = SteeringHub::new();
-        let mut events = hub.subscribe();
-        let mut app = hub.subscribe_app_commands();
-        let locked = command(&hub, "Open Chrome", true).err().unwrap();
-        assert_eq!((locked.status, &body(&locked)["heard"]), ("423 Locked", &json!("Open Chrome")));
-        assert!(events.try_recv().is_err());
-        assert_eq!(command(&hub, "Hide the notch", false).ok().unwrap(), "Hide the notch");
-        assert!(app.try_recv().is_ok() && events.try_recv().is_err());
-        assert!(command(&hub, "Stop", true).is_ok(), "Stop also works while locked");
-        assert!(hub.is_cancelled());
-    }
-
-    #[test]
-    fn a_recording_is_dropped_when_stop_came_after_it() {
-        let hub = SteeringHub::new();
-        let mut events = hub.subscribe();
-        let (corrector, voice) = (ContextSpeechCorrector::new(), VoiceConfig::default());
-        let stops = hub.cancel_epoch();
-        hub.request_cancel();
-        let _ = events.try_recv();
-        let late = spoken(&hub, &corrector, &voice, "Hide the notch", stops, false);
-        assert_eq!(late.err().map(|r| r.status), Some("409 Conflict"));
-        assert!(spoken(&hub, &corrector, &voice, "Stop", stops, false).is_ok());
-        let _ = hub.subscribe_app_commands();
-        assert!(spoken(&hub, &corrector, &voice, "Hide the notch", hub.cancel_epoch(), false).is_ok());
-    }
-
     #[test]
     fn a_recording_is_corrected_like_speech_at_the_mac() {
-        let hub = SteeringHub::new();
         let corrector = ContextSpeechCorrector::new();
         corrector.set_installed_apps(vec!["Kalendar".into()]);
         let mut voice = VoiceConfig { stt_model_path: SpeechModel::GigaAm.file_name().into(), ..Default::default() };
-        // Locked, so nothing is sent on.
-        let heard = |voice: &VoiceConfig| body(&spoken(&hub, &corrector, voice, "Buka kalender", 0, true).err().unwrap())["heard"].clone();
+        let heard = |voice: &VoiceConfig| correct(&corrector, voice, "Buka kalender".into());
         assert_eq!(heard(&voice), "Buka Kalendar");
         voice.contextual_correction = false;
         assert_eq!(heard(&voice), "Buka kalender");
@@ -393,6 +312,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "writes to the home folder: point HOME at a temporary buadive-test- folder first"]
     async fn a_command_of_absurd_length_is_refused() {
+        let _alone = alone().await;
         let phone = phone();
         let long = json!({ "id": "long", "text": "a".repeat(MAX_COMMAND + 1) }).to_string();
         assert_eq!(call(&phone, "POST", "/api/text", &long).await.status, "413 Content Too Large");
@@ -441,9 +361,10 @@ mod tests {
     #[tokio::test]
     #[ignore = "writes to the home folder: point HOME at a temporary buadive-test- folder first"]
     async fn requests_reach_their_answers() {
+        let _alone = alone().await;
         let phone = phone();
         let state = body(&call(&phone, "GET", "/api/state", "").await);
-        for key in ["running", "activity", "detail", "locked", "thread", "approval", "speech", "monitors", "screen_sharing", "android_app", "version"] {
+        for key in ["running", "activity", "detail", "locked", "thread", "queue", "approval", "speech", "monitors", "screen_sharing", "android_app", "version"] {
             assert!(state.as_object().unwrap().contains_key(key), "{key}");
         }
         assert_eq!((&state["activity"], &state["thread"]), (&json!("Ready"), &json!({ "id": null, "turns": [] })));
@@ -468,7 +389,10 @@ mod tests {
             ("POST", "/api/text", "Open Chrome", "400 Bad Request"),
             ("POST", "/api/text", r#"{"id":"x","text":"  "}"#, "400 Bad Request"),
             ("POST", "/api/voice", "", "400 Bad Request"),
-            ("POST", "/api/voice?id=v1", "", "503 Service Unavailable"),
+            ("POST", "/api/voice?id=v1", "", "202 Accepted"),
+            ("POST", "/api/voice?id=v1", "", "202 Accepted"),
+            ("POST", "/api/queue", r#"{"id":"gone","do":"now"}"#, "409 Conflict"),
+            ("POST", "/api/queue", r#"{"id":"gone","do":"later"}"#, "400 Bad Request"),
             ("POST", "/api/approval", r#"{"id":"gone","allow":true}"#, "409 Conflict"),
             ("POST", "/api/approval", r#"{"id":"gone"}"#, "400 Bad Request"),
             ("POST", "/api/model", r#"{"id":"nope"}"#, "404 Not Found"),
@@ -477,6 +401,7 @@ mod tests {
         ] {
             assert_eq!(call(&phone, method, path, sent).await.status, status, "{method} {path} {sent}");
         }
+        assert_eq!(body(&call(&phone, "POST", "/api/stop", "").await), json!({ "removed": 0 }));
         assert_eq!(body(&call(&phone, "GET", "/api/models", "").await)["models"].as_array().unwrap().len(), 5);
         assert!(respond(request("GET", "/api/text", ""), &phone).await.is_none());
         assert!(respond(request("GET", "/api/pair/1", ""), &phone).await.is_none());
@@ -491,6 +416,7 @@ mod tests {
     #[ignore = "writes to the home folder: point HOME at a temporary buadive-test- folder first"]
     async fn a_real_conversation_reads_back_turn_by_turn() {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let _alone = alone().await;
         let phone = phone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut cfg = AppConfig { provider: buadive_core::ProviderKind::OpenAiByok, animate_cursor: false, ..Default::default() };
@@ -540,5 +466,204 @@ mod tests {
             ("Check the fifth item", "Stopped.", false),
             ("Check the sixth item", "Stopped.", false),
         ]);
+    }
+
+    /// A model that says every goal is done, after a moment. Goals with "slow" take until `go`.
+    async fn stand_in(go: Arc<tokio::sync::Notify>) -> AppConfig {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = AppConfig { provider: buadive_core::ProviderKind::OpenAiByok, animate_cursor: false,
+            voice: VoiceConfig { enabled: false, ..Default::default() }, ..Default::default() };
+        cfg.byok.openai_base_url = format!("http://{}", listener.local_addr().unwrap());
+        cfg.byok.openai_api_key = "test".into();
+        tokio::spawn(async move {
+            loop {
+                let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+                let go = Arc::clone(&go);
+                tokio::spawn(async move {
+                    let mut length = 0;
+                    loop {
+                        let mut line = String::new();
+                        if stream.read_line(&mut line).await.unwrap_or(0) == 0 { return; }
+                        if line.trim().is_empty() { break; }
+                        if let Some(n) = line.to_lowercase().strip_prefix("content-length: ") { length = n.trim().parse().unwrap(); }
+                    }
+                    let mut sent = vec![0; length];
+                    stream.read_exact(&mut sent).await.unwrap();
+                    let sent: Value = serde_json::from_slice(&sent).unwrap();
+                    let prompt = sent["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+                    let goal = prompt.rsplit("USER GOAL: ").next().unwrap().split("\\n").next().unwrap().to_owned();
+                    if goal.contains("slow") { go.notified().await } else { tokio::time::sleep(Duration::from_millis(30)).await }
+                    let content = json!({ "done": format!("{} finished", goal.trim_matches('"')) }).to_string();
+                    let answer = json!({ "choices": [{ "message": { "content": content } }] }).to_string();
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n", answer.len());
+                    let _ = stream.get_mut().write_all((head + &answer).as_bytes()).await;
+                });
+            }
+        });
+        cfg
+    }
+
+    /// The whole of Dive that runs tasks, with the stand-in model.
+    async fn working() -> (Phone, Arc<tokio::sync::Notify>) {
+        let go = Arc::new(tokio::sync::Notify::new());
+        let phone = phone();
+        *phone.config.write() = stand_in(Arc::clone(&go)).await;
+        // An invalid window keeps the test from reading the real desktop.
+        tokio::spawn(crate::start_tasks(phone.clone(), phone.hub.subscribe(), Some(-1)));
+        (phone, go)
+    }
+
+    async fn say(phone: &Phone, text: &str) -> Value {
+        body(&call(phone, "POST", "/api/text", &json!({ "id": text, "text": text }).to_string()).await)
+    }
+
+    /// A recording of these words. They are read back by a fake speech model that takes a moment.
+    fn record(phone: &Phone, words: &str) {
+        if QUEUE.voice(&phone.desk(), &buadive_core::Uuid::new_v4().to_string(), words.as_bytes()).ok().unwrap() {
+            let phone = phone.clone();
+            tokio::spawn(async move {
+                QUEUE.hear(&phone, |mut sound: File| {
+                    std::thread::sleep(Duration::from_millis(40));
+                    let mut words = String::new();
+                    sound.read_to_string(&mut words).unwrap();
+                    assert!(!words.contains("crash"), "the speech model crashed");
+                    if words.contains("broken") { Err("The speech model isn't ready.".into()) } else { Ok(words) }
+                }).await;
+            });
+        }
+    }
+
+    async fn until(phone: &Phone, what: &str, seen: impl Fn(&Value) -> bool) -> Value {
+        for _ in 0..4000 {
+            let state = super::state(phone);
+            if seen(&state) { return state; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{what}: {}", super::state(phone));
+    }
+
+    fn turns(state: &Value) -> Vec<(String, String)> {
+        state["thread"]["turns"].as_array().unwrap().iter()
+            .map(|t| (t["you"].as_str().unwrap().into(), t["dive"].as_str().unwrap_or("…").into())).collect()
+    }
+
+    fn rest(state: &Value) -> bool { state["running"] == false && state["queue"].as_array().unwrap().iter().all(|m| m["state"] == "failed") }
+    fn finished(of: &[&str]) -> Vec<(String, String)> { of.iter().map(|t| (t.to_string(), format!("{t} finished"))).collect() }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "writes to the home folder: point HOME at a temporary buadive-test- folder first"]
+    async fn ten_quick_messages_become_ten_turns_in_order() {
+        let _alone = alone().await;
+        let (phone, go) = working().await;
+        let said: Vec<String> = ["slow start", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth"]
+            .iter().map(|n| format!("Check the {n} item")).collect();
+        assert_eq!(say(&phone, &said[0]).await["state"], "running");
+        until(&phone, "the first one runs", |s| turns(s).len() == 1).await;
+        for (n, text) in said.iter().enumerate().skip(1) {
+            if n % 3 == 0 { assert_eq!(say(&phone, text).await["state"], "waiting"); } else { record(&phone, text); }
+        }
+        record(&phone, "broken");
+        record(&phone, "crash");
+        let state = until(&phone, "everything is written down while the task runs",
+            |s| s["queue"].as_array().unwrap().iter().all(|m| m["state"] != "hearing")).await;
+        assert_eq!((state["running"].as_bool(), turns(&state).len(), state["queue"].as_array().unwrap().len()), (Some(true), 1, 11));
+        // No message may be missing or shown twice at any time.
+        let watched = phone.clone();
+        let watch = tokio::task::spawn_blocking(move || loop {
+            let state = super::state(&watched);
+            let waiting = state["queue"].as_array().unwrap().iter().filter(|m| m["state"] != "failed").count();
+            assert!((10..=11).contains(&(turns(&state).len() + waiting)), "{state}");
+            if rest(&state) && turns(&state).len() == 10 { break; }
+        });
+        go.notify_one();
+        let state = until(&phone, "all ten", |s| rest(s) && turns(s).len() == 10).await;
+        watch.await.unwrap();
+        assert_eq!(turns(&state), finished(&said.iter().map(String::as_str).collect::<Vec<_>>()));
+        assert!(state["thread"]["turns"].as_array().unwrap().iter().all(|t| t["ok"] == true));
+        assert_eq!((&state["queue"][0]["reason"], &state["queue"][1]["reason"]),
+            (&json!("The speech model isn't ready."), &json!("The speech model didn't answer. Try again.")));
+        assert_eq!(phone.harness.traces.with_runs(<[_]>::len), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "writes to the home folder: point HOME at a temporary buadive-test- folder first"]
+    async fn stop_in_the_middle_ends_the_task_and_what_waits() {
+        let _alone = alone().await;
+        let (phone, _go) = working().await;
+        for round in 0..20 {
+            let slow = format!("Check the slow item {round}");
+            say(&phone, &slow).await;
+            until(&phone, "it runs", |s| turns(s).last().is_some_and(|t| t.0 == slow)).await;
+            for n in 0..3 { say(&phone, &format!("Check number {n} of {round}")).await; }
+            if round % 2 == 0 {
+                assert_eq!(body(&call(&phone, "POST", "/api/stop", "").await), json!({ "removed": 3 }));
+            } else {
+                record(&phone, &if round % 4 == 1 { "Stop.".to_owned() } else { "stop it".into() });
+                until(&phone, "Stop is heard", |_| phone.hub.is_cancelled()).await;
+            }
+            // Sent while the stopped task is still ending.
+            let after = format!("Check what is after {round}");
+            say(&phone, &after).await;
+            let state = until(&phone, "the one after Stop", |s| rest(s) && turns(s).last().is_some_and(|t| t.0 == after)).await;
+            assert_eq!(turns(&state)[round * 2..], [(slow, "Stopped.".to_owned()), (after.clone(), format!("{after} finished"))]);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "writes to the home folder: point HOME at a temporary buadive-test- folder first"]
+    async fn now_remove_new_and_a_locked_mac_with_the_real_harness() {
+        let _alone = alone().await;
+        let (phone, go) = working().await;
+        say(&phone, "Check the slow item").await;
+        until(&phone, "it runs", |s| turns(s).len() == 1 && s["activity"] == "Thinking").await;
+        for text in ["Check the second item", "Check the third item", "Check the fourth item", "Check the fifth item"] { say(&phone, text).await; }
+        let queue = |id: &str, what: &str| json!({ "id": id, "do": what }).to_string();
+        assert_eq!(call(&phone, "POST", "/api/queue", &queue("Check the third item", "remove")).await.status, "200 OK");
+        assert_eq!(call(&phone, "POST", "/api/queue", &queue("Check the fourth item", "now")).await.status, "200 OK");
+        let state = until(&phone, "the fourth is done first", |s| turns(s).get(1).is_some_and(|t| t.1.ends_with("finished"))).await;
+        assert_eq!(turns(&state)[1], finished(&["Check the fourth item"])[0]);
+        assert_eq!(state["queue"].as_array().unwrap().len(), 2, "the first one goes on before the others");
+
+        call(&phone, "POST", "/api/new", "").await;
+        say(&phone, "Check the new item").await;
+        LOCKED.store(true, Ordering::SeqCst);
+        assert_eq!(call(&phone, "POST", "/api/text", r#"{"id":"x","text":"Check the lock"}"#).await.status, "423 Locked");
+        // The request the interruption gave up may still be there to take the first one.
+        for _ in 0..2 { go.notify_one(); tokio::time::sleep(Duration::from_millis(100)).await; }
+        let state = until(&phone, "the first one ends", |s| s["running"] == false).await;
+        assert_eq!(turns(&state), finished(&["Check the slow item", "Check the fourth item"]));
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let state = super::state(&phone);
+        assert_eq!((state["running"].as_bool(), state["queue"].as_array().unwrap().len()), (Some(false), 3));
+
+        LOCKED.store(false, Ordering::SeqCst);
+        let state = until(&phone, "the rest", |s| rest(s) && turns(s) == finished(&["Check the new item"])).await;
+        let threads = body(&call(&phone, "GET", "/api/threads", "").await);
+        assert_eq!((threads["threads"].as_array().unwrap().len(), &threads["threads"][0]["id"]), (2, &state["thread"]["id"]));
+        let old = body(&call(&phone, "GET", &format!("/api/threads/{}", threads["threads"][1]["id"].as_str().unwrap()), "").await);
+        assert_eq!(turns(&json!({ "thread": old })),
+            finished(&["Check the slow item", "Check the fourth item", "Check the second item", "Check the fifth item"]));
+    }
+
+    /// Someone talks at the Mac while a phone's messages run one after the other.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "writes to the home folder: point HOME at a temporary buadive-test- folder first"]
+    async fn commands_at_the_mac_get_between_messages_without_losing_one() {
+        let _alone = alone().await;
+        let (phone, _go) = working().await;
+        let sent: Vec<String> = (0..40).map(|n| format!("Check phone number {n}")).collect();
+        for text in &sent { say(&phone, text).await; }
+        for spoken in 0..60 {
+            let text = format!("Check the report {spoken}");
+            phone.hub.send(SteerEvent::voice_final(&text, 4).in_session(buadive_voice::next_session()));
+            tokio::time::sleep(Duration::from_millis(37 + spoken % 7 * 31)).await;
+        }
+        let state = until(&phone, "the end", rest).await;
+        let turns = turns(&state);
+        let phones: Vec<_> = turns.iter().filter(|t| t.0.contains("phone")).map(|t| t.0.clone()).collect();
+        assert_eq!(phones, sent, "each once, in order");
+        assert!(turns.len() > sent.len());
+        assert!(turns.iter().all(|t| t.1 != "…"));
     }
 }
