@@ -1,0 +1,94 @@
+// The Mac's side of docs/phone.md, without a Mac. `node mock.mjs [port]` to look at the pages by hand.
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+
+const WEB = process.env.WEB ?? path.join(import.meta.dirname, '../../src/phone/web');
+const TYPES = { html: 'text/html; charset=utf-8', css: 'text/css', js: 'text/javascript', png: 'image/png', woff2: 'font/woff2', webmanifest: 'application/manifest+json' };
+const CSP = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' blob: data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const PICTURE = fs.readFileSync(path.join(WEB, 'icon-512.png'));
+
+export function turn(you, dive = null, at = Date.now(), ok = true) { return { id: randomUUID(), you, dive, ok: dive === null ? null : ok, at }; }
+
+export class Mock {
+  constructor() { this.reset(); this.sockets = new Set(); this.server = http.createServer((q, r) => this.answer(q, r)); this.lines = new Set(); this.server.on('connection', s => { this.lines.add(s); s.on('close', () => this.lines.delete(s)); }); this.server.on('upgrade', (q, socket) => this.upgrade(q, socket)); }
+  reset() {
+    this.paired = true; this.why = 'unpaired'; this.faults = {}; this.log = []; this.pairing = { code: 'good', number: '47', state: 'waiting' }; this.answers = new Map(); this.down = this.hang = false; this.sockets_down = false; this.auto = true;
+    this.heard = 'Open Chrome'; this.reply = 'Chrome is open.'; this.clipboard = 'From the Mac'; this.saved = ['Open my calendar', 'Mute the sound', 'Show my downloads', 'Close all Finder windows'];
+    this.models = [['cohere', 'Cohere Transcribe 2 Nano', '14 languages. Fast.', 300, true], ['whisper', 'Whisper v3', 'English. Slower, hears the whole sentence.', 1500, true], ['gigaam', 'GigaAM v4', 'Russian and English.', 220, false]].map(([id, label, about, mb, installed]) => ({ id, label, about, mb, installed, active: id === 'cohere' }));
+    this.phone = { name: 'Test phone', mode: 'tailscale', mac: 'Test Mac', pin: null };
+    this.state = { running: false, activity: 'Ready', detail: null, locked: false, thread: { id: 't1', turns: [turn('Open my calendar', 'Your calendar is open.', Date.now() - 60000)] }, approval: null,
+      speech: { id: 'cohere', label: 'Cohere Transcribe 2 Nano', claude: false, download: null, error: null }, monitors: [{ id: 1, main: true, x: 0, y: 0, w: 1440, h: 900 }], screen_sharing: true, android_app: true, version: '1' };
+    this.past = [{ id: 'p1', title: 'Rename the photos on my desktop', count: 3, at: Date.now() - 20 * 60000, turns: [turn('Rename the photos on my desktop', 'Renamed 12 photos.')] }, { id: 'p2', title: 'Turn on Do Not Disturb', count: 1, at: Date.now() - 3600000, turns: [turn('Turn on Do Not Disturb', 'Done.')] }];
+  }
+  /** Takes the first free port from `port` on, and says which. */
+  async listen(port) { for (;; port++) try { await new Promise((done, fail) => this.server.once('error', fail).listen(port, '127.0.0.1', done)); return port; } catch (e) { if (e.code !== 'EADDRINUSE') throw e; } }
+  close() { this.lines.forEach(s => s.destroy()); return new Promise(done => this.server.close(done)); }
+  /** Changes what the Mac says and tells every open page. */
+  set(change) { Object.assign(this.state, change); this.tell(); }
+  tell() { for (const s of this.sockets) frame(s, JSON.stringify(this.state)); }
+  ping() { for (const s of this.sockets) frame(s, '{"ping":1}'); }
+  cutSockets() { for (const s of this.sockets) s.destroy(); this.sockets.clear(); }
+  /** The Mac is gone: open lines break and new ones are refused. */
+  off() { this.down = true; this.cutSockets(); this.server.closeAllConnections(); } on() { this.down = false; }
+  /** The Mac fell asleep: nothing breaks, nothing answers. */
+  sleep() { this.hang = true; this.cutSockets(); }
+  remove() { this.paired = false; this.why = 'removed'; this.cutSockets(); }
+  calls(p) { return this.log.filter(x => x.path === p); }
+  command(you) {
+    this.set({ running: true, activity: 'Acting', detail: 'Opening Chrome', thread: { id: this.state.thread.id ?? randomUUID(), turns: [...this.state.thread.turns, turn(you)] } });
+    if (this.auto) setTimeout(() => this.finish(), 300);
+  }
+  finish(text = this.reply) { const turns = this.state.thread.turns; turns[turns.length - 1] = { ...turns.at(-1), dive: text, ok: true }; this.set({ running: false, activity: 'Ready', detail: null, approval: null }); }
+
+  upgrade(q, socket) {
+    socket.on('error', () => {}); if (this.hang) return; if (this.down || this.sockets_down || !this.paired || q.url !== '/api/events' || new URL(q.headers.origin ?? 'x:').host !== q.headers.host) return socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+    const key = createHash('sha1').update(q.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${key}\r\n\r\n`); this.sockets.add(socket); socket.on('close', () => this.sockets.delete(socket)); socket.on('data', d => { if ((d[0] & 15) === 8) socket.end(Buffer.from([0x88, 0])); }); frame(socket, JSON.stringify(this.state));
+  }
+  async answer(q, r) {
+    const url = new URL(q.url, 'http://x'), p = url.pathname, parts = []; if (this.down) return q.socket.destroy(); if (this.hang) return;
+    for await (const c of q) parts.push(c); const body = Buffer.concat(parts), json = () => JSON.parse(body.toString() || '{}');
+    const send = (status, value, type = 'application/json', more = {}) => { r.writeHead(status, { 'Content-Type': type, 'Content-Security-Policy': CSP, 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff', ...more }); r.end(Buffer.isBuffer(value) ? value : JSON.stringify(value)); return true; };
+    const file = f => { try { send(200, fs.readFileSync(path.join(WEB, f)), TYPES[f.split('.').at(-1)]); } catch { send(404, { error: 'Not found.' }); } };
+    if (p === '/') return file('index.html'); if (p === '/sw.js' || p === '/manifest.webmanifest') return file(p.slice(1)); if (/^\/assets\/[\w./-]+$/.test(p)) return file(p.slice(8));
+    this.log.push({ path: p, method: q.method, body, id: url.searchParams.get('id'), json: q.headers['content-type'] === 'application/json' ? json() : null });
+    if (q.method === 'POST' && q.headers['x-dive'] !== '1') return send(403, { error: 'Missing X-Dive.' });
+    const fault = this.faults[p]; if (fault) { if (fault.once) delete this.faults[p]; if (fault.wait) await new Promise(done => setTimeout(done, fault.wait)); if (fault.drop) return q.socket.destroy(); if (fault.status) return send(fault.status, fault.body ?? { error: fault.error }); }
+    if (p === '/api/pair') {
+      const { code } = json(), cookie = { 'Set-Cookie': 'dive=1; HttpOnly; SameSite=Strict; Path=/' }; if (code === 'handoff') { this.paired = true; return send(200, { id: 'h', number: '11', state: 'allowed' }, undefined, cookie); }
+      return code === this.pairing.code ? send(200, { id: 'pair1', number: this.pairing.number, state: 'waiting' }) : send(410, { error: 'This code has expired.', reason: 'expired' });
+    }
+    if (p.startsWith('/api/pair/')) { if (this.pairing.state === 'allowed') { this.paired = true; return send(200, { state: 'allowed' }, undefined, { 'Set-Cookie': 'dive=1; HttpOnly; SameSite=Strict; Path=/' }); } return send(200, { state: this.pairing.state }); }
+    if (!this.paired) return send(401, { error: 'This phone is not connected.', reason: this.why });
+    const locked = () => this.state.locked && send(423, { error: 'Your Mac is locked. Unlock it, then ask again.' }), once = (id, make) => { if (!this.answers.has(id)) this.answers.set(id, make()); send(200, this.answers.get(id)); };
+    switch (`${q.method} ${p}`) {
+      case 'GET /api/state': return send(200, this.state);
+      case 'GET /api/screen.jpg': return this.state.locked ? send(503, { error: 'Your Mac is locked.' }) : send(200, this.picture ?? PICTURE, 'image/jpeg');
+      case 'POST /api/text': return locked() || once(json().id, () => { this.command(json().text); return { heard: json().text }; });
+      case 'POST /api/voice': return locked() || once(url.searchParams.get('id'), () => { this.command(this.heard); return { heard: this.heard }; });
+      case 'POST /api/stop': if (this.state.running) this.finish('Stopped.'); return send(200, {});
+      case 'POST /api/new': this.past.unshift({ id: this.state.thread.id, title: this.state.thread.turns.at(-1)?.you, count: this.state.thread.turns.length, at: Date.now(), turns: this.state.thread.turns }); this.set({ thread: { id: null, turns: [] } }); return send(200, {});
+      case 'GET /api/threads': { const t = this.state.thread; return send(200, { threads: [...(t.id ? [{ id: t.id, title: t.turns.at(-1).you, count: t.turns.length, at: Date.now(), open: true, running: this.state.running }] : []), ...this.past.map(({ turns, ...x }) => ({ ...x, open: false, running: false }))] }); }
+      case 'POST /api/approval': if (!this.state.approval || this.state.approval.id !== json().id) return send(409, { error: 'Already answered.' }); this.finish(json().allow ? 'The email is sent.' : 'Stopped. Nothing was sent.'); return send(200, {});
+      case 'GET /api/saved': return send(200, { items: this.saved });
+      case 'POST /api/saved': this.saved = json().items; return send(200, { items: this.saved });
+      case 'GET /api/clipboard': return this.clipboard ? send(200, { text: this.clipboard }) : send(404, { error: 'There is no copied text on your Mac.' });
+      case 'POST /api/clipboard': return locked() || (this.pasted = json().text, send(200, {}));
+      case 'GET /api/models': return send(200, { models: this.models });
+      case 'POST /api/model': { const m = this.models.find(x => x.id === json().id); if (m.installed) { this.models.forEach(x => x.active = x === m); this.set({ speech: { ...this.state.speech, id: m.id, label: m.label, download: null, error: null } }); } else this.set({ speech: { ...this.state.speech, download: { id: m.id, percent: 40 }, error: null } }); return send(200, {}); }
+      case 'POST /api/model/cancel': this.set({ speech: { ...this.state.speech, download: null } }); return send(200, {});
+      case 'POST /api/lock': this.set({ locked: true }); return send(200, {});
+      case 'GET /api/phone': return send(200, this.phone);
+      case 'POST /api/disconnect': this.paired = false; this.why = 'unpaired'; send(200, {}); return this.cutSockets();
+      case 'POST /api/handoff': return send(200, { url: `buadive://open?base=${encodeURIComponent('http://' + q.headers.host)}&code=handoff` });
+      case 'GET /app.apk': return this.state.android_app ? send(200, Buffer.from('apk'), 'application/vnd.android.package-archive') : send(404, { error: 'This Dive has no Android app.' });
+    }
+    if (p.startsWith('/api/threads/')) { const t = this.past.find(x => x.id === p.split('/')[3]) ?? (this.state.thread.id === p.split('/')[3] && this.state.thread); return t ? send(200, { id: t.id, turns: t.turns }) : send(404, { error: 'That conversation is gone.' }); }
+    send(404, { error: 'Not found.' });
+  }
+}
+function frame(socket, text) { const b = Buffer.from(text), head = b.length < 126 ? Buffer.from([0x81, b.length]) : Buffer.from([0x81, 126, b.length >> 8, b.length & 255]); socket.write(Buffer.concat([head, b])); }
+
+if (process.argv[1] === import.meta.filename) { const m = new Mock(), port = +(process.argv[2] ?? 18800); at = await m.listen(port); console.log(`http://localhost:${at}/`); }
