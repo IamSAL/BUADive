@@ -15,7 +15,7 @@ const u16 = n => Buffer.from([n >> 8 & 255, n & 255]);
 const u32 = n => Buffer.from([n >>> 24, n >> 16 & 255, n >> 8 & 255, n & 255]);
 
 /// WebSocket frames in and out of a socket, as a stream of bytes.
-class Pipe {
+export class Pipe {
   constructor(socket) {
     this.socket = socket;
     this.raw = this.data = Buffer.alloc(0);
@@ -35,6 +35,7 @@ class Pipe {
       const kind = this.raw[0] & 15;
       this.raw = this.raw.subarray(at + 4 + length);
       if (kind === 8) { this.close(1000); return; }
+      if (this.told) { this.told(body); continue; }
       this.data = Buffer.concat([this.data, body]);
       this.wake?.();
     }
@@ -72,6 +73,8 @@ export class FakeMac {
   pipes = [];
   /// Set to answer every further request for the picture, as a Mac with something moving does.
   frame = null;
+  /// A FakeControl, for a phone that may control this Mac.
+  fast = null;
   mode = 'on'; // 'on', 'off' (Screen Sharing is off) or 'reason' (refuses with a reason and closes)
   user = 'someone';
   password = 'pæss wørd';
@@ -83,13 +86,14 @@ export class FakeMac {
   async start(port) {
     this.http = createServer((req, res) => this.file(req, res));
     this.http.on('upgrade', (req, socket) => this.upgrade(req, socket));
-    await new Promise(ready => this.http.listen(port, '127.0.0.1', ready));
+    await new Promise((ready, fail) => this.http.once('error', fail).listen(port, '127.0.0.1', ready));
     this.url = `http://127.0.0.1:${port}/`;
   }
 
   upgrade(req, socket) {
     const accept = createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    if (req.url === '/api/control') return this.fast ? this.fast.serve(new Pipe(socket)) : new Pipe(socket).close(4003);
     const pipe = this.pipe = new Pipe(socket);
     this.pipes.push(pipe);
     if (this.mode === 'off') return pipe.close(4001);

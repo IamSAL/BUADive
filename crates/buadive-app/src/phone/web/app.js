@@ -11,7 +11,7 @@ const UP = 86, LEFT = 100, SLACK = 8;
 
 function remembered(key, fallback) { try { return JSON.parse(localStorage.getItem('dive.' + key)) ?? fallback; } catch { return fallback; } }
 function remember(key, value) { try { localStorage.setItem('dive.' + key, JSON.stringify(value)); } catch { /* a private window keeps nothing */ } }
-const prefs = { text: true, aloud: false, awake: true, swap: false, hide: false, setup: false, mode: 'tailscale', ...remembered('prefs', {}) };
+const prefs = { text: true, aloud: false, awake: true, swap: false, hide: false, pad: true, hinted: false, setup: false, mode: 'tailscale', ...remembered('prefs', {}) };
 const setPref = (k, v) => { prefs[k] = v; remember('prefs', prefs); };
 
 const s = { screen: 'loading', state: null, off: false, why: null, rec: null, ready: false, aim: null, n: 0, dx: 0, dy: 0, mine: 0, starting: [], gone: new Set(), all: false, edit: false, away: null, say: null, sayNote: '', unread: null, seen: new Map(), saved: null, tidy: false, pair: null, models: null, live: null, draft: { text: '', fix: '' }, shot: null, shotWhy: null };
@@ -181,7 +181,7 @@ const views = {
   },
   settings() {
     const alerts = native && notifying();
-    part('list', `<div class="list">${toggle('text', 'Text box', 'Type commands as well as speaking', prefs.text)}${toggle('aloud', 'Read answers aloud', 'On this phone, never on your Mac', prefs.aloud)}${toggle('awake', 'Keep screen on while Dive works', 'So you see when it finishes', prefs.awake)}${toggle('swap', 'Swap ⌘ and ⌥', 'If they are the wrong way round on the live screen', prefs.swap)}${row('model', 'Speech model', esc(s.state?.speech?.label ?? 'Not connected'))}${native ? row('notif', 'Notifications', native.notifications() !== 'on' ? 'Blocked by Android' : alerts.approvals && alerts.finished ? 'Approvals and finished tasks' : alerts.approvals ? 'Approvals only' : alerts.finished ? 'Finished tasks only' : 'Off')
+    part('list', `<div class="list">${toggle('text', 'Text box', 'Type commands as well as speaking', prefs.text)}${toggle('aloud', 'Read answers aloud', 'On this phone, never on your Mac', prefs.aloud)}${toggle('awake', 'Keep screen on while Dive works', 'So you see when it finishes', prefs.awake)}${s.state?.control && 'VideoDecoder' in window ? '' : toggle('swap', 'Swap ⌘ and ⌥', 'If they are the wrong way round on the live screen', prefs.swap)}${row('model', 'Speech model', esc(s.state?.speech?.label ?? 'Not connected'))}${native ? row('notif', 'Notifications', native.notifications() !== 'on' ? 'Blocked by Android' : alerts.approvals && alerts.finished ? 'Approvals and finished tasks' : alerts.approvals ? 'Approvals only' : alerts.finished ? 'Finished tasks only' : 'Off')
       : android && s.state?.android_app ? `<a class="btn li" href="/app.apk" download="BUA-Dive.apk" data-act="apk"><span>Get notifications<small>Installs the Android app</small></span>${I.next}</a>` : ''}${!native && !installed() && (ios || android) ? row('install', 'Add to home screen', 'Opens Dive full screen, like an app') : ''}
       <h2 class="grp">Connected to</h2><div class="li"><span>${esc(s.phone?.mac || 'Your Mac')}<small>${prefs.mode === 'wifi' ? 'On this Wi-Fi only' : 'Over Tailscale, from any network'}</small></span></div><button type="button" class="li" data-act="bye"><span class="danger">Disconnect this phone</span></button></div>`);
   },
@@ -205,11 +205,12 @@ const views = {
     main.classList.toggle('signin', form); main.classList.toggle('keys', !!l.keys);
     const seg = many_ ? `<div class="seg" role="group" aria-label="Monitor">${[['all', 'All', 'All monitors'], ...monitors().map((m, i) => [m.id, i + 1, 'Monitor ' + (i + 1)])].map(([id, n, name]) => `<button type="button" data-act="mon" data-i="${esc(id)}" aria-pressed="${String(l.mon) === String(id)}" aria-label="${name}">${n}</button>`).join('')}</div>` : '';
     part('head', form ? head('Control your Mac') : l.keys ? head('Your Mac', btn('keys', 'wb', 'Done')) : head(live && many_ && !s.state?.locked ? '<span class="live-t">Your Mac</span>' : 'Your Mac', (live && s.state?.running && s.rec !== 'live' ? '<button type="button" class="ib" data-act="stop" aria-label="Stop"><i class="stopsq"></i></button>' : '') + (live && !s.state?.locked ? seg + icon('lock', 'lock', 'Lock Mac') : '')));
-    const over = (title, text, act) => `<div class="state" role="status"><b>${title}</b><span>${text}</span>${btn('again', 'wb', act)}</div>`;
+    const over = (title, text, act, more = '') => `<div class="state" role="status"><b>${title}</b><span>${text}</span>${btn('again', 'wb', act)}${more}</div>`;
+    const setting = (title, text, name) => over(title, `On your Mac, open System Settings, Privacy &amp; Security, ${name} and turn on BUA Dive. ${text}`, 'Try again', btn('sharing', 'quiet', 'Use Screen Sharing for now'));
     part('over', l.kind === 'connecting' ? '<div class="state" role="status"><i class="spin l"></i><b>Connecting to your Mac</b></div>' : l.kind === 'lost' ? over('The live screen stopped', 'The connection dropped. You can still talk to Dive below.', 'Reconnect')
-      : l.kind === 'broken' ? over("The live screen didn't open", 'It could not be loaded from your Mac.', 'Try again') : l.kind === 'sharing-off' ? over('Screen Sharing is off', 'On your Mac, open System Settings, General, Sharing and turn on Screen Sharing.', 'Try again') : l.label ? `<div class="sent" role="status">${esc(l.label)}</div>` : '');
+      : l.kind === 'broken' ? over("The live screen didn't open", 'It could not be loaded from your Mac.', 'Try again') : l.kind === 'sharing-off' ? over('Screen Sharing is off', 'On your Mac, open System Settings, General, Sharing and turn on Screen Sharing.', 'Try again') : l.kind === 'elsewhere' ? over('Control is open somewhere else', 'It was opened again on this phone, in another tab or in the app.', 'Use it here') : l.kind === 'no-recording' ? setting("Dive can't see your screen", 'Then open Dive again if macOS asks.', 'Screen &amp; System Audio Recording') : l.kind === 'no-access' ? setting("Dive can't use your mouse and keyboard", '', 'Accessibility') : l.weak ? '<div class="sent" role="status">Reconnecting</div>' : l.label ? `<div class="sent" role="status">${esc(l.label)}</div>` : '');
     $('.view').hidden = form; part('note', notice() ? `<div class="sent now" role="status">${esc(notice())}</div>` : '');
-    part('form', form ? `<form class="form" data-form="signin"><p>Sign in with the name and password you use on your Mac.</p><label>Name<input name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required value="${esc(l.name)}"></label><label>Password<input name="password" type="password" autocomplete="current-password" required ${l.wrong ? 'aria-invalid="true" aria-describedby="bad"' : ''}></label>${l.wrong ? '<p class="bad" id="bad" role="alert">That name or password isn\'t right. Use the ones you unlock your Mac with.</p>' : ''}<button class="wb">Connect</button><small>Dive doesn't save your password.</small></form>` : '');
+    part('form', form ? `<form class="form" data-form="signin"><p>${l.locked || s.state?.locked ? 'Your Mac is locked. ' : ''}Sign in with the name and password you use on your Mac.${l.locked || s.state?.locked ? ' Then you can unlock it here.' : 'VideoDecoder' in window && !l.plain ? ' This phone only needs it once.' : ''}</p><label>Name<input name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required value="${esc(l.name)}"></label><label>Password<input name="password" type="password" autocomplete="current-password" required ${l.wrong ? 'aria-invalid="true" aria-describedby="bad"' : ''}></label>${l.wrong ? '<p class="bad" id="bad" role="alert">That name or password isn\'t right. Use the ones you unlock your Mac with.</p>' : ''}<button class="wb">Connect</button><small>Dive doesn't save your name or password.</small></form>` : '');
     part('last', form || l.keys ? '' : `<div class="last"><span>${esc(lastLine())}</span></div>`);
     $('.dock').hidden = form || !!l.keys; part('said', s.rec === 'live' && !l.label ? `<div class="sent said">${esc(talking.words || 'Listening')}</div>` : ''); sides();
     // Without the dock nobody could see that it still listens.
@@ -237,8 +238,8 @@ function lastLine() {
 function sides() {
   const l = s.live, live = s.screen === 'live' && l.kind === 'live', off = !live && s.off;
   const stop = `<button type="button" class="round" data-act="stop" aria-label="Stop"><i class="stopsq"></i></button>`;
-  part('sideL', live ? `<span style="display:contents">${tool('zoom', l.zoom ? 'Fit' : 'Zoom', 'zoom', `aria-pressed="${!!l.zoom}"`)}${tool('keys', 'Keys', 'keys')}</span>` : off ? '' : busy() ? stop : tool('saved', 'Saved', 'star'));
-  part('sideR', live ? `<span style="display:contents">${tool('clip', 'Clipboard', 'clip')}${tool('esc', 'Esc', 'esc')}</span>` : off ? '' : tool('clip', 'Clipboard', 'clip'));
+  part('sideL', live ? `<span style="display:contents">${tool('zoom', l.zoom ? 'Fit' : 'Zoom', 'zoom', `aria-pressed="${!!l.zoom}"`)}${tool('keys', 'Keys', 'keys')}<span class="mode" role="group" aria-label="How your finger works">${[['pad', 'Pad', 'Trackpad', true], ['touch', 'Touch', 'Touch', false]].map(([glyph, text, name, on]) => `<button type="button" data-act="hand" data-i="${glyph}" aria-label="${name}" aria-pressed="${prefs.pad === on}">${I[glyph]}${text}</button>`).join('')}</span></span>` : off ? '' : busy() ? stop : tool('saved', 'Saved', 'star'));
+  part('sideR', live ? `<span style="display:contents">${tool('clip', 'Clipboard', 'clip')}${tool('esc', 'Esc', 'esc')}<button type="button" class="space" data-act="space">${I.space}Space</button></span>` : off ? '' : tool('clip', 'Clipboard', 'clip'));
   part('halt', s.rec === 'live' && busy() && !s.off ? '<button type="button" class="tool" data-act="stop"><i class="stopsq"></i>Stop task</button>' : '');
   paint();
 }
@@ -406,8 +407,9 @@ function take(state) {
   if (state.approval && state.approval.id !== old?.approval?.id) { s.asked = Date.now(); buzz([40, 60, 40]); }
   if (s.screen === 'recent' && old && JSON.stringify([old.running, old.thread.id, old.thread.turns.length]) !== JSON.stringify([state.running, state.thread.id, state.thread.turns.length])) load.recent();
   if (s.live?.screen && JSON.stringify(state.monitors) !== JSON.stringify(old?.monitors)) { if (!monitors().some(m => m.id === s.live.mon) && s.live.mon !== 'all') s.live.mon = monitors()[0]?.id ?? 'all'; s.live.screen.setMonitors(state.monitors, s.live.mon); }
+  s.live?.screen?.setControl(!!state.control, state.locked);
   if (s.screen === 'model' && old && JSON.stringify([old.speech.id, old.speech.download?.id]) !== JSON.stringify([state.speech.id, state.speech.download?.id])) load.model();
-  if (back && s.live?.screen && ['live', 'lost'].includes(s.live.kind)) handlers.again();
+  if (back && s.live?.screen && ['live', 'lost'].includes(s.live.kind) && !s.live.screen.retry()) handlers.again();
   if (s.screen === 'loading') enter(); else update();
   if (first && !s.saved) api('/api/saved').then(got => { s.saved ??= got.items; update(); }, () => {});
 }
@@ -516,16 +518,21 @@ function disown() { out.paused = true; s.starting = []; out.fail(out.ready, 'Thi
 /* The live screen */
 async function openLive() {
   s.live?.screen?.close(); const l = s.live = { kind: 'connecting', mon: monitors()[0]?.id ?? 'all' }; update();
-  if (s.state?.screen_sharing === false) { l.kind = 'sharing-off'; return update(); }
+  if (sharingOff()) { l.kind = 'sharing-off'; return update(); }
   try {
     const { LiveScreen } = await import('/assets/live.js'); if (s.live !== l) return;
     l.screen = new LiveScreen($('.view'), {
-      onstatus: ({ kind, wrong }) => { if (s.live !== l) return; const was = l.kind; l.kind = kind; l.wrong = !!wrong; if (kind !== 'live') { if (l.keys) keys(false); l.zoom = false; } update(); if (kind === 'signin' && was !== 'signin') $(wrong ? '.form [type=password]' : '.form input')?.focus(); },
+      onstatus: ({ kind, wrong, weak, locked }) => { if (s.live !== l) return; const was = l.kind; l.kind = kind; l.wrong = !!wrong; l.weak = !!weak; l.locked = !!locked; if (kind !== 'live') { if (l.keys) keys(false); l.zoom = false; } update(); if (kind === 'live' && was !== 'live' && prefs.pad && !prefs.hinted) { setPref('hinted', true); say('Slide to move the cursor, tap to click', 5000); } if (kind === 'signin' && was !== 'signin') $(wrong ? '.form [type=password]' : '.form input')?.focus(); },
       onzoom: on => { if (s.live === l) { l.zoom = on; update(); } },
-      onsent: label => { if (s.live !== l) return; clearTimeout(l.fading); l.label = label; update(); l.fading = setTimeout(() => { l.label = ''; if (s.live === l) update(); }, 1500); },
+      onsent: label => { if (s.live === l) say(label); },
     });
-    l.screen.setSwap(prefs.swap); l.screen.setMonitors(s.state?.monitors ?? [], l.mon); l.screen.connect();
+    l.screen.setSwap(prefs.swap); l.screen.setTrackpad(prefs.pad); l.screen.setControl(!!s.state?.control, !!s.state?.locked); l.screen.setMonitors(s.state?.monitors ?? [], l.mon); l.screen.connect();
   } catch (e) { console.warn(e); if (s.live === l) { l.kind = 'broken'; update(); } }
+}
+/** With the fast picture nothing depends on Screen Sharing. */
+const sharingOff = () => s.state?.screen_sharing === false && !(s.state.control && !s.state.locked && 'VideoDecoder' in window);
+function say(label, time = 1500) {
+  const l = s.live; clearTimeout(l.fading); l.label = label; update(); l.fading = setTimeout(() => { l.label = ''; if (s.live === l) update(); }, time);
 }
 function keys(on) {
   const l = s.live; l.keys = on; if (on) { const rows = l.screen.keyRows(); l.rows = rows; $('.scr').append(rows); } else { l.screen.hideKeys(); l.rows?.remove(); } update();
@@ -641,10 +648,12 @@ const handlers = {
     sheet?.close(); toast('Copied to this phone');
   },
   copynow: async () => { const { text } = sheet; try { await navigator.clipboard.writeText(text); sheet.close(); toast('Copied to this phone'); } catch { openSheet('clip', "This phone didn't let Dive copy. Allow the clipboard for this page in your browser's settings."); } },
-  zoom: () => s.live.screen.zoom(!s.live.zoom), keys: () => keys(!s.live.keys), esc: () => s.live.screen.press('Esc'),
+  zoom: () => s.live.screen.zoom(!s.live.zoom), keys: () => keys(!s.live.keys), esc: () => s.live.screen.press('Esc'), space: () => s.live.screen.press('Space'),
+  hand: id => { const on = id === 'pad'; setPref('pad', on); s.live.screen.setTrackpad(on); say(on ? 'Slide to move the cursor, tap to click' : 'Tap where you want to click', 3000); },
+  sharing: () => { const l = s.live; l.plain = true; l.kind = 'connecting'; update(); l.screen.connect(true); },
   mon: id => { const l = s.live; l.mon = id === 'all' ? id : monitors().find(m => String(m.id) === id).id; if (l.zoom) l.screen.zoom(false); l.screen.setMonitors(s.state.monitors, l.mon); update(); },
   lock: async () => { try { await post('/api/lock'); if (s.live?.zoom) s.live.screen.zoom(false); } catch (e) { toast(e.message); } },
-  again: () => { const l = s.live; if (!l.screen || s.state?.screen_sharing === false) return openLive(); l.kind = 'connecting'; update(); l.screen.connect(); },
+  again: () => { const l = s.live; if (!l.screen || sharingOff()) return openLive(); l.plain = false; l.kind = 'connecting'; update(); l.screen.connect(); },
 };
 async function answer(id, allow, b) {
   // Nobody has read a question that appeared under the finger a moment ago.

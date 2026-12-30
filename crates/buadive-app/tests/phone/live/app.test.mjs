@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import { after, afterEach, before, test } from 'node:test';
 import { Mock, turn } from '../mock.mjs';
 import { FakeMac } from './fake-mac.mjs';
+import { FakeControl } from './fake-control.mjs';
 
 const { chromium } = createRequire(import.meta.url)(process.env.PLAYWRIGHT_CORE ?? 'playwright-core');
 const ANDROID = 'Mozilla/5.0 (Linux; Android 16; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36';
@@ -21,11 +22,11 @@ before(async () => {
   browser = await chromium.launch({ executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true, args: ['--mute-audio', '--autoplay-policy=no-user-gesture-required', '--js-flags=--expose-gc'] });
 });
 after(() => browser.close());
-afterEach(async () => { await context.close(); mac.pipes.forEach(p => p.socket.destroy()); await mock.close(); assert.deepEqual(problems, []); });
+afterEach(async () => { await context.close(); mac.fast?.stop(); mac.pipes.forEach(p => p.socket.destroy()); await mock.close(); assert.deepEqual(problems, []); });
 
 /** Runs in the page first: a microphone that hums, a clipboard, and a note of what gave the text field its focus. */
 function phone() {
-  localStorage.setItem('dive.prefs', JSON.stringify({ setup: true }));
+  localStorage.setItem('dive.prefs', JSON.stringify({ setup: true, pad: false }));
   navigator.mediaDevices.getUserMedia = async () => { const c = new AudioContext(), o = c.createOscillator(), out = c.createMediaStreamDestination(); o.connect(out); o.start(); return out.stream; };
   Object.defineProperty(navigator, 'clipboard', { value: { readText: async () => 'from the phone' } });
   window.focused = [];
@@ -33,11 +34,13 @@ function phone() {
   HTMLTextAreaElement.prototype.focus = function (o) { window.focused.push(window.event?.type); focus.call(this, o); };
 }
 
-async function open({ size: [width, height] = [393, 852], scale = 2, monitors = TWO, clock = false } = {}) {
+async function open({ size: [width, height] = [393, 852], scale = 2, monitors = TWO, clock = false, fast = false, state = {} } = {}) {
   mac = new FakeMac(); mock = new Mock(); problems = [];
+  if (fast) { mac.fast = new FakeControl(); monitors = mac.fast.monitors; }
+  Object.assign(mock.state, state);
   mock.state.monitors = monitors;
   const others = mock.upgrade.bind(mock);
-  mock.upgrade = (q, socket) => q.url !== '/api/vnc' ? others(q, socket) : mock.down || !mock.paired ? socket.destroy() : mac.upgrade(q, socket);
+  mock.upgrade = (q, socket) => !['/api/vnc', '/api/control'].includes(q.url) ? others(q, socket) : mock.down || !mock.paired ? socket.destroy() : mac.upgrade(q, socket);
   const port = await mock.listen(18850);
   context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: scale, hasTouch: true, isMobile: true, userAgent: ANDROID, serviceWorkers: 'block' });
   await context.addInitScript(phone);
@@ -447,6 +450,85 @@ test('turning the phone keeps the live screen, its zoom and its keys', async () 
   const zoomed = await label();
   const fits = (await where(6720, 0))[0] - (await where(3840, 0))[0] <= 394;
   assert.equal(zoomed, fits ? 'Zoom' : 'Fit');
+});
+
+test('the fast picture: signs in once, on this phone', async () => {
+  await open({ fast: true, state: { control: false } });
+  await tap('Control your Mac');
+  await see('This phone only needs it once.');
+  await see("Dive doesn't save your name or password.");
+  await signIn();
+  await page.locator('.vnc-video').waitFor();
+  await tapable();
+  mock.set({ control: true });
+  assert.equal(await page.evaluate(() => Object.values(localStorage).join().includes('someone') || document.body.innerHTML.includes('someone')), false);
+  await tap('Back'); await see('Your calendar is open.');
+  await tap('Control your Mac'); await page.locator('.vnc-video').waitFor(); await tapable();
+  assert.equal(mac.signIns, 1);
+  await tap('Space');
+  await until(() => mac.fast.events.some(e => e.k === 'Space'), 'Space');
+  await tap('Back'); await tap('Settings'); await see('Text box');
+  assert.equal(await page.getByRole('switch', { name: /Swap/ }).count(), 0);
+});
+
+test('the fast picture needs no Screen Sharing until the Mac is locked', async () => {
+  await open({ fast: true, state: { control: true, screen_sharing: false } });
+  await tap('Control your Mac'); await tapable();
+  mac.mode = 'off'; mac.fast.refuse = 4004; mac.fast.close(4004); mock.set({ locked: true });
+  await see('Screen Sharing is off');
+  mac.mode = 'on'; mock.set({ screen_sharing: true });
+  await tap('Try again');
+  await see('Your Mac is locked. Sign in');
+  await signIn(); await tapable();
+  await see('Mac locked. Tap Keys to type your password.');
+  await tap('Keys');
+  mac.fast.refuse = null; mock.set({ locked: false });
+  await page.locator('.vnc-video').waitFor();
+  assert.equal(await page.locator('.keyrows').count(), 1);
+  assert.equal(mac.watching(), 0);
+});
+
+test('every reason not to show the Mac says what to do', async () => {
+  await open({ fast: true, state: { control: true } });
+  await tap('Control your Mac'); await tapable();
+  for (const [code, title, text] of [[4005, "Dive can't see your screen", /Audio Recording and turn on BUA Dive/], [4006, "Dive can't use your mouse and keyboard", /Accessibility and turn on BUA Dive/], [4002, 'Control is open somewhere else', /opened again/]]) {
+    mac.fast.refuse = code; mac.fast.close(code);
+    await see(title); await page.getByText(text).waitFor();
+    mac.fast.refuse = null;
+    await tap(code === 4002 ? 'Use it here' : 'Try again'); await tapable();
+  }
+  mac.fast.refuse = 4005; mac.fast.close(4005);
+  await tap('Use Screen Sharing for now');
+  await see('Sign in with the name'); await signIn(); await tapable();
+  assert.equal(await page.locator('.vnc-video').count(), 0);
+});
+
+test('trackpad or Touch: says how, and this phone remembers', async () => {
+  await open({ fast: true, state: { control: true } });
+  await tap('Control your Mac'); await tapable();
+  assert.equal(await button('Touch').getAttribute('aria-pressed'), 'true');
+  await tap('Trackpad');
+  await see('Slide to move the cursor, tap to click');
+  await tap('Back'); await see('Your calendar is open.'); await tap('Control your Mac'); await tapable();
+  assert.equal(await button('Trackpad').getAttribute('aria-pressed'), 'true');
+  mac.fast.events.length = 0;
+  await point('touchStart', [60, 200]); await sleep(40); await point('touchEnd');
+  await until(() => mac.fast.events.some(e => e.t === 'up'), 'a click');
+  const { x, y } = mac.fast.events.find(e => e.t === 'down');
+  assert.deepEqual([x, y], [756, 491], 'where the cursor is, not the finger');
+});
+
+for (const [w, h] of [[320, 568], [393, 852], [844, 390], [768, 1024]]) test(`the tools and keys fit ${w}x${h}`, async () => {
+  await open({ size: [w, h], fast: true, state: { control: true } });
+  await tap('Control your Mac'); await tapable();
+  const check = async (q, least) => {
+    const boxes = await page.locator(q).evaluateAll(all => all.filter(b => b.offsetWidth).map(b => { const r = b.getBoundingClientRect(), t = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); return { name: b.ariaLabel ?? b.textContent, x: r.x, y: r.y, r: r.right, b: r.bottom, mine: b.contains(t) }; }));
+    assert.ok(boxes.length > 5);
+    for (const b of boxes) assert.ok(b.x >= 0 && b.r <= w && b.b <= h && b.mine && b.r - b.x >= least && b.b - b.y >= 34, JSON.stringify(b));
+  };
+  await check('.dock button', 35);
+  await tap('Keys');
+  await check('.kr:not(.sc) button', 32);
 });
 
 test('no class is styled by both style sheets', async () => {
