@@ -29,6 +29,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.io.IOException
+import kotlin.math.max
 import kotlin.random.Random
 
 // The Mac pings every 20 seconds.
@@ -68,8 +69,14 @@ class ConnectionService : Service() {
     }
 
     private val lock = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) =
+        override fun onReceive(context: Context, intent: Intent) {
             notices.lockChanged(unlocked = intent.action == Intent.ACTION_USER_PRESENT)
+            // The retries are far apart by now if the Mac was off for long.
+            if (intent.action == Intent.ACTION_SCREEN_ON && socket == null && client != null) {
+                retryAt = 0
+                tick()
+            }
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -78,6 +85,8 @@ class ConnectionService : Service() {
         super.onCreate()
         instance = this
         lostAt = SystemClock.elapsedRealtime()
+        // A question left by an ended process may be answered by now. The Mac says whether it still asks.
+        notices.unask()
         networks.registerDefaultNetworkCallback(network)
         val changes = IntentFilter(Intent.ACTION_USER_PRESENT)
         changes.addAction(Intent.ACTION_SCREEN_OFF)
@@ -98,7 +107,7 @@ class ConnectionService : Service() {
             return START_NOT_STICKY
         }
         if (!refresh()) return START_NOT_STICKY
-        val id = intent?.getStringExtra(ID)
+        val id = intent?.identifier
         if (id != null) answer(id, intent.action == ALLOW)
         return START_STICKY
     }
@@ -131,10 +140,14 @@ class ConnectionService : Service() {
             client = httpClient(now.first!!)
             socket?.cancel()
             socket = null
+            state = null
             attempt = 0
             retryAt = 0
         }
-        if (onScreen) notices.clearSeen()
+        if (onScreen) {
+            notices.clearSeen()
+            if (socket == null) retryAt = 0
+        }
         state?.let(::notify)
         tick()
         return true
@@ -163,7 +176,8 @@ class ConnectionService : Service() {
         main.removeCallbacks(ticker)
         main.postDelayed(ticker, (due - now).coerceAtLeast(1_000))
         // The handler stands still while the phone sleeps. Only an alarm wakes it, even in Doze.
-        alarms.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, now + WAKE_EVERY, alarm())
+        val wakeAt = max(now + WAKE_EVERY, if (socket == null) retryAt else 0)
+        alarms.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, wakeAt, alarm())
     }
 
     private val ticker = Runnable { tick() }
@@ -292,7 +306,6 @@ class ConnectionService : Service() {
         const val NOTICE = 1
         const val ALLOW = "allow"
         const val DENY = "deny"
-        const val ID = "id"
 
         private var instance: ConnectionService? = null
 

@@ -17,6 +17,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -43,11 +44,13 @@ import androidx.activity.result.contract.ActivityResultContracts.StartActivityFo
 import androidx.core.net.toUri
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import java.net.InetAddress
+import java.net.UnknownHostException
+import java.util.Locale
 
 // A sleeping Mac never answers, and the WebView itself would wait for minutes.
 private const val PATIENCE = 15_000L
 private const val CRASH_LOOP = 30_000L
-private const val NEEDS_NEARBY = 37
 private val OUTSIDE = setOf("https", "http", "mailto")
 
 fun appSettings(context: Context) =
@@ -65,7 +68,6 @@ class MainActivity : ComponentActivity() {
     private var voice: TextToSpeech? = null
     private var microphone: PermissionRequest? = null
     private var explained = false
-    private var askedNearby = false
 
     /** Read by the bridge on the WebView's own thread. */
     @Volatile
@@ -90,10 +92,6 @@ class MainActivity : ComponentActivity() {
         store.askedNotifications = true
         ConnectionService.sync(this)
         changed()
-    }
-    private val askNearby = registerForActivityResult(RequestPermission()) { granted ->
-        askedNearby = true
-        if (granted) load() else showNearby()
     }
     private val settings = registerForActivityResult(StartActivityForResult()) {
         if (store.notificationsOn()) store.notificationsBlocked = false
@@ -174,23 +172,30 @@ class MainActivity : ComponentActivity() {
     private fun open(text: String) {
         val link = readLink(text)
         val current = store.mac
+        // A page still loading behind the question would cover it.
+        if (message.visibility == View.VISIBLE) dropPage()
+        failed = false
         when {
             link == null -> show(
                 R.string.bad_link_title, getString(R.string.bad_link_text), R.string.scan_code, ::scan,
                 if (current == null) null else R.string.go_back, ::returnToPage,
             )
-            current == null || current == link.mac -> pair(link)
+            current == link.mac -> pair(link)
+            // Nothing is lost when this phone was never let in, or was removed.
+            store.cookie() == null -> replace(link)
             else -> show(
                 R.string.replace_title,
-                if (current.host == link.mac.host) getString(R.string.replace_same_text)
+                if (current!!.host == link.mac.host) getString(R.string.replace_same_text)
                 else getString(R.string.replace_text, current.host, link.mac.host),
-                R.string.replace, {
-                    disconnect()
-                    pair(link)
-                },
+                R.string.replace, { replace(link) },
                 R.string.keep, ::returnToPage,
             )
         }
+    }
+
+    private fun replace(link: Link) {
+        disconnect()
+        pair(link)
     }
 
     /** The page reads the code from the address and pairs itself, so the cookie lands in the WebView. */
@@ -200,7 +205,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun returnToPage() {
-        if (web == null || !showsPairedMac || failed) return start()
+        if (web == null || !showsPairedMac) return start()
         showPage()
     }
 
@@ -221,12 +226,6 @@ class MainActivity : ComponentActivity() {
     private fun load() {
         val address = address ?: return
         failed = false
-        if (Build.VERSION.SDK_INT >= NEEDS_NEARBY &&
-            checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
-        ) {
-            showNearby()
-            return
-        }
         show(R.string.connecting)
         // Loading the same address again, code included, would only jump to that code within the failed page.
         dropPage()
@@ -330,17 +329,6 @@ class MainActivity : ComponentActivity() {
         show(title, getString(text), R.string.try_again, ::load, R.string.scan_new_code, ::scan)
     }
 
-    /** Android 17 counts the local network, and a VPN with private addresses such as Tailscale, as nearby. */
-    private fun showNearby() {
-        val canAsk = !askedNearby || shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_LOCAL_NETWORK)
-        failed = true
-        show(
-            R.string.nearby_title, getString(R.string.nearby_text),
-            R.string.allow, { askNearby.launch(Manifest.permission.ACCESS_LOCAL_NETWORK) },
-            if (canAsk) null else R.string.open_settings, ::openAppSettings,
-        )
-    }
-
     // What the bridge asks for
 
     private fun changed() {
@@ -376,13 +364,41 @@ class MainActivity : ComponentActivity() {
         if (on) window.addFlags(flag) else window.clearFlags(flag)
     }
 
-    fun speak(text: String) {
+    fun speak(text: String, language: String) {
         stopSpeaking()
-        voice = TextToSpeech(this) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                voice?.speak(text.take(TextToSpeech.getMaxSpeechInputLength()), TextToSpeech.QUEUE_FLUSH, null, "answer")
+        lateinit var mine: TextToSpeech
+        fun ended(ok: Boolean) = runOnUiThread { if (voice === mine) spoke(ok) }
+        mine = TextToSpeech(this) { status ->
+            // Without any speech engine this runs before the constructor returns.
+            holder.post {
+                if (voice !== mine) return@post
+                mine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(id: String) = Unit
+                    override fun onDone(id: String) = ended(true)
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(id: String) = ended(false)
+                })
+                val words = text.take(TextToSpeech.getMaxSpeechInputLength())
+                // A voice that needs the network would send Dive's answers to its maker.
+                val voices = if (status == TextToSpeech.SUCCESS) mine.voices.orEmpty() else emptySet()
+                val fits = voices.filter {
+                    !it.isNetworkConnectionRequired && TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED !in it.features &&
+                        Locale.forLanguageTag(it.locale.toLanguageTag()).language == language
+                }
+                val best = fits.find { it.locale == Locale.getDefault() } ?: fits.maxByOrNull { it.quality }
+                val started = best != null && mine.setVoice(best) == TextToSpeech.SUCCESS &&
+                    mine.speak(words, TextToSpeech.QUEUE_FLUSH, null, "answer") == TextToSpeech.SUCCESS
+                if (!started) spoke(false)
             }
         }
+        voice = mine
+    }
+
+    /** The page shows Stop reading until it hears this. */
+    private fun spoke(ok: Boolean) {
+        stopSpeaking()
+        if (showsPairedMac) web?.evaluateJavascript("window.diveAppSpoke?.($ok)", null)
     }
 
     fun stopSpeaking() {
@@ -424,7 +440,11 @@ class MainActivity : ComponentActivity() {
         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
             val from = originOf(request.url.toString())
             if (from != origin && request.url.scheme in setOf("http", "https", "file", "content")) {
-                return WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), "".byteInputStream())
+                return blocked()
+            }
+            if (request.isForMainFrame && store.mac?.pin == null && isPublic(request.url.host.orEmpty())) {
+                view.post { if (view === web) showUnreachable() }
+                return blocked()
             }
             // The page pairs without telling the app. Its next request carries the new cookie.
             val cookie = store.cookie()
@@ -435,6 +455,15 @@ class MainActivity : ComponentActivity() {
                 if (ConnectionService.onScreen) ConnectionService.sync(this@MainActivity)
             }
             return null
+        }
+
+        private fun blocked() = WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), "".byteInputStream())
+
+        /** Anyone can publish a ts.net name on the internet. Only the user's own network gives it a Tailscale address. */
+        private fun isPublic(host: String) = try {
+            !InetAddress.getAllByName(host).all { isTailscale(it.address) }
+        } catch (_: UnknownHostException) {
+            false
         }
 
         override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {

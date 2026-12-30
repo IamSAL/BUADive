@@ -146,7 +146,8 @@ class Notices(private val context: Context) {
     private fun answer(approval: Approval, allow: Boolean): NotificationCompat.Action {
         val intent = Intent(context, ConnectionService::class.java)
             .setAction(if (allow) ConnectionService.ALLOW else ConnectionService.DENY)
-            .putExtra(ConnectionService.ID, approval.id)
+            // Otherwise every question shares one intent, and a tap on an old one would answer the newest.
+            .setIdentifier(approval.id)
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         return NotificationCompat.Action.Builder(
             0,

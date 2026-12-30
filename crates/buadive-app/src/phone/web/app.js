@@ -485,7 +485,7 @@ const handlers = {
     update();
   },
   askalerts: () => native.askNotifications(), askback: () => native.askBackground(), phonesettings: () => native.openSettings(),
-  mic: async () => { try { await rec.open(); rec.close(); go('main'); toast('The microphone is ready.'); } catch (e) { rec.close(); s.mic = e.name; update(); toast('Still blocked. Follow the steps, then try again.'); } },
+  mic: async () => { try { await rec.open(); rec.close(); go('main'); toast('The microphone is ready.'); } catch (e) { rec.close(); s.mic = e.name; update(); if (!native) toast('Still blocked. Follow the steps, then try again.'); } },
   stop: async () => { quiet(); try { await post('/api/stop'); s.sent = null; update(); } catch (e) { toast(`Couldn't stop Dive. ${e.message}`); } },
   cancel: () => release(false),
   allow: (id, b) => answer(id, true, b), deny: (id, b) => answer(id, false, b),
@@ -576,7 +576,7 @@ addEventListener('pagehide', () => { if (s.rec !== 'wait') cut('left'); });
 addEventListener('online', () => link.kick()); addEventListener('offline', () => link.kick());
 addEventListener('beforeinstallprompt', e => { e.preventDefault(); s.prompt = e; });
 addEventListener('appinstalled', () => setPref('setup', true));
-window.diveAppChanged = () => update();
+window.diveAppChanged = () => { if (s.screen === 'mic') handlers.mic(); else update(); };
 
 (async function start() {
   const code = location.hash.match(/^#pair=(.+)/)?.[1]; history.replaceState({ screen: 'main', depth: 0 }, '', '/');

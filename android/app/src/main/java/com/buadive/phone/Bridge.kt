@@ -65,7 +65,7 @@ class Bridge(private val app: MainActivity, private val store: Store) {
 
     /** WebView has no speechSynthesis, so reading aloud needs the app. */
     @JavascriptInterface
-    fun speak(text: String) = act { app.speak(text) }
+    fun speak(text: String, language: String) = act { app.speak(text, language) }
 
     @JavascriptInterface
     fun stopSpeaking() = act(app::stopSpeaking)

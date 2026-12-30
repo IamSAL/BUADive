@@ -67,6 +67,13 @@ private fun isPrivate(host: String): Boolean {
     return a == 10 || (a == 172 && b in 16..31) || (a == 192 && b == 168) || (a == 169 && b == 254)
 }
 
+/** 100.64.0.0/10 or fd7a:115c:a1e0::/48, which Tailscale gives to the devices of a network. */
+fun isTailscale(address: ByteArray): Boolean {
+    val bytes = address.map { it.toInt() and 0xff }
+    return if (bytes.size == 4) bytes[0] == 100 && bytes[1] in 64..127
+    else bytes.take(6) == listOf(0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0)
+}
+
 private fun parse(text: String): URI? = try {
     URI(text.trim())
 } catch (_: URISyntaxException) {

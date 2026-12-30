@@ -18,8 +18,6 @@
     <string name="untrusted_text">Its certificate isn\'t the one this phone trusts, so Dive didn\'t connect. If you set up Dive again on your Mac, connect this phone again.</string>
     <string name="crashed_title">Dive stopped working</string>
     <string name="crashed_text">The page closed unexpectedly. Nothing on your Mac was changed.</string>
-    <string name="nearby_title">Let Dive find your Mac</string>
-    <string name="nearby_text">Android needs your permission before Dive can connect to devices near you, and it counts your Mac as one. Allow Nearby devices.</string>
     <string name="allow">Allow</string>
 
     <string name="replace_title">Connect to a different Mac?</string>

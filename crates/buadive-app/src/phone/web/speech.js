@@ -2,7 +2,7 @@
 const SCRIPTS = [['bn', /[\u0980-\u09ff]/], ['hi', /[\u0900-\u097f]/], ['ta', /[\u0b80-\u0bff]/], ['th', /[\u0e00-\u0e7f]/], ['ar', /[\u0600-\u06ff]/], ['he', /[\u0590-\u05ff]/],
   ['ja', /[\u3040-\u30ff]/], ['ko', /[\uac00-\ud7af]/], ['zh', /[\u4e00-\u9fff]/], ['el', /[\u0370-\u03ff]/], ['uk', /[іїєґ]/i], ['ru', /[\u0400-\u04ff]/]];
 const ENGLISH = /\b(the|is|are|was|and|your|you|to|it|of|not|done|open|opened)\b/i;
-let turn = 0;
+let turn = 0, ended = null;
 
 export function language(text) {
   const script = SCRIPTS.find(([, letters]) => letters.test(text)); if (script) return script[0];
@@ -18,7 +18,11 @@ async function voices() {
 export async function speak(text) {
   hush(); const mine = turn, code = language(text), name = new Intl.DisplayNames(['en'], { type: 'language' }).of(code);
   // A WebView has no speechSynthesis, so the Android app reads.
-  if (window.DiveApp?.speak) return new Promise(done => { window.diveSpoken = problem => done(mine === turn ? problem || null : null); window.DiveApp.speak(text); });
+  if (window.DiveApp) return new Promise(done => {
+    ended = done;
+    window.diveAppSpoke = ok => { ended = null; done(mine !== turn || ok ? null : `This phone couldn't read that aloud. It may need this voice: ${name}. Add it in its text-to-speech settings.`); };
+    window.DiveApp.speak(text, code);
+  });
   if (!window.speechSynthesis) return "This browser can't read aloud.";
   const fits = (await voices()).filter(v => v.localService && v.lang.slice(0, 2).toLowerCase() === code && !/^[a-z]/i.test(v.lang[2] ?? ''));
   if (mine !== turn) return null;
@@ -35,6 +39,10 @@ export async function speak(text) {
   }
   return null;
 }
-export function hush() { turn++; window.diveSpoken?.(null); window.DiveApp?.stopSpeaking?.(); window.speechSynthesis?.cancel(); }
+export function hush() {
+  turn++;
+  if (ended) { const done = ended; ended = null; try { window.DiveApp.stopSpeaking(); } catch { /* the app has let go of this page */ } done(null); }
+  window.speechSynthesis?.cancel();
+}
 /** iPhone only speaks by itself after it has spoken once from a tap. */
 export function unlock() { if (window.speechSynthesis) speechSynthesis.speak(new SpeechSynthesisUtterance('')); }

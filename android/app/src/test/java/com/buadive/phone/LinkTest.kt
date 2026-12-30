@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.InetAddress
 
 class LinkTest {
     private val pin = "0123456789abcdef".repeat(4)
@@ -51,6 +52,15 @@ class LinkTest {
         for (host in hosts) assertNull(host, readLink("buadive://open?base=https://$host&code=code&pin=$pin"))
         for (host in listOf("10.0.0.1", "172.16.0.1", "172.31.255.255", "169.254.1.1")) {
             assertEquals(host, readLink("buadive://open?base=https://$host&code=code&pin=$pin")?.mac?.host)
+        }
+    }
+
+    @Test
+    fun `tells Tailscale addresses from public ones`() {
+        fun at(address: String) = isTailscale(InetAddress.getByName(address).address)
+        for (own in listOf("100.64.0.1", "100.127.255.254", "fd7a:115c:a1e0::1")) assertTrue(own, at(own))
+        for (other in listOf("100.63.0.1", "100.128.0.1", "10.0.0.1", "192.168.1.2", "8.8.8.8", "2606:4700::1111", "fd00::1")) {
+            assertFalse(other, at(other))
         }
     }
 
