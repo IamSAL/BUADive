@@ -95,7 +95,7 @@ impl CompanionState {
         self.reset_session();
         self.refresh_account(&kind);
         if kind.is_byok() {
-            self.settings_page = 0;
+            self.settings_page = PAGE_MODEL;
             self.toast =
                 Some("Set the endpoint, API key and model, then test the connection.".into());
         } else {
