@@ -7,7 +7,7 @@ One web interface, served by the Mac app and shown by a phone browser, a home sc
 | Mode | Address | Encryption | Who gets past the listener |
 |---|---|---|---|
 | Tailscale (default) | `127.0.0.1:8788`, published by `tailscale serve --bg --https=8443` | Tailscale's certificate | Requests whose `Tailscale-User-Login` is this Mac's own login |
-| Same Wi-Fi | `0.0.0.0:8789`, only while `phone_mode` is `wifi` and the Mac is on the network the user agreed to | Dive's own certificate | Anyone on the network, so everything except pairing needs a paired phone |
+| Same Wi-Fi | port 8789 on the Mac's address in that network, only while `phone_mode` is `wifi` and the Mac is on the network the user agreed to | Dive's own certificate | Anyone on the network, so everything except pairing needs a paired phone |
 
 Exactly one mode is active. Nothing listens while `phone_page` is off.
 
@@ -25,9 +25,9 @@ Exactly one mode is active. Nothing listens while `phone_page` is off.
 1. The Mac shows a QR code of `{base}/#pair={code}`. A code works once, for five minutes.
 2. `POST /api/pair {"code","name"}` answers `200 {"id","number","state":"waiting"}` or `410 {"reason":"expired"}`. `number` is two digits. The Mac shows the same number with Allow and Don't allow for two minutes.
 3. The phone polls `GET /api/pair/{id}` every second: `{"state":"waiting"|"allowed"|"denied"|"expired"}`. `allowed` is answered once and sets the cookie.
-4. `POST /api/handoff` (paired) answers `{"url":"buadive://open?base=…&code=…&pin=…"}` for moving the connection into the Android app. Its code lasts ten minutes and `POST /api/pair` answers it with `"state":"allowed"` at once. The phone it creates is removed together with the one that asked. `pin` is the lowercase hex SHA-256 of the certificate in Wi-Fi mode, absent otherwise.
+4. `POST /api/handoff` (paired) answers `{"url":"buadive://open?base=…&code=…&pin=…"}` for moving the connection into the Android app. Its code lasts ten minutes and `POST /api/pair` answers it with `"state":"allowed"` at once. It adds a second cookie to the same phone, so removing that phone ends both, and it answers without `id` or `number`. `pin` is the lowercase hex SHA-256 of the certificate in Wi-Fi mode, absent otherwise. The certificate is made once per address.
 
-Wrong codes are rate limited. Codes and tokens come from the system's random generator and are never logged.
+Wrong codes are rate limited with 429. Codes and tokens come from the system's random generator and are never logged.
 
 ## HTTP
 
@@ -69,7 +69,7 @@ Thread { id: string|null, turns: [{id, you, dive: string|null, ok: bool|null, at
 ## WebSockets
 
 - `/api/events`: the server sends `State` as JSON on connect and whenever it changes, at most four times a second, and `{"ping":n}` every 20 seconds. The phone sends nothing.
-- `/api/vnc`: binary frames, bytes to and from this Mac's Screen Sharing on `127.0.0.1:5900`. noVNC signs in with the Mac's own name and password. Dive never sees them outside this pipe and never stores them.
+- `/api/vnc`: closes with 4001 when Screen Sharing is off. Binary frames, bytes to and from this Mac's Screen Sharing on `127.0.0.1:5900`. noVNC signs in with the Mac's own name and password. Dive never sees them outside this pipe and never stores them.
 
 ## Bridge offered by the Android app
 

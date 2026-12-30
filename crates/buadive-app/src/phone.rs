@@ -12,7 +12,7 @@ use parking_lot::RwLock;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -46,8 +46,6 @@ const BODY_TIME: Duration = Duration::from_secs(60);
 const REPLY_TIME: Duration = Duration::from_secs(120);
 /// For each 64 KB, so a slow phone can still download the Android app.
 const SEND_TIME: Duration = Duration::from_secs(20);
-/// Tells the page two equal answers apart.
-static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 #[derive(Clone)]
 pub struct Phone {
@@ -112,7 +110,6 @@ impl From<Reply> for Answer {
 
 /// Serves phones while the setting is on, and follows the settings and the network as they change.
 pub async fn run(phone: Phone) {
-    LazyLock::force(&STARTED);
     let config = Arc::clone(&phone.config);
     supervise(phone, config, Arc::clone(&setup::ACCESS), Machine::this()).await;
 }
