@@ -71,7 +71,7 @@ export class Mock {
     const send = (status, value, type = 'application/json', more = {}) => { r.writeHead(status, { 'Content-Type': type, 'Content-Security-Policy': CSP, 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff', ...more }); r.end(Buffer.isBuffer(value) ? value : JSON.stringify(value)); return true; };
     const file = f => { try { send(200, fs.readFileSync(path.join(WEB, f)), TYPES[f.split('.').at(-1)]); } catch { send(404, { error: 'Not found.' }); } };
     if (p === '/') return file('index.html'); if (p === '/sw.js' || p === '/manifest.webmanifest') return file(p.slice(1)); if (/^\/assets\/[\w./-]+$/.test(p)) return file(p.slice(8));
-    this.log.push({ path: p, method: q.method, body, id: url.searchParams.get('id'), json: q.headers['content-type'] === 'application/json' ? json() : null });
+    this.log.push({ path: p, query: url.search, method: q.method, body, id: url.searchParams.get('id'), json: q.headers['content-type'] === 'application/json' ? json() : null });
     if (q.method === 'POST' && q.headers['x-dive'] !== '1') return send(403, { error: 'Missing X-Dive.' });
     const fault = this.faults[p]; if (fault) { if (fault.once) delete this.faults[p]; if (fault.wait) { await new Promise(done => setTimeout(done, fault.wait)); if (q.socket.destroyed) return; } if (fault.drop) return q.socket.destroy(); if (fault.status) return send(fault.status, fault.body ?? { error: fault.error }); }
     if (p === '/api/pair') {

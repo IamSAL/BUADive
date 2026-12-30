@@ -48,7 +48,7 @@ struct Model { id: String }
 pub(super) async fn respond(request: Request, phone: &Phone) -> Option<Reply> {
     let reply = match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/api/state") => Ok(ok(state(phone))),
-        ("GET", "/api/screen.jpg") => Ok(match mac::screen().await {
+        ("GET", "/api/screen.jpg") => Ok(match mac::screen(mac::longest_side(&request.query)).await {
             Ok(body) => Reply { status: "200 OK", kind: "image/jpeg", body },
             Err(e) => Reply::error("503 Service Unavailable", format!("{e:#}")),
         }),

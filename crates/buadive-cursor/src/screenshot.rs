@@ -319,6 +319,22 @@ pub fn capture_screenshot_with_som(
     ))
 }
 
+/// The display with the front window as a JPEG. Its longest side is `max` pixels, or fewer when the display has fewer.
+pub fn capture_screen_jpeg(max: u32) -> Result<Vec<u8>> {
+    let (_, left, top, width, height) = resolve_scope_bounds(ScreenshotScope::Screen);
+    #[cfg(target_os = "macos")]
+    let scale = crate::remote::displays().iter().find(|d| (d.x as i32, d.y as i32) == (left, top)).map_or(1., |d| d.scale);
+    #[cfg(not(target_os = "macos"))]
+    let scale = 1.;
+    let pixels = |side: i32| (side as f64 * scale).round() as u32;
+    let (w, h) = fit_dimensions(pixels(width), pixels(height), max, max);
+    let bgra = capture_scaled_bgra(None, left, top, width, height, w as i32, h as i32)?;
+    let rgb: Vec<u8> = bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 78).encode(&rgb, w, h, image::ExtendedColorType::Rgb8)?;
+    Ok(jpeg)
+}
+
 /// Captures a cropped region / window / screen snippet: returns a compact JPEG `ScreenshotResult`
 /// for the LLM AND optionally copies a crisp native-res (up to 1920x1080) RGBA image straight to
 /// the Windows clipboard and/or saves a PNG file to disk.
