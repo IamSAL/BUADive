@@ -9,6 +9,9 @@ export const I = {
   dots: svg('<path d="M12 5.500v.1M12 12v.1M12 18.500v.1" stroke-width="2.600"/>'), fold: svg('<path d="M6 9l6 6 6-6"/>'),
   edit: svg('<path d="M5 19l.8-3.800L16 5l3 3L8.800 18.200z"/>'), speak: svg('<path d="M5 9.500v5h3l4.500 4v-13L8 9.500zM16 9a4.200 4.200 0 0 1 0 6"/>'), next: svg('<path d="M9 5l7 7-7 7"/>'), up: svg('<path d="M12 15V4M8 8l4-4 4 4M5 14v5h14v-5"/>'), down: svg('<path d="M12 4v11M8 11l4 4 4-4M5 14v5h14v-5"/>'), phone: svg('<rect x="7" y="3" width="10" height="18" rx="2.500"/><path d="M11 18h2"/>'), check: svg('<path d="M5 12.500l4.500 4.500L19 7.500"/>'), warn: svg('<path d="M12 4l9 15.500H3zM12 10v4M12 16.800v.1"/>'), lines: svg('<path d="M5 7h14M5 12h10M5 17h12"/>') };
 export const ARROW = '<svg viewBox="58 40 340 420" aria-hidden="true"><path fill="url(#dive)" d="M334 65C356 50 381 66 379 92 372 211 353 322 328 424 321 452 287 453 276 429L234 331C229 319 219 312 206 313L105 321C75 323 61 293 82 273 160 196 243 127 334 65Z"/><g class="eyes" fill="#09090b"><rect x="257" y="125" width="39" height="64" rx="19.500"/><rect x="312" y="125" width="39" height="64" rx="19.500"/></g></svg>';
+/* When sound is sent: once at the end, or again and again. */
+const rise = (x, i) => `<g class="u" style="--i:${i}"><path d="M${x} 13V1M${x - 5} 6l5-5 5 5"/></g>`, bars = (d, ...x) => `<svg viewBox="0 0 112 26" aria-hidden="true"><path class="bar" d="${d}"/>${x.map(rise).join('')}</svg>`;
+export const AT_END = bars('M3 22H105', 105), AS_SAID = bars('M3 22H25M43 22H65M83 22H105', 25, 65, 105);
 
 /* Dive's welcome-screen ribbon, moved by the voice. */
 export function ribbon(c, t, level) {
