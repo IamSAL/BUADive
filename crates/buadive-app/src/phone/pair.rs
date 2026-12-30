@@ -36,6 +36,9 @@ struct Paired {
     last_used: Option<i64>,
     /// SHA-256 of each cookie this phone holds: its browser's and its Android app's.
     tokens: Vec<String>,
+    /// It has signed in to this Mac once, with the Mac's own name and password.
+    #[serde(default)]
+    control: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -210,6 +213,20 @@ impl Access {
         Err(refused(removed))
     }
 
+    pub fn may_control(&self, visitor: &Visitor) -> bool {
+        self.inner.lock().book.phones.iter().any(|p| p.id == visitor.id && p.control)
+    }
+
+    /// This Mac accepted the name and password this phone sent.
+    pub fn let_control(&self, visitor: &Visitor) {
+        let mut s = self.inner.lock();
+        let Some(phone) = s.book.phones.iter_mut().find(|p| p.id == visitor.id && !p.control) else { return };
+        phone.control = true;
+        if let Err(e) = self.save(&mut s) {
+            tracing::warn!("That a phone may control this Mac was not saved, so it has to sign in again after a restart: {e:#}");
+        }
+    }
+
     /// Returns once this phone is no longer allowed in.
     pub async fn gone(&self, visitor: &Visitor) {
         let mut changed = self.changed.subscribe();
@@ -278,7 +295,7 @@ impl Access {
                 let name = s.asks.remove(at).name;
                 match self.admit(&mut s, |book, token| {
                     let added = chrono::Utc::now().timestamp_millis();
-                    book.phones.push(Paired { id: hex(&random::<8>()), name, added, last_used: Some(added), tokens: vec![token] });
+                    book.phones.push(Paired { id: hex(&random::<8>()), name, added, last_used: Some(added), tokens: vec![token], control: false });
                     Ok(())
                 }) {
                     Ok(cookie) => Answer { reply: state("allowed"), headers: cookie },

@@ -1,8 +1,11 @@
-//! The two WebSockets: what Dive is doing, and the live screen.
+//! The WebSockets: what Dive is doing, Screen Sharing, and Dive's own fast control.
+#[cfg(target_os = "macos")]
+use super::control;
 use super::pair::Visitor;
 use super::{Answer, App, Reply, Request, Site};
 use anyhow::{Context, Result};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use parking_lot::Mutex;
 use serde_json::json;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -22,7 +25,11 @@ const SHARING_OFF: u16 = 4001;
 const MAX_MESSAGE: usize = 1024 * 1024;
 
 pub(super) fn wanted(request: &Request) -> bool {
-    request.method == "GET" && matches!(request.path.as_str(), "/api/events" | "/api/vnc")
+    request.method == "GET" && (matches!(request.path.as_str(), "/api/events" | "/api/vnc") || is_control(request))
+}
+
+fn is_control(request: &Request) -> bool {
+    cfg!(target_os = "macos") && request.path == "/api/control"
 }
 
 /// Upgrades the connection and stays until either side leaves. An `Err` still has to be sent.
@@ -42,6 +49,16 @@ pub(super) async fn open<A: App, S: AsyncRead + AsyncWrite + Unpin + Send>(
     let limits = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
     let (mut to_phone, mut from_phone) =
         WebSocketStream::from_partially_read(stream, rest, Role::Server, Some(limits)).await.split();
+    #[cfg(target_os = "macos")]
+    if is_control(request) {
+        let allowed = site.access.may_control(visitor);
+        let end = tokio::select! {
+            end = control::serve(&mut to_phone, &mut from_phone, &visitor.id, allowed, site.app.mac(), &site.turns) => end,
+            () = site.access.gone(visitor) => None,
+        };
+        let _ = timeout(Duration::from_secs(1), to_phone.send(Message::Close(end))).await;
+        return Ok(());
+    }
     match screen {
         // A page cannot see why an upgrade was refused, only why a socket was closed.
         None if live => {
@@ -49,15 +66,18 @@ pub(super) async fn open<A: App, S: AsyncRead + AsyncWrite + Unpin + Send>(
             return Ok(());
         }
         None => tokio::select! {
-            _ = events(&mut to_phone, &site.app) => {}
+            _ = events(&mut to_phone, visitor, site) => {}
             _ = async { while next(&mut from_phone).await.is_some() {} } => {}
             () = site.access.gone(visitor) => {}
         },
         Some(screen) => {
             let (from_screen, to_screen) = screen.into_split();
+            let sign_in = Mutex::new(SignIn::new());
             tokio::select! {
-                _ = picture(from_screen, &mut to_phone) => {}
-                _ = input(&mut from_phone, to_screen) => {}
+                _ = picture(from_screen, &mut to_phone, |bytes| {
+                    if sign_in.lock().follow(Talker::Mac, bytes) { site.access.let_control(visitor); }
+                }) => {}
+                _ = input(&mut from_phone, to_screen, |bytes| { sign_in.lock().follow(Talker::Phone, bytes); }) => {}
                 () = site.access.gone(visitor) => {}
             }
         }
@@ -80,7 +100,7 @@ fn accept(request: &Request) -> Result<String, Answer> {
     }
 }
 
-async fn send(to: &mut (impl Sink<Message, Error = Error> + Unpin), message: Message) -> Result<()> {
+pub(super) async fn send(to: &mut (impl Sink<Message, Error = Error> + Unpin), message: Message) -> Result<()> {
     Ok(timeout(SEND, to.send(message)).await??)
 }
 
@@ -89,7 +109,7 @@ async fn next(from: &mut (impl Stream<Item = Result<Message, Error>> + Unpin)) -
     timeout(SILENCE, from.next()).await.ok()??.ok().filter(|m| !m.is_close())
 }
 
-async fn events<A: App>(to_phone: &mut (impl Sink<Message, Error = Error> + Unpin), app: &A) -> Result<()> {
+async fn events<A: App>(to_phone: &mut (impl Sink<Message, Error = Error> + Unpin), visitor: &Visitor, site: &Site<A>) -> Result<()> {
     let mut last = String::new();
     let mut pings = 0u64;
     let mut pinged = Instant::now();
@@ -97,7 +117,7 @@ async fn events<A: App>(to_phone: &mut (impl Sink<Message, Error = Error> + Unpi
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        let state = app.state().to_string();
+        let state = site.state(visitor).to_string();
         if state != last {
             send(to_phone, Message::text(state.clone())).await?;
             last = state;
@@ -111,26 +131,108 @@ async fn events<A: App>(to_phone: &mut (impl Sink<Message, Error = Error> + Unpi
     }
 }
 
-async fn picture(mut screen: impl AsyncRead + Unpin, to_phone: &mut (impl Sink<Message, Error = Error> + Unpin)) -> Result<()> {
+async fn picture(
+    mut screen: impl AsyncRead + Unpin, to_phone: &mut (impl Sink<Message, Error = Error> + Unpin), watch: impl Fn(&[u8]),
+) -> Result<()> {
     let mut chunk = vec![0; 64 * 1024];
     let mut ping = tokio::time::interval(PING);
     loop {
         tokio::select! {
             n = screen.read(&mut chunk) => match n? {
                 0 => return Ok(()),
-                n => send(to_phone, Message::binary(chunk[..n].to_vec())).await?,
+                n => {
+                    watch(&chunk[..n]);
+                    send(to_phone, Message::binary(chunk[..n].to_vec())).await?;
+                }
             },
             _ = ping.tick() => send(to_phone, Message::Ping(Default::default())).await?,
         }
     }
 }
 
-async fn input(from_phone: &mut (impl Stream<Item = Result<Message, Error>> + Unpin), mut screen: impl AsyncWrite + Unpin) -> Result<()> {
+async fn input(
+    from_phone: &mut (impl Stream<Item = Result<Message, Error>> + Unpin), mut screen: impl AsyncWrite + Unpin, watch: impl Fn(&[u8]),
+) -> Result<()> {
     loop {
         match next(from_phone).await.context("the phone left")? {
-            Message::Binary(bytes) => timeout(SEND, screen.write_all(&bytes)).await??,
+            Message::Binary(bytes) => {
+                watch(&bytes);
+                timeout(SEND, screen.write_all(&bytes)).await??;
+            }
             Message::Ping(_) | Message::Pong(_) => {}
             _ => return Ok(()),
         }
+    }
+}
+
+/// Follows a sign-in to Screen Sharing (RFB, RFC 6143) to see it accepted. It keeps none of the name
+/// and password, which pass encrypted: of most bytes it only counts how many are left.
+struct SignIn {
+    step: Step,
+    /// Bytes until the next step.
+    left: usize,
+    /// Only for steps that are read: version, key length and result.
+    seen: Vec<u8>,
+    offered: bool,
+    key: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Step { MacVersion, PhoneVersion, Count, Kinds, Kind, Sizes, Keys, Answer, Result, Over }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Talker { Mac, Phone }
+
+/// Apple's own kind of sign-in, with a name and password of this Mac.
+const APPLE: u8 = 30;
+/// The encrypted name and password.
+const SECRET: usize = 128;
+
+impl SignIn {
+    fn new() -> Self {
+        Self { step: Step::MacVersion, left: 12, seen: Vec::new(), offered: false, key: 0 }
+    }
+
+    /// `true` once, when the Mac accepts.
+    fn follow(&mut self, side: Talker, bytes: &[u8]) -> bool {
+        bytes.iter().any(|&byte| self.step != Step::Over && self.byte(side, byte))
+    }
+
+    fn byte(&mut self, side: Talker, byte: u8) -> bool {
+        use Step::*;
+        let turn = if matches!(self.step, PhoneVersion | Kind | Answer) { Talker::Phone } else { Talker::Mac };
+        if side != turn {
+            self.step = Over;
+            return false;
+        }
+        match self.step {
+            Kinds => self.offered |= byte == APPLE,
+            Keys | Answer => {}
+            _ => self.seen.push(byte),
+        }
+        self.left -= 1;
+        if self.left > 0 { return false; }
+        let seen = std::mem::take(&mut self.seen);
+        (self.step, self.left) = match (self.step, &seen[..]) {
+            (MacVersion, [b'R', b'F', b'B', b' ', ..]) => (PhoneVersion, 12),
+            // Older ones let the Mac choose.
+            (PhoneVersion, version) if version[4..11] >= b"003.007"[..] => (Count, 1),
+            (Count, &[count]) if count > 0 => (Kinds, count.into()),
+            (Kinds, _) if self.offered => (Kind, 1),
+            (Kind, [APPLE]) => (Sizes, 4),
+            (Sizes, &[_, _, high, low]) if (high, low) != (0, 0) => {
+                let key = usize::from(u16::from_be_bytes([high, low]));
+                self.key = key;
+                (Keys, key * 2)
+            }
+            (Keys, _) => (Answer, SECRET + self.key),
+            (Answer, _) => (Result, 4),
+            (Result, [0, 0, 0, 0]) => {
+                self.step = Over;
+                return true;
+            }
+            _ => (Over, 0),
+        };
+        false
     }
 }

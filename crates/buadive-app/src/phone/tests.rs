@@ -19,6 +19,8 @@ const HOST: &str = "mac.example.ts.net:8443";
 #[derive(Clone, Default)]
 struct Fake {
     says: Arc<Mutex<String>>,
+    #[cfg(target_os = "macos")]
+    mac: fast::FakeMac,
 }
 
 impl App for Fake {
@@ -37,6 +39,11 @@ impl App for Fake {
             ("POST", "/api/voice") => Some(Reply::json("200 OK", json!({ "query": request.query, "bytes": request.body.len() }))),
             _ => None,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mac(&self) -> Arc<dyn control::Mac> {
+        Arc::new(self.mac.clone())
     }
 }
 
@@ -441,7 +448,7 @@ async fn only_the_owner_gets_in_and_only_the_page_can_send() {
         let raw = format!("{path} HTTP/1.1\r\n{headers}Cookie: dive={cookie}\r\n\r\n");
         assert_eq!(send(mac.connect().await, raw.as_bytes()).await.status, status, "{raw}");
     }
-    for path in ["/api/state", "/api/events", "/api/vnc", "/api/phone", "/app.apk", "/api/nothing", "/favicon.ico"] {
+    for path in ["/api/state", "/api/events", "/api/vnc", "/api/control", "/api/phone", "/app.apk", "/api/nothing", "/favicon.ico"] {
         let raw = format!("GET {path} HTTP/1.1\r\n{host}{login}{socket}{own}\r\n");
         assert_eq!(send(mac.connect().await, raw.as_bytes()).await.status, 401, "{path}");
     }
@@ -513,7 +520,7 @@ async fn events_follow_the_state_and_end_with_the_phone() {
         *mac.app.says.lock() = text.into();
         for socket in [&mut a, &mut b] {
             let state = timeout(Duration::from_secs(1), socket.next()).await.unwrap().unwrap().unwrap();
-            assert_eq!(state.into_text().unwrap(), json!({ "says": text }).to_string());
+            assert_eq!(serde_json::from_str::<Value>(&state.into_text().unwrap()).unwrap(), json!({ "says": text, "control": false }));
         }
     }
     let id = mac.access.status().devices.iter().find(|d| d.name == "First").unwrap().id.clone();
@@ -729,4 +736,526 @@ async fn tailscale_is_only_changed_when_dives_entry_is_missing() {
     std::fs::remove_file(mac.dir.join("tailscale")).unwrap();
     restart(&mut mac);
     mac.until(|s| s.problem == Some(Problem::NoTailscale)).await;
+}
+
+/// What Screen Sharing and a phone say while signing in. `answer` is the Mac's last word.
+fn sign_in(version: &[u8], kinds: &[u8], kind: u8, answer: u32) -> Vec<(bool, Vec<u8>)> {
+    const KEY: usize = 128;
+    let (mac, phone) = (true, false);
+    vec![
+        (mac, b"RFB 003.889\n".to_vec()),
+        (phone, version.to_vec()),
+        (mac, [&[kinds.len() as u8], kinds].concat()),
+        (phone, vec![kind]),
+        (mac, [&[0, 2, 0, KEY as u8], &[0x5a; KEY][..], &[0x5b; KEY]].concat()),
+        (phone, [&b"secret".repeat(22)[..128], &[0x5c; KEY]].concat()),
+        (mac, answer.to_be_bytes().to_vec()),
+    ]
+}
+
+#[tokio::test]
+async fn signing_in_to_the_mac_once_allows_control() {
+    let screen = TcpListener::bind(("127.0.0.1", port())).await.unwrap();
+    let mut mac = Mac::new(PhoneMode::Tailscale);
+    mac.start(screen.local_addr().unwrap());
+    let good = || sign_in(b"RFB 003.008\n", &[30, 33, 36, 35], 30, 0);
+    let mut swapped = good();
+    swapped.swap(5, 6);
+    // Sizes of the parts everything arrives in.
+    for (what, script, parts, allowed) in [
+        ("refused", sign_in(b"RFB 003.008\n", &[30, 33], 30, 1), usize::MAX, false),
+        ("refused, last byte", sign_in(b"RFB 003.008\n", &[30], 30, 1), 1, false),
+        ("another kind", sign_in(b"RFB 003.008\n", &[2, 30], 2, 0), usize::MAX, false),
+        ("not offered", sign_in(b"RFB 003.008\n", &[2, 35], 30, 0), usize::MAX, false),
+        ("no kinds", sign_in(b"RFB 003.008\n", &[], 30, 0), usize::MAX, false),
+        ("an old phone", sign_in(b"RFB 003.003\n", &[30], 30, 0), usize::MAX, false),
+        ("not RFB", good().into_iter().map(|(m, b)| (m, b.iter().map(|b| b ^ 1).collect())).collect(), usize::MAX, false),
+        ("accepted before the name came", swapped, usize::MAX, false),
+        ("cut off", good()[..6].to_vec(), usize::MAX, false),
+        ("accepted", good(), usize::MAX, true),
+        ("accepted in single bytes", good(), 1, true),
+        ("accepted in odd parts", good(), 7, true),
+    ] {
+        let cookie = mac.pair(what).await;
+        let mut phone = mac.socket("/api/vnc", &cookie).await;
+        let (mut sharing, _) = screen.accept().await.unwrap();
+        sharing.set_nodelay(true).unwrap();
+        for (from_mac, bytes) in script {
+            let mut got = Vec::new();
+            for part in bytes.chunks(parts.min(bytes.len())) {
+                if from_mac { sharing.write_all(part).await.unwrap(); } else { phone.send(Message::binary(part.to_vec())).await.unwrap(); }
+            }
+            while got.len() < bytes.len() {
+                if from_mac {
+                    if let Message::Binary(part) = timeout(Duration::from_secs(5), phone.next()).await.expect(what).unwrap().unwrap() { got.extend(part); }
+                } else {
+                    let mut part = vec![0; bytes.len() - got.len()];
+                    let n = timeout(Duration::from_secs(5), sharing.read(&mut part)).await.expect(what).unwrap();
+                    got.extend(&part[..n]);
+                }
+            }
+            assert_eq!(got, bytes, "{what}: passed on unchanged");
+        }
+        assert_eq!(mac.call("GET", "/api/state", &cookie, b"").await.json()["control"], allowed, "{what}");
+        let mut events = mac.socket("/api/events", &cookie).await;
+        let state: Value = serde_json::from_str(&events.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert_eq!(state["control"], allowed, "{what}");
+
+        let file = std::fs::read_to_string(mac.dir.join("phones.json")).unwrap();
+        assert!(!file.contains("secret") && file.contains("\"control\": true") == allowed, "{what}: {file}");
+        let again = Access::load(&mac.dir);
+        let visitor = again.visitor(Some(&format!("dive={cookie}"))).ok().unwrap();
+        assert_eq!(again.may_control(&visitor), allowed, "{what}, after a restart");
+        mac.access.remove(&mac.access.status().devices[0].id);
+        assert!(!mac.access.may_control(&visitor), "{what}: removed");
+    }
+}
+
+#[tokio::test]
+async fn phones_from_before_stay_paired() {
+    let mac = Mac::new(PhoneMode::Tailscale);
+    let cookie = mac.pair("OnePlus").await;
+    let file = mac.dir.join("phones.json");
+    let mut book: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(book["phones"][0].as_object_mut().unwrap().remove("control"), Some(json!(false)));
+    std::fs::write(&file, book.to_string()).unwrap();
+    let access = Access::load(&mac.dir);
+    let visitor = access.visitor(Some(&format!("dive={cookie}"))).ok().unwrap();
+    assert!(!access.may_control(&visitor));
+}
+
+#[cfg(target_os = "macos")]
+mod fast {
+    use super::*;
+    use buadive_cursor::remote::{Act, Ask, Button, Camera, Desk, Display, Event, Picture, Point, Shot, Tell, View};
+    use std::sync::atomic::AtomicBool;
+
+    /// Records what would happen to the Mac.
+    pub struct Facts {
+        locked: AtomicBool,
+        no_recording: AtomicBool,
+        no_access: AtomicBool,
+        displays: Mutex<Vec<Display>>,
+        cursor: Mutex<Point>,
+        said: Mutex<Vec<Event>>,
+        tell: Mutex<Option<Tell>>,
+        /// Recordings that run now, and all there ever were.
+        running: AtomicUsize,
+        starts: AtomicUsize,
+        broken: AtomicBool,
+        fresh: AtomicBool,
+        asks: Mutex<Vec<Ask>>,
+        size: AtomicUsize,
+    }
+
+    #[derive(Clone)]
+    pub struct FakeMac(Arc<Facts>);
+
+    impl std::ops::Deref for FakeMac {
+        type Target = Facts;
+        fn deref(&self) -> &Facts { &self.0 }
+    }
+
+    fn display(id: u32, x: f64, w: f64) -> Display {
+        Display { id, main: id == 1, x, y: 0., w, h: 500., scale: 2. }
+    }
+
+    impl Default for FakeMac {
+        fn default() -> Self {
+            Self(Arc::new(Facts {
+                locked: false.into(), no_recording: false.into(), no_access: false.into(),
+                displays: Mutex::new(vec![display(1, 0., 1000.), display(2, -500., 500.)]),
+                cursor: Mutex::new((10., 10.)), said: Mutex::default(), tell: Mutex::default(), running: 0.into(), starts: 0.into(),
+                broken: false.into(), fresh: false.into(), asks: Mutex::default(), size: 100.into(),
+            }))
+        }
+    }
+
+    fn on(what: &AtomicBool) -> bool { what.load(Ordering::SeqCst) }
+    fn set(what: &AtomicBool, to: bool) { what.store(to, Ordering::SeqCst); }
+
+    impl FakeMac {
+        fn shot(&self, shot: Shot) {
+            let tell = self.tell.lock().clone().unwrap();
+            tell(shot);
+        }
+
+        fn change(&self) {
+            set(&self.fresh, true);
+            self.shot(Shot::Changed);
+        }
+
+        fn running(&self) -> usize { self.running.load(Ordering::SeqCst) }
+        fn starts(&self) -> usize { self.starts.load(Ordering::SeqCst) }
+        fn said(&self) -> Vec<Event> { std::mem::take(&mut *self.said.lock()) }
+
+        async fn until(&self, what: &str, met: impl Fn(&Self) -> bool) {
+            for _ in 0..100 {
+                if met(self) { return; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("not within a second: {what}. {:?}, {} running", self.said.lock(), self.running());
+        }
+    }
+
+    impl control::Mac for FakeMac {
+        fn locked(&self) -> bool { on(&self.locked) }
+        fn may_record(&self) -> bool { !on(&self.no_recording) }
+        fn may_control(&self) -> bool { !on(&self.no_access) }
+        fn desk(&self) -> Box<dyn Desk> { Box::new(self.clone()) }
+        fn watch(&self, _: &View, _: u32, tell: Tell) -> Result<Box<dyn Camera>> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(50));
+            if on(&self.broken) { anyhow::bail!("broken"); }
+            self.running.fetch_add(1, Ordering::SeqCst);
+            *self.tell.lock() = Some(Arc::clone(&tell));
+            self.change();
+            Ok(Box::new(FakeCamera(self.clone(), tell, 0)))
+        }
+    }
+
+    impl Desk for FakeMac {
+        fn post(&mut self, event: Event) {
+            if let Event::Mouse { at, .. } = event { *self.cursor.lock() = at; }
+            self.said.lock().push(event);
+        }
+        fn cursor(&self) -> Option<Point> { Some(*self.cursor.lock()) }
+        fn displays(&self) -> Vec<Display> { self.displays.lock().clone() }
+    }
+
+    struct FakeCamera(FakeMac, Tell, u64);
+
+    impl Camera for FakeCamera {
+        fn take(&mut self, ask: Ask) -> bool {
+            if !self.0.fresh.swap(false, Ordering::SeqCst) && !ask.again { return false; }
+            self.0.asks.lock().push(ask);
+            self.2 += 1;
+            let mut data = vec![7; self.0.size.load(Ordering::SeqCst)];
+            data[..8].copy_from_slice(&[0, 0, 0, 1, 0x27, 0x42, 0xc0, 0x32]);
+            (self.1)(Shot::Picture(Some(Picture { key: ask.key, at: self.2, data })));
+            true
+        }
+    }
+
+    impl Drop for FakeCamera {
+        fn drop(&mut self) { self.0.running.fetch_sub(1, Ordering::SeqCst); }
+    }
+
+    struct Line(WebSocketStream<TcpStream>);
+
+    #[derive(Debug, PartialEq)]
+    enum Told { Say(Value), Picture { key: bool, n: u32, len: usize }, Closed(u16) }
+
+    impl Line {
+        async fn say(&mut self, what: Value) {
+            self.0.send(Message::text(what.to_string())).await.unwrap();
+        }
+
+        async fn hear(&mut self, wait: u64) -> Option<Told> {
+            timeout(Duration::from_millis(wait), async {
+                loop {
+                    match self.0.next().await {
+                        Some(Ok(Message::Text(text))) => return Told::Say(serde_json::from_str(&text).unwrap()),
+                        Some(Ok(Message::Binary(b))) => return Told::Picture { key: b[0] == 1, n: u32::from_be_bytes(b[1..5].try_into().unwrap()), len: b.len() },
+                        Some(Ok(Message::Close(why))) => return Told::Closed(why.map_or(0, |w| w.code.into())),
+                        Some(Ok(_)) => {}
+                        other => panic!("{other:?}"),
+                    }
+                }
+            }).await.ok()
+        }
+
+        /// Everything up to the first picture, and its number.
+        async fn picture(&mut self) -> (Vec<Value>, bool, u32) {
+            let mut said = Vec::new();
+            loop {
+                match self.hear(2000).await.expect("no picture") {
+                    Told::Say(what) => said.push(what),
+                    Told::Picture { key, n, .. } => return (said, key, n),
+                    closed => panic!("{closed:?}"),
+                }
+            }
+        }
+
+        async fn end(&mut self) -> u16 {
+            loop {
+                if let Told::Closed(code) = self.hear(1500).await.expect("still open") { return code; }
+            }
+        }
+    }
+
+    async fn ready(name: &str) -> (Mac, String) {
+        let mac = Mac::new(PhoneMode::Tailscale);
+        let cookie = mac.pair(name).await;
+        mac.access.let_control(&mac.access.visitor(Some(&format!("dive={cookie}"))).ok().unwrap());
+        (mac, cookie)
+    }
+
+    async fn line(mac: &Mac, cookie: &str) -> Line {
+        Line(mac.socket("/api/control", cookie).await)
+    }
+
+    async fn showing(mac: &Mac, cookie: &str) -> Line {
+        let mut line = line(mac, cookie).await;
+        line.say(json!({ "t": "show", "monitor": 1, "max": 1920 })).await;
+        line.picture().await;
+        line
+    }
+
+    #[tokio::test]
+    async fn control_is_refused_with_a_reason() {
+        let mac = Mac::new(PhoneMode::Tailscale);
+        let new = mac.pair("New").await;
+        assert_eq!(line(&mac, &new).await.end().await, 4003);
+        let (mac, cookie) = ready("OnePlus").await;
+        let fake = mac.app.mac.clone();
+        for (what, code) in [(&fake.locked, 4004), (&fake.no_recording, 4005), (&fake.no_access, 4006)] {
+            set(what, true);
+            assert_eq!(line(&mac, &cookie).await.end().await, code);
+            set(what, false);
+        }
+        assert_eq!((fake.starts(), fake.said()), (0, vec![]));
+
+        for (what, code) in [(&fake.locked, 4004), (&fake.no_recording, 4005), (&fake.no_access, 4006)] {
+            let mut line = showing(&mac, &cookie).await;
+            line.say(json!({ "t": "key", "k": "⌘", "down": true })).await;
+            fake.until("a key was held", |f| !f.said.lock().is_empty()).await;
+            let at = Instant::now();
+            set(what, true);
+            assert_eq!(line.end().await, code);
+            assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
+            fake.until("it all stopped", |f| f.running() == 0 && f.said.lock().len() == 2).await;
+            assert!(matches!(fake.said()[1], Event::Key { code: 55, down: false, .. }));
+            set(what, false);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_picture_is_described_and_never_piles_up() {
+        let (mac, cookie) = ready("OnePlus").await;
+        let fake = &mac.app.mac;
+        let mut phone = line(&mac, &cookie).await;
+        phone.say(json!({ "t": "show", "monitor": 1, "max": 1000 })).await;
+        let (said, key, n) = phone.picture().await;
+        let video = json!({ "t": "video", "codec": "avc1.42c032", "w": 1000, "h": 500, "monitor": 1, "x": 500., "y": 0., "pw": 1000., "ph": 500. });
+        assert_eq!(said.last(), Some(&video));
+        assert!(said[..said.len() - 1].iter().all(|s| *s == json!({ "t": "cursor", "x": 510., "y": 10. })), "{said:?}");
+        assert!(key && n == 1);
+
+        for _ in 0..20 { fake.change(); tokio::time::sleep(Duration::from_millis(5)).await; }
+        while let Some(told) = phone.hear(200).await { assert!(!matches!(told, Told::Picture { .. }), "one until the first answer"); }
+        phone.say(json!({ "t": "ack", "n": 1 })).await;
+        assert_eq!(phone.picture().await.2, 2, "the newest one, and only that");
+        fake.asks.lock().clear();
+        phone.say(json!({ "t": "ack", "n": 2 })).await;
+        let mut got = Vec::new();
+        for _ in 0..60 {
+            fake.change();
+            if let Some(Told::Picture { n, .. }) = phone.hear(5).await { got.push(n); }
+        }
+        while let Some(Told::Picture { n, .. }) = phone.hear(100).await { got.push(n); }
+        assert!((3..30).contains(&got.len()) && got.iter().copied().eq(3..3 + got.len() as u32), "{got:?}");
+        assert!(fake.asks.lock().iter().all(|a| !a.key));
+
+        phone.say(json!({ "t": "key frame" })).await;
+        let (_, key, _) = phone.picture().await;
+        assert!(key, "although the others were never answered");
+        phone.say(json!({ "t": "show", "monitor": "all", "max": 1500 })).await;
+        let (said, key, n) = phone.picture().await;
+        assert_eq!((&said[0]["monitor"], &said[0]["w"], &said[0]["x"], &said[0]["pw"], key), (&json!("all"), &json!(1500), &json!(0.), &json!(1500.), true));
+        phone.say(json!({ "t": "ack", "n": n })).await;
+        fake.displays.lock().pop();
+        let (said, key, _) = phone.picture().await;
+        assert_eq!((&said.last().unwrap()["pw"], key), (&json!(1000.), true), "a display was taken away");
+        assert_eq!(fake.running(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_still_screen_is_sharpened_and_then_costs_nothing() {
+        let (mac, cookie) = ready("OnePlus").await;
+        let fake = &mac.app.mac;
+        fake.size.store(5000, Ordering::SeqCst);
+        let mut phone = showing(&mac, &cookie).await;
+        phone.say(json!({ "t": "ack", "n": 1 })).await;
+        for n in 2..6 {
+            assert_eq!(phone.picture().await.2, n);
+            phone.say(json!({ "t": "ack", "n": n })).await;
+        }
+        assert_eq!(phone.hear(1500).await, None, "sharp enough");
+        assert!(fake.asks.lock()[1..].iter().all(|a| a.again && !a.key));
+        fake.size.store(500, Ordering::SeqCst);
+        fake.change();
+        for n in [6, 7] {
+            assert_eq!(phone.picture().await.2, n);
+            phone.say(json!({ "t": "ack", "n": n })).await;
+        }
+        assert_eq!(phone.hear(1000).await, None, "nothing was left to add");
+    }
+
+    #[tokio::test]
+    async fn pictures_that_were_lost_are_replaced() {
+        let (mac, cookie) = ready("OnePlus").await;
+        let mut phone = showing(&mac, &cookie).await;
+        let at = Instant::now();
+        let (_, key, n) = loop {
+            phone.say(json!({ "t": "scroll", "dx": 0, "dy": 0 })).await;
+            match phone.hear(100).await {
+                Some(Told::Picture { key, n, .. }) => break ((), key, n),
+                Some(Told::Closed(code)) => panic!("{code}"),
+                _ => {}
+            }
+        };
+        assert!(key && n == 2 && (3..5).contains(&at.elapsed().as_secs()));
+        let rates: Vec<_> = mac.app.mac.asks.lock().iter().map(|a| a.rate).collect();
+        assert_eq!(rates, [4_000_000, 2_000_000]);
+    }
+
+    #[tokio::test]
+    async fn what_the_phone_does_happens_on_the_mac() {
+        let (mac, cookie) = ready("OnePlus").await;
+        let fake = &mac.app.mac;
+        let mut phone = showing(&mac, &cookie).await;
+        for what in [
+            json!({ "t": "key", "k": "⇧", "down": true }),
+            json!({ "t": "down", "b": "left", "x": 600, "y": 20, "clicks": 2 }),
+            json!({ "t": "nonsense" }), json!([1]), json!({ "t": "move", "x": "1", "y": null }),
+            json!({ "t": "move", "x": 610.5, "y": 20 }),
+            json!({ "t": "up", "b": "left", "x": 610.5, "y": 20 }),
+            json!({ "t": "scroll", "dx": 1.5, "dy": -20 }),
+            json!({ "t": "key", "k": "⇧", "down": false }),
+            json!({ "t": "key", "k": "Space", "down": true }),
+            json!({ "t": "key", "k": "Space", "down": false }),
+            json!({ "t": "text", "s": "hé 🙂" }),
+        ] { phone.say(what).await; }
+        fake.until("everything was done", |f| f.said.lock().len() == 10).await;
+        let said = fake.said();
+        let kinds: Vec<_> = said.iter().map(|e| match e {
+            Event::Mouse { act, button, at, clicks, .. } => format!("{act:?} {button:?} {at:?} {clicks}"),
+            Event::Scroll { dx, dy, .. } => format!("scroll {dx} {dy}"),
+            Event::Key { code, down, .. } => format!("key {code} {down}"),
+            Event::Text(text) => text.clone(),
+        }).collect();
+        assert_eq!(kinds, [
+            "key 56 true", "Move None (100.0, 20.0) 0", "Down Some(Left) (100.0, 20.0) 2", "Move Some(Left) (110.5, 20.0) 0",
+            "Up Some(Left) (110.5, 20.0) 2", "scroll 1 -20", "key 56 false", "key 49 true", "key 49 false", "hé 🙂",
+        ].iter().map(ToString::to_string).collect::<Vec<_>>());
+    }
+
+    /// The mouse button and a key are down.
+    async fn holding(mac: &Mac, cookie: &str) -> Line {
+        let mut phone = showing(mac, cookie).await;
+        phone.say(json!({ "t": "down", "b": "right", "x": 600, "y": 20 })).await;
+        phone.say(json!({ "t": "key", "k": "a", "down": true })).await;
+        mac.app.mac.until("both were held", |f| f.said.lock().len() == 3).await;
+        mac.app.mac.said();
+        phone
+    }
+
+    async fn released(fake: &FakeMac) {
+        fake.until("everything was let go", |f| f.said.lock().len() == 2).await;
+        let said = fake.said();
+        assert!(matches!(said[0], Event::Mouse { act: Act::Up, button: Some(Button::Right), .. }), "{said:?}");
+        assert!(matches!(said[1], Event::Key { code: 0, down: false, .. }), "{said:?}");
+    }
+
+    #[tokio::test]
+    async fn everything_stops_when_the_phone_rests_or_leaves() {
+        let (mac, cookie) = ready("OnePlus").await;
+        let fake = &mac.app.mac;
+
+        let mut phone = holding(&mac, &cookie).await;
+        phone.say(json!({ "t": "rest" })).await;
+        released(fake).await;
+        fake.until("the recording stopped", |f| f.running() == 0).await;
+        phone.say(json!({ "t": "move", "x": 1, "y": 1 })).await;
+        assert_eq!(phone.hear(700).await, None);
+        assert_eq!((fake.said(), fake.running()), (vec![], 0));
+        phone.say(json!({ "t": "go" })).await;
+        let (said, key, _) = phone.picture().await;
+        assert!(key && said.iter().any(|s| s["t"] == "video") && fake.running() == 1);
+
+        phone.say(json!({ "t": "rest" })).await;
+        phone.say(json!({ "t": "go" })).await;
+        phone.say(json!({ "t": "rest" })).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(fake.running(), 0, "also when it had only begun to start");
+        drop(phone);
+
+        for how in ["closes", "vanishes"] {
+            let mut phone = holding(&mac, &cookie).await;
+            if how == "closes" { phone.0.close(None).await.unwrap(); }
+            drop(phone);
+            released(fake).await;
+            fake.until("the recording stopped", |f| f.running() == 0).await;
+        }
+
+        let phone = holding(&mac, &cookie).await;
+        let at = Instant::now();
+        while fake.said.lock().is_empty() && at.elapsed() < Duration::from_secs(7) { tokio::time::sleep(Duration::from_millis(20)).await; }
+        assert!((4900..5500).contains(&at.elapsed().as_millis()), "{:?}", at.elapsed());
+        released(fake).await;
+        assert_eq!(fake.running(), 1, "a phone that only watches stays");
+        drop(phone);
+        fake.until("the recording stopped", |f| f.running() == 0).await;
+
+        let mut phone = holding(&mac, &cookie).await;
+        let at = Instant::now();
+        mac.access.remove(&mac.access.status().devices[0].id);
+        released(fake).await;
+        fake.until("the recording stopped", |f| f.running() == 0).await;
+        assert!(at.elapsed() < Duration::from_millis(200), "{:?}", at.elapsed());
+        phone.end().await;
+    }
+
+    #[tokio::test]
+    async fn a_new_session_replaces_the_old_one_of_that_phone_only() {
+        let (mac, first) = ready("First").await;
+        let second = mac.pair("Second").await;
+        mac.access.let_control(&mac.access.visitor(Some(&format!("dive={second}"))).ok().unwrap());
+        let mut other = showing(&mac, &second).await;
+        let mut old = holding(&mac, &first).await;
+        let mut new = showing(&mac, &first).await;
+        assert_eq!(old.end().await, 4002);
+        released(&mac.app.mac).await;
+        mac.app.mac.until("two are left", |f| f.running() == 2).await;
+        new.say(json!({ "t": "key frame" })).await;
+        assert!(new.picture().await.1);
+        other.say(json!({ "t": "key frame" })).await;
+        assert!(other.picture().await.1);
+    }
+
+    #[tokio::test]
+    async fn the_cursor_is_told_when_the_mac_moves_it() {
+        let (mac, cookie) = ready("OnePlus").await;
+        let fake = &mac.app.mac;
+        let mut phone = showing(&mac, &cookie).await;
+        while phone.hear(200).await.is_some() {}
+        phone.say(json!({ "t": "move", "x": 700, "y": 30 })).await;
+        assert_eq!(phone.hear(400).await, None, "the phone knows where it put it");
+        *fake.cursor.lock() = (-100., 40.);
+        assert_eq!(phone.hear(200).await, Some(Told::Say(json!({ "t": "cursor", "x": 400., "y": 40. }))));
+        assert_eq!(phone.hear(300).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_recording_that_ends_is_started_again_unless_someone_stopped_it() {
+        let (mac, cookie) = ready("OnePlus").await;
+        let fake = &mac.app.mac;
+        let mut phone = showing(&mac, &cookie).await;
+        fake.shot(Shot::Stopped { by_user: false });
+        let (said, key, _) = phone.picture().await;
+        assert!(key && said.iter().any(|s| s["t"] == "video") && fake.running() == 1);
+        fake.shot(Shot::Stopped { by_user: true });
+        assert_eq!(phone.end().await, 4005);
+        fake.until("the recording stopped", |f| f.running() == 0).await;
+
+        set(&fake.broken, true);
+        let before = fake.starts();
+        let mut phone = line(&mac, &cookie).await;
+        phone.say(json!({ "t": "show", "monitor": 1 })).await;
+        let code = loop {
+            if let Some(Told::Closed(code)) = phone.hear(6000).await { break code; }
+        };
+        assert_eq!((code, fake.starts() - before), (1011, 5));
+    }
 }

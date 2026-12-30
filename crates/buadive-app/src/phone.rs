@@ -23,6 +23,8 @@ use tokio_rustls::TlsAcceptor;
 
 mod actions;
 mod assets;
+#[cfg(target_os = "macos")]
+mod control;
 mod net;
 mod pair;
 pub mod setup;
@@ -60,6 +62,8 @@ pub struct Phone {
 trait App: Clone + Send + Sync + 'static {
     fn state(&self) -> Value;
     fn respond(&self, request: Request) -> impl Future<Output = Option<Reply>> + Send;
+    #[cfg(target_os = "macos")]
+    fn mac(&self) -> Arc<dyn control::Mac>;
 }
 
 impl App for Phone {
@@ -69,6 +73,11 @@ impl App for Phone {
 
     async fn respond(&self, request: Request) -> Option<Reply> {
         actions::respond(request, self).await
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mac(&self) -> Arc<dyn control::Mac> {
+        Arc::new(control::ThisMac)
     }
 }
 
@@ -185,6 +194,8 @@ struct Site<A> {
     /// SHA-256 of Dive's own certificate, on Wi-Fi.
     pin: Option<String>,
     screen_sharing: SocketAddr,
+    #[cfg(target_os = "macos")]
+    turns: control::Turns,
 }
 
 async fn listen<A: App>(app: &A, access: &Arc<Access>, machine: &Machine, route: &Route) -> Result<JoinSet<()>> {
@@ -193,7 +204,11 @@ async fn listen<A: App>(app: &A, access: &Arc<Access>, machine: &Machine, route:
         Via::Wifi(_) => net::certificate(&machine.dir, route.bind.ip()).map(|(tls, pin)| (Some(tls), Some(pin)))?,
     };
     let listener = TcpListener::bind(route.bind).await?;
-    let site = Site { app: app.clone(), access: Arc::clone(access), route: route.clone(), pin, screen_sharing: machine.screen_sharing };
+    let site = Site {
+        app: app.clone(), access: Arc::clone(access), route: route.clone(), pin, screen_sharing: machine.screen_sharing,
+        #[cfg(target_os = "macos")]
+        turns: control::Turns::default(),
+    };
     let mut task = JoinSet::new();
     task.spawn(accept(listener, tls, Arc::new(site)));
     Ok(task)
@@ -364,6 +379,13 @@ impl<A: App> Site<A> {
         if public { Ok(None) } else { self.access.visitor(header("cookie")).map(Some) }
     }
 
+    /// `State` in docs/phone.md, for the phone that asks.
+    fn state(&self, visitor: &Visitor) -> Value {
+        let mut state = self.app.state();
+        state["control"] = self.access.may_control(visitor).into();
+        state
+    }
+
     async fn respond(&self, request: Request, visitor: Option<Visitor>, from: IpAddr) -> Answer {
         let missing = || Reply::error("404 Not Found", "Not found").into();
         let Some(visitor) = visitor else {
@@ -374,6 +396,7 @@ impl<A: App> Site<A> {
             };
         };
         match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/api/state") => Reply::json("200 OK", self.state(&visitor)).into(),
             ("GET", "/api/phone") => {
                 let mac = tokio::task::spawn_blocking(net::computer_name).await.unwrap_or_default();
                 let mode = if self.pin.is_some() { "wifi" } else { "tailscale" };

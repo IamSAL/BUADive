@@ -15,7 +15,7 @@ pub(crate) use platform::{capture_scaled_bgra, foreground_hwnd, primary_screen, 
 #[cfg(target_os = "macos")]
 pub use platform::{can_record_screen, request_screen_recording};
 #[cfg(target_os = "macos")]
-pub(crate) use platform::{capture_without, display_at, display_with_id_at, usable_screen_at};
+pub(crate) use platform::{capture_without, display_at, display_filter, display_with_id_at, forget_filters, usable_screen_at};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

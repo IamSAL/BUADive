@@ -150,6 +150,16 @@ fn filter_for(display: u32, bounds: Bounds, without: Option<&'static str>) -> Re
     Ok(filter)
 }
 
+pub(crate) fn display_filter(display: u32) -> Result<Retained<SCContentFilter>> {
+    let bounds = displays().into_iter().find(|(id, _)| *id == display)
+        .ok_or_else(|| anyhow!("The display is no longer connected"))?.1;
+    filter_for(display, bounds, None)
+}
+
+pub(crate) fn forget_filters() {
+    FILTERS.lock().clear();
+}
+
 fn describe(error: *mut NSError) -> String {
     unsafe { error.as_ref() }
         .map_or_else(|| "unknown error".into(), |e| e.localizedDescription().to_string())
@@ -197,7 +207,7 @@ pub(crate) fn capture_without(
         .ok_or_else(|| anyhow!("Capture area is outside every display"))?;
 
     let filter = filter_for(display, bounds, title)?;
-    let image = capture(&filter, source, target.2, target.3).inspect_err(|_| FILTERS.lock().clear())?;
+    let image = capture(&filter, source, target.2, target.3).inspect_err(|_| forget_filters())?;
 
     let mut pixels = vec![0u8; (out_w * out_h * 4) as usize];
     let space = unsafe { CGColorSpace::with_name(Some(objc2_core_graphics::kCGColorSpaceSRGB)) };
