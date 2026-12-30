@@ -22,6 +22,7 @@ struct Fake {
     #[cfg(target_os = "macos")]
     mac: fast::FakeMac,
     ears: talk::FakeEars,
+    offs: Arc<AtomicUsize>,
 }
 
 impl App for Fake {
@@ -29,7 +30,7 @@ impl App for Fake {
         json!({ "says": *self.says.lock() })
     }
 
-    async fn respond(&self, request: Request) -> Option<Reply> {
+    async fn respond(&self, request: Request, _: &str) -> Option<Reply> {
         match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/api/state") => Some(Reply::json("200 OK", self.state())),
             ("POST", "/api/text") => {
@@ -49,6 +50,10 @@ impl App for Fake {
 
     fn ears(&self) -> Arc<dyn super::live::Ears> {
         Arc::new(self.ears.clone())
+    }
+
+    fn off(&self) {
+        self.offs.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -537,11 +542,17 @@ async fn events_follow_the_state_and_end_with_the_phone() {
     assert_eq!(ping.into_text().unwrap(), "{\"ping\":1}");
     assert!(matches!(b.next().await, Some(Ok(Message::Ping(_)))));
 
+    assert_eq!(mac.app.offs.load(Ordering::SeqCst), 0);
     mac.config.write().phone_page = false;
     let end = timeout(Duration::from_secs(2), b.next()).await.unwrap();
     assert!(!matches!(end, Some(Ok(Message::Text(_)))), "{end:?}");
     mac.until(|s| s.code.is_none() && s.devices.len() == 1).await;
     assert!(TcpStream::connect(("127.0.0.1", mac.port)).await.is_err());
+    for _ in 0..100 {
+        if mac.app.offs.load(Ordering::SeqCst) > 0 { return; }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("what phones still wanted is not dropped");
 }
 
 #[tokio::test]
@@ -840,6 +851,10 @@ mod fast {
         locked: AtomicBool,
         no_recording: AtomicBool,
         no_access: AtomicBool,
+        asking: Mutex<Option<Duration>>,
+        lock_when_typed: AtomicBool,
+        /// Events take as long as on a real Mac.
+        slow: AtomicBool,
         displays: Mutex<Vec<Display>>,
         cursor: Mutex<Point>,
         said: Mutex<Vec<Event>>,
@@ -868,7 +883,7 @@ mod fast {
     impl Default for FakeMac {
         fn default() -> Self {
             Self(Arc::new(Facts {
-                locked: false.into(), no_recording: false.into(), no_access: false.into(),
+                locked: false.into(), no_recording: false.into(), no_access: false.into(), asking: Mutex::default(), lock_when_typed: false.into(), slow: false.into(),
                 displays: Mutex::new(vec![display(1, 0., 1000.), display(2, -500., 500.)]),
                 cursor: Mutex::new((10., 10.)), said: Mutex::default(), tell: Mutex::default(), running: 0.into(), starts: 0.into(),
                 broken: false.into(), fresh: false.into(), asks: Mutex::default(), size: 100.into(),
@@ -907,6 +922,7 @@ mod fast {
         fn locked(&self) -> bool { on(&self.locked) }
         fn may_record(&self) -> bool { !on(&self.no_recording) }
         fn may_control(&self) -> bool { !on(&self.no_access) }
+        fn asking(&self) -> Option<Duration> { *self.asking.lock() }
         fn desk(&self) -> Box<dyn Desk> { Box::new(self.clone()) }
         fn watch(&self, _: &View, _: u32, tell: Tell) -> Result<Box<dyn Camera>> {
             self.starts.fetch_add(1, Ordering::SeqCst);
@@ -922,6 +938,8 @@ mod fast {
     impl Desk for FakeMac {
         fn post(&mut self, event: Event) {
             if let Event::Mouse { at, .. } = event { *self.cursor.lock() = at; }
+            if on(&self.slow) { std::thread::sleep(Duration::from_micros(50)); }
+            if on(&self.lock_when_typed) { set(&self.locked, true); }
             self.said.lock().push(event);
         }
         fn cursor(&self) -> Option<Point> { Some(*self.cursor.lock()) }
@@ -1212,6 +1230,104 @@ mod fast {
         phone.end().await;
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phone_that_never_pauses_is_still_cut_off() {
+        let (mac, cookie) = ready("OnePlus").await;
+        let fake = &mac.app.mac;
+        set(&fake.slow, true);
+        for (stop, code) in [(false, 4004), (true, 4005)] {
+            let (mut to_mac, mut from_mac) = showing(&mac, &cookie).await.0.split();
+            let flood = tokio::spawn(async move {
+                while to_mac.feed(Message::text(r#"{"t":"key","k":"a","down":true}"#)).await.is_ok() {}
+            });
+            fake.until("it is busy", |f| f.said.lock().len() > 1000).await;
+            if stop { fake.shot(Shot::Stopped { by_user: true }); } else { set(&fake.locked, true); }
+            let end = timeout(Duration::from_secs(2), async {
+                loop { if let Message::Close(why) = from_mac.next().await.unwrap().unwrap() { break why.unwrap().code; } }
+            }).await.expect("still open");
+            assert_eq!(u16::from(end), code);
+            fake.until("the recording stopped", |f| f.running() == 0).await;
+            set(&fake.locked, false);
+            flood.abort();
+            fake.said();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_text_ends_with_the_lock() {
+        let (mac, cookie) = ready("OnePlus").await;
+        let fake = &mac.app.mac;
+        set(&fake.lock_when_typed, true);
+        showing(&mac, &cookie).await.say(json!({ "t": "text", "s": "a".repeat(900_000) })).await;
+        fake.until("it was locked", |f| on(&f.locked)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(fake.said().len() < 100);
+    }
+
+    #[tokio::test]
+    async fn an_approval_that_just_opened_is_not_answered_by_accident() {
+        let (mac, cookie) = ready("OnePlus").await;
+        let fake = &mac.app.mac;
+        let mut phone = showing(&mac, &cookie).await;
+        let mut events = async |asking, said: &[Value]| {
+            *fake.asking.lock() = asking;
+            for what in said { phone.say(what.clone()).await; }
+            phone.say(json!({ "t": "scroll", "dx": 0, "dy": 5 })).await;
+            fake.until("it was heard", |f| f.said.lock().iter().any(|e| matches!(e, Event::Scroll { .. }))).await;
+            fake.said().len() - 1
+        };
+        let key = |down| json!({ "t": "key", "k": "Return", "down": down });
+        let click = |t: &str| json!({ "t": t, "b": "left", "x": 600, "y": 20 });
+        let (new, old) = (Some(Duration::from_millis(300)), Some(Duration::from_secs(9)));
+        for asking in [new, old] {
+            assert_eq!(events(asking, &[key(true), key(false), json!({ "t": "text", "s": "done\n" })]).await, 0);
+        }
+        assert_eq!(events(new, &[click("down"), click("up")]).await, 0);
+        assert_eq!(events(old, &[click("down"), click("up")]).await, 3, "by now it was seen");
+        assert_eq!(events(None, &[key(true), key(false)]).await, 2);
+    }
+
+    #[tokio::test]
+    async fn only_one_recording_starts_at_a_time() {
+        let (mac, cookie) = ready("OnePlus").await;
+        let fake = &mac.app.mac;
+        let mut phone = line(&mac, &cookie).await;
+        for n in 0..500 { phone.say(json!({ "t": "show", "monitor": 1, "max": 400 + n })).await; }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!((1..5).contains(&fake.starts()), "{}", fake.starts());
+        assert_eq!(fake.running(), 1);
+        let (said, ..) = phone.picture().await;
+        assert_eq!(said.last().unwrap()["w"], 900 - 900 % 2, "the newest wish");
+    }
+
+    #[tokio::test]
+    async fn pictures_do_not_pile_up_for_a_phone_that_only_says_it_saw_them() {
+        let (mac, cookie) = ready("OnePlus").await;
+        let fake = &mac.app.mac;
+        fake.size.store(1_000_000, Ordering::SeqCst);
+        let mut phone = showing(&mac, &cookie).await;
+        for n in 1..200 {
+            phone.say(json!({ "t": "ack", "n": n })).await;
+            fake.change();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let made = fake.asks.lock().len();
+        assert!((3..20).contains(&made), "{made}");
+        assert!(matches!(phone.picture().await, (_, _, 2)), "it can still catch up");
+    }
+
+    #[tokio::test]
+    async fn a_button_is_let_go_also_before_there_is_a_picture() {
+        let (mac, cookie) = ready("OnePlus").await;
+        let mut phone = line(&mac, &cookie).await;
+        phone.say(json!({ "t": "down", "b": "left", "x": 600, "y": 20 })).await;
+        for _ in 0..60 {
+            assert!(phone.hear(100).await.is_none());
+            if matches!(mac.app.mac.said.lock().last(), Some(Event::Mouse { act: Act::Up, .. })) { return; }
+        }
+        panic!("still down");
+    }
+
     #[tokio::test]
     async fn a_new_session_replaces_the_old_one_of_that_phone_only() {
         let (mac, first) = ready("First").await;
@@ -1321,7 +1437,7 @@ mod talk {
             words
         }
         fn knows(&self, id: &str) -> bool { self.taken.lock().iter().any(|t| t.id == id) }
-        fn take(&self, id: &str, pcm: &[u8], known: Option<mpsc::Receiver<String>>) -> Result<(), Reply> {
+        fn take(&self, _: &str, id: &str, pcm: &[u8], known: Option<mpsc::Receiver<String>>) -> Result<(), Reply> {
             if self.full.load(Ordering::SeqCst) { return Err(Reply::error("429 Too Many Requests", "Enough")); }
             self.taken.lock().push(Taken { id: id.into(), pcm: pcm.into(), known });
             Ok(())

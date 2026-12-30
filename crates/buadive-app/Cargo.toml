@@ -52,6 +52,9 @@ objc2-app-kit.workspace = true
 objc2-core-foundation.workspace = true
 objc2-foundation.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["ico", "png"] }
 

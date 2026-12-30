@@ -726,6 +726,7 @@ fn run_continuous_listening(
     let mut last_voiced_ms: Option<u64> = None;
     let mut session_samples_16k: u64 = 0;
     let mut speech_epoch = hub.cancel_epoch();
+    let mut stopped = false;
     let mut stream_active = false;
     #[cfg(target_os = "macos")]
     let mut speech_started = Instant::now();
@@ -831,6 +832,7 @@ fn run_continuous_listening(
                     last_voiced_ms = Some(now_ms);
                     utterance_pcm.clear();
                     speech_epoch = hub.cancel_epoch();
+                    stopped = false;
                     steerer.reset();
                     last_partial.clear();
                     speech_frames = 0;
@@ -882,6 +884,7 @@ fn run_continuous_listening(
                     } else if is_cancel_command(&last_partial) {
                         tracing::info!("Voice cancel keyword detected: {:?}", last_partial);
                         hub.request_cancel();
+                        stopped = true;
                     } else if speech_guard.is_likely_self_echo(&last_partial, false) {
                         // Ignore our own spoken playback echo
                     } else if speech_epoch != hub.cancel_epoch() {
@@ -911,6 +914,7 @@ fn run_continuous_listening(
                             match decision {
                                 SteerDecision::Stop { .. } => {
                                     hub.request_cancel();
+                                    stopped = true;
                                     break;
                                 }
                                 SteerDecision::Hold { raw } => {
@@ -1038,7 +1042,8 @@ fn run_continuous_listening(
                         st.partial_transcript.clear();
                     }
                     if is_stop {
-                        hub.request_cancel();
+                        // Counting the same Stop twice would also stop what was asked for since.
+                        if !stopped { hub.request_cancel(); }
                     } else if echo || !spk.should_accept_for_capture() {
                         tracing::debug!("Ignored utterance (echo={} speaker={:?})", echo, spk);
                     } else if let Some(commands) = buadive_core::app_command::parse(&chosen_raw)

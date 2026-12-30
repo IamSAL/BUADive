@@ -21,7 +21,7 @@ use tokio_tungstenite::tungstenite::{Error, Message};
 const EVERY: Duration = Duration::from_millis(250);
 const PING: Duration = Duration::from_secs(20);
 /// Browsers answer pings by themselves, so a phone this quiet is gone.
-const SILENCE: Duration = Duration::from_secs(60);
+pub(super) const SILENCE: Duration = Duration::from_secs(60);
 const SEND: Duration = Duration::from_secs(20);
 const SHARING_OFF: u16 = 4001;
 pub(super) const REPLACED: u16 = 4002;
@@ -136,7 +136,7 @@ pub(super) async fn send(to: &mut (impl Sink<Message, Error = Error> + Unpin), m
 }
 
 /// `None` once the phone left or fell silent.
-pub(super) async fn next(from: &mut (impl Stream<Item = Result<Message, Error>> + Unpin)) -> Option<Message> {
+async fn next(from: &mut (impl Stream<Item = Result<Message, Error>> + Unpin)) -> Option<Message> {
     timeout(SILENCE, from.next()).await.ok()??.ok().filter(|m| !m.is_close())
 }
 

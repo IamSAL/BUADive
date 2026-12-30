@@ -45,15 +45,15 @@ struct Clipboard { text: String }
 struct Model { id: String }
 
 /// `None` when the path is not one of these.
-pub(super) async fn respond(request: Request, phone: &Phone) -> Option<Reply> {
+pub(super) async fn respond(request: Request, phone: &Phone, from: &str) -> Option<Reply> {
     let reply = match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/api/state") => Ok(ok(state(phone))),
         ("GET", "/api/screen.jpg") => Ok(match mac::screen(mac::longest_side(&request.query)).await {
             Ok(body) => Reply { status: "200 OK", kind: "image/jpeg", body },
             Err(e) => Reply::error("503 Service Unavailable", format!("{e:#}")),
         }),
-        ("POST", "/api/text") => text(&request, phone).await,
-        ("POST", "/api/voice") => voice(&request, phone).await,
+        ("POST", "/api/text") => text(&request, phone, from).await,
+        ("POST", "/api/voice") => voice(&request, phone, from).await,
         ("POST", "/api/queue") => json_body::<Waiting>(&request).and_then(|w| match w.action {
             Action::Now => QUEUE.now(&phone.desk(), &w.id),
             Action::Remove => QUEUE.remove(&phone.desk(), &w.id),
@@ -111,23 +111,23 @@ async fn blocking(work: impl FnOnce() -> Reply + Send + 'static) -> Reply {
     tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Reply::error("500 Internal Server Error", "Something went wrong. Try again."))
 }
 
-async fn text(request: &Request, phone: &Phone) -> Result<Reply, Reply> {
+async fn text(request: &Request, phone: &Phone, from: &str) -> Result<Reply, Reply> {
     let Text { id, text } = json_body(request)?;
     let text = text.trim();
     if text.is_empty() { return Err(Reply::error("400 Bad Request", "Type a command first.")); }
     if text.len() > MAX_COMMAND { return Err(Reply::error("413 Content Too Large", "That is too long for one command.")); }
-    Ok(ok(json!({ "state": QUEUE.text(&phone.desk(), &id, text)? })))
+    Ok(ok(json!({ "state": QUEUE.text(&phone.desk(), from, &id, text)? })))
 }
 
-async fn voice(request: &Request, phone: &Phone) -> Result<Reply, Reply> {
+async fn voice(request: &Request, phone: &Phone, from: &str) -> Result<Reply, Reply> {
     let id = request.query.split('&').find_map(|part| part.strip_prefix("id=")).unwrap_or_default();
-    keep_voice(phone, id, &request.body, None)?;
+    keep_voice(phone, from, id, &request.body, None)?;
     Ok(Reply::json("202 Accepted", json!({ "state": "hearing" })))
 }
 
 /// Puts a recording in the queue. `known` may bring its words, see [`Queue::voice`](queue::Queue::voice).
-pub(super) fn keep_voice(phone: &Phone, id: &str, pcm: &[u8], known: Option<mpsc::Receiver<String>>) -> Result<(), Reply> {
-    if QUEUE.voice(&phone.desk(), id, pcm, known)? {
+pub(super) fn keep_voice(phone: &Phone, from: &str, id: &str, pcm: &[u8], known: Option<mpsc::Receiver<String>>) -> Result<(), Reply> {
+    if QUEUE.voice(&phone.desk(), from, id, pcm, known)? {
         let phone = phone.clone();
         tokio::spawn(async move {
             let ears = phone.clone();
@@ -150,9 +150,10 @@ pub(super) fn preview(phone: &Phone, pcm: &[u8]) -> Option<String> {
 fn write_down(phone: &Phone, mut sound: File) -> Result<String, String> {
     let mut pcm = Vec::new();
     sound.read_to_end(&mut pcm).map_err(|e| format!("Your Mac couldn't read this recording: {e}"))?;
-    // The same model writes down what is said at the Mac. Let someone who is talking there finish.
+    // The same model writes down what is said at the Mac. Let someone who is talking there finish,
+    // unless a task runs: this may be a Stop.
     for _ in 0..150 {
-        if !phone.voice.is_listening() || phone.voice.ui_state().partial_transcript.trim().is_empty() { break; }
+        if phone.harness.live_status.read().running || !phone.voice.is_listening() || phone.voice.ui_state().partial_transcript.trim().is_empty() { break; }
         std::thread::sleep(Duration::from_millis(100));
     }
     // Loading another model or a long recording on a slow Mac takes a while.
@@ -309,7 +310,7 @@ mod tests {
     }
 
     async fn call(phone: &Phone, method: &str, path: &str, body: &str) -> Reply {
-        respond(request(method, path, body), phone).await.unwrap()
+        respond(request(method, path, body), phone, "a phone").await.unwrap()
     }
 
     #[test]
@@ -419,8 +420,8 @@ mod tests {
         }
         assert_eq!(body(&call(&phone, "POST", "/api/stop", "").await), json!({ "removed": 0 }));
         assert_eq!(body(&call(&phone, "GET", "/api/models", "").await)["models"].as_array().unwrap().len(), 5);
-        assert!(respond(request("GET", "/api/text", ""), &phone).await.is_none());
-        assert!(respond(request("GET", "/api/pair/1", ""), &phone).await.is_none());
+        assert!(respond(request("GET", "/api/text", ""), &phone, "").await.is_none());
+        assert!(respond(request("GET", "/api/pair/1", ""), &phone, "").await.is_none());
 
         let started = std::time::Instant::now();
         for _ in 0..200 { super::state(&phone); }
@@ -536,7 +537,7 @@ mod tests {
 
     /// A recording of these words. They are read back by a fake speech model that takes a moment.
     fn record(phone: &Phone, words: &str) {
-        if QUEUE.voice(&phone.desk(), &buadive_core::Uuid::new_v4().to_string(), words.as_bytes(), None).ok().unwrap() {
+        if QUEUE.voice(&phone.desk(), "a phone", &buadive_core::Uuid::new_v4().to_string(), words.as_bytes(), None).ok().unwrap() {
             let phone = phone.clone();
             tokio::spawn(async move {
                 QUEUE.hear(&phone, |mut sound: File| {
@@ -558,11 +559,11 @@ mod tests {
         let phone = phone();
         phone.harness.live_status.write().running = true;
         let (tell, known) = mpsc::channel();
-        phone.take("a", &[0; 3200], Some(known)).ok().unwrap();
+        phone.take("a phone", "a", &[0; 3200], Some(known)).ok().unwrap();
         // Nobody else brings its words. The speech model is off in tests, so it says so.
-        phone.take("b", &[0; 3200], Some(mpsc::channel().1)).ok().unwrap();
+        phone.take("a phone", "b", &[0; 3200], Some(mpsc::channel().1)).ok().unwrap();
         assert_eq!(call(&phone, "POST", "/api/voice?id=a", "sound").await.status, "202 Accepted");
-        phone.take("b", &[0; 3200], None).ok().unwrap();
+        phone.take("a phone", "b", &[0; 3200], None).ok().unwrap();
         assert_eq!((phone.knows("a"), phone.knows("c"), phone.busy()), (true, false, true));
         assert_eq!(phone.preview(&[0; 3200]), None);
         let state = super::state(&phone);
@@ -577,13 +578,32 @@ mod tests {
         // A Stop ends the task and what was said before it, also when its words were known.
         let (tell, known) = mpsc::channel();
         tell.send("Stop.".into()).unwrap();
-        phone.take("stop", &[0; 3200], Some(known)).ok().unwrap();
+        phone.take("a phone", "stop", &[0; 3200], Some(known)).ok().unwrap();
         until(&phone, "Stop is heard", |_| phone.hub.is_cancelled()).await;
         assert!(super::state(&phone)["queue"].as_array().unwrap().iter().all(|m| m["state"] == "failed"));
         LOCKED.store(true, Ordering::SeqCst);
+        phone.harness.live_status.write().running = false;
+        phone.harness.live_status.write().running = false;
         assert!(phone.locked());
-        assert_eq!(phone.take("d", &[0; 3200], None).err().unwrap().status, "423 Locked");
+        assert_eq!(phone.take("a phone", "d", &[0; 3200], None).err().unwrap().status, "423 Locked");
         LOCKED.store(false, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    #[ignore = "writes to the home folder: point HOME at a temporary buadive-test- folder first"]
+    async fn what_a_removed_phone_sent_is_dropped() {
+        let _alone = alone().await;
+        let phone = phone();
+        phone.harness.live_status.write().running = true;
+        let send = async |from: &str| respond(request("POST", "/api/text", &json!({ "id": from, "text": "Open mail" }).to_string()), &phone, from).await;
+        for from in ["lost", "mine"] { send(from).await.unwrap(); }
+        let dir = std::env::temp_dir().join(format!("buadive-removed-{}", buadive_core::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("phones.json"), r#"{"phones":[{"id":"lost","name":"Lost","added":0,"last_used":null,"tokens":[]}]}"#).unwrap();
+        crate::phone::pair::Access::load(&dir).remove("lost");
+        std::fs::remove_dir_all(dir).unwrap();
+        let queue = super::state(&phone)["queue"].take();
+        assert_eq!(queue.as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(), ["mine"]);
     }
 
     async fn until(phone: &Phone, what: &str, seen: impl Fn(&Value) -> bool) -> Value {

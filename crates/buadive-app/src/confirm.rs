@@ -708,6 +708,7 @@ struct Pending {
     id: String,
     request: ConfirmRequest,
     dialog: std::process::Child,
+    since: std::time::Instant,
     /// Set by a phone.
     answer: Option<bool>,
 }
@@ -717,6 +718,12 @@ static PENDING: parking_lot::Mutex<Vec<Pending>> = parking_lot::Mutex::new(Vec::
 /// The question the user is being asked right now, with its id.
 pub fn waiting() -> Option<(String, ConfirmRequest)> {
     PENDING.lock().iter().find(|p| p.answer.is_none()).map(|p| (p.id.clone(), p.request.clone()))
+}
+
+/// How long the newest question has been on the screen.
+#[cfg(target_os = "macos")]
+pub fn open_for() -> Option<std::time::Duration> {
+    PENDING.lock().iter().map(|p| p.since.elapsed()).min()
 }
 
 /// Answers from a phone. `false` when the question is gone or was already answered.
@@ -769,7 +776,7 @@ fn on_screen(req: &ConfirmRequest) -> String {
 #[cfg(not(windows))]
 fn first_answer(req: &ConfirmRequest, dialog: std::process::Child, stopped: impl Fn() -> bool) -> ConfirmOutcome {
     let id = buadive_core::Uuid::new_v4().to_string();
-    PENDING.lock().push(Pending { id: id.clone(), request: req.clone(), dialog, answer: None });
+    PENDING.lock().push(Pending { id: id.clone(), request: req.clone(), dialog, since: std::time::Instant::now(), answer: None });
     loop {
         {
             let mut pending = PENDING.lock();

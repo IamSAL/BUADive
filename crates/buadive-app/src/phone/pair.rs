@@ -1,5 +1,6 @@
 //! Which phones may use Dive, and how a new one gets in.
 use super::setup::{Asking, Code, Device, Problem, Status};
+use super::actions::QUEUE;
 use super::{Answer, Reply};
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -191,6 +192,7 @@ impl Access {
         }
         drop(s);
         self.changed.send_replace(());
+        QUEUE.forget(Some(id));
     }
 
     /// The paired phone a `Cookie` header belongs to.

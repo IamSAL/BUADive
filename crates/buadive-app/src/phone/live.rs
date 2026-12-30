@@ -2,10 +2,10 @@
 //!
 //! The Mac only says where the pauses are and what it understood so far. The phone answers with the
 //! range that is a message, which then waits in the same queue as any other recording.
-use super::socket::{LOCKED, Phones, REPLACED, close, next, send};
+use super::socket::{LOCKED, Phones, REPLACED, SILENCE, close, send};
 use super::{MAX_BODY, Phone, Reply, actions};
 use buadive_voice::VadEngine;
-use futures_util::{Sink, Stream};
+use futures_util::{Sink, Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::VecDeque;
@@ -55,7 +55,7 @@ pub(super) trait Ears: Send + Sync {
     fn preview(&self, pcm: &[u8]) -> Option<String>;
     fn knows(&self, id: &str) -> bool;
     /// `known` brings what [`Self::preview`] made of exactly this sound, unless it is dropped.
-    fn take(&self, id: &str, pcm: &[u8], known: Option<mpsc::Receiver<String>>) -> Result<(), Reply>;
+    fn take(&self, phone: &str, id: &str, pcm: &[u8], known: Option<mpsc::Receiver<String>>) -> Result<(), Reply>;
 }
 
 impl Ears for Phone {
@@ -71,8 +71,8 @@ impl Ears for Phone {
     fn preview(&self, pcm: &[u8]) -> Option<String> { actions::preview(self, pcm) }
     fn knows(&self, id: &str) -> bool { actions::QUEUE.knows(id) }
 
-    fn take(&self, id: &str, pcm: &[u8], known: Option<mpsc::Receiver<String>>) -> Result<(), Reply> {
-        actions::keep_voice(self, id, pcm, known)
+    fn take(&self, phone: &str, id: &str, pcm: &[u8], known: Option<mpsc::Receiver<String>>) -> Result<(), Reply> {
+        actions::keep_voice(self, phone, id, pcm, known)
     }
 }
 
@@ -220,7 +220,7 @@ pub(super) async fn serve(
     if ears.locked() { return close(LOCKED, "The Mac is locked"); }
     let replaced = talking.take(phone);
     tokio::select! {
-        end = Talk::new(ears).run(to_phone, from_phone) => end,
+        end = Talk::new(ears, phone).run(to_phone, from_phone) => end,
         _ = replaced => close(REPLACED, "Live was opened again on this phone"),
     }
 }
@@ -236,6 +236,7 @@ struct Preview {
 }
 
 struct Talk {
+    phone: String,
     ears: Arc<dyn Ears>,
     listening: Option<JoinHandle<Option<String>>>,
     preview: Option<Preview>,
@@ -246,8 +247,8 @@ struct Talk {
 }
 
 impl Talk {
-    fn new(ears: Arc<dyn Ears>) -> Self {
-        Self { ears, listening: None, preview: None, again: Instant::now(), shown: (0, String::new()) }
+    fn new(ears: Arc<dyn Ears>, phone: &str) -> Self {
+        Self { phone: phone.into(), ears, listening: None, preview: None, again: Instant::now(), shown: (0, String::new()) }
     }
 
     async fn run(
@@ -260,39 +261,44 @@ impl Talk {
         let mut check = tokio::time::interval(CHECK);
         let mut ping = tokio::time::interval(PING);
         for tick in [&mut check, &mut ping] { tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay); }
+        let mut silence = std::pin::pin!(tokio::time::sleep(SILENCE));
         loop {
             let mut say = Vec::new();
             tokio::select! {
-                message = next(from_phone) => match message? {
-                    Message::Binary(frame) => {
-                        let Some((number, sound)) = read(&frame) else { return close(REFUSED, "This isn't sound"); };
-                        received += sound.len() as u64;
-                        // A phone that was held up may catch up with what it kept, but not without end.
-                        if received > KEPT as u64 + (opened.elapsed().as_secs_f64() * RATE as f64) as u64 { return close(REFUSED, "That is too much sound"); }
-                        let mut now = ear.take().or_else(|| Some(Ear::new(detector.take()?, number)))?;
-                        if number != now.end() { return close(REFUSED, "Some sound is missing"); }
-                        let (heard, ends) = spawn_blocking(move || { let ends = now.hear(&sound); (now, ends) }).await.ok()?;
-                        ear = Some(heard);
-                        say.extend(ends.iter().map(|at| json!({ "t": "pause", "at": at })));
+                message = from_phone.next() => {
+                    silence.as_mut().reset(tokio::time::Instant::now() + SILENCE);
+                    match message?.ok()? {
+                        Message::Binary(frame) => {
+                            let Some((number, sound)) = read(&frame) else { return close(REFUSED, "This isn't sound"); };
+                            received += sound.len() as u64;
+                            // A phone that was held up may catch up with what it kept, but not without end.
+                            if received > KEPT as u64 + (opened.elapsed().as_secs_f64() * RATE as f64) as u64 { return close(REFUSED, "That is too much sound"); }
+                            let mut now = ear.take().or_else(|| Some(Ear::new(detector.take()?, number)))?;
+                            if number != now.end() { return close(REFUSED, "Some sound is missing"); }
+                            let (heard, ends) = spawn_blocking(move || { let ends = now.hear(&sound); (now, ends) }).await.ok()?;
+                            ear = Some(heard);
+                            say.extend(ends.iter().map(|at| json!({ "t": "pause", "at": at })));
+                        }
+                        Message::Text(text) => {
+                            let Ok(Said::Take { id, from, to }) = serde_json::from_str(&text) else { return close(REFUSED, "Dive didn't understand this phone"); };
+                            say.push(match self.take(ear.as_mut(), &id, from, to) {
+                                Ok(()) => json!({ "t": "taken", "id": id }),
+                                Err(Reply { status, body, .. }) => {
+                                    let error = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default()["error"].take();
+                                    json!({ "t": "refused", "id": id, "status": status[..3].parse::<u16>().unwrap_or(500), "error": error })
+                                }
+                            });
+                        }
+                        Message::Ping(_) | Message::Pong(_) => {}
+                        _ => return None,
                     }
-                    Message::Text(text) => {
-                        let Ok(Said::Take { id, from, to }) = serde_json::from_str(&text) else { return close(REFUSED, "Dive didn't understand this phone"); };
-                        say.push(match self.take(ear.as_mut(), &id, from, to) {
-                            Ok(()) => json!({ "t": "taken", "id": id }),
-                            Err(Reply { status, body, .. }) => {
-                                let error = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default()["error"].take();
-                                json!({ "t": "refused", "id": id, "status": status[..3].parse::<u16>().unwrap_or(500), "error": error })
-                            }
-                        });
-                    }
-                    Message::Ping(_) | Message::Pong(_) => {}
-                    _ => return None,
-                },
+                }
                 words = async { self.listening.as_mut().expect("checked").await }, if self.listening.is_some() => {
                     self.listening = None;
                     say.extend(self.understood(ear.as_mut()?, words.ok().flatten()));
                 }
                 _ = check.tick() => if self.ears.locked() { return close(LOCKED, "The Mac is locked"); },
+                () = &mut silence => return None,
                 _ = ping.tick() => send(to_phone, Message::Ping(Default::default())).await.ok()?,
             }
             for what in say { send(to_phone, Message::text(what.to_string())).await.ok()?; }
@@ -308,7 +314,7 @@ impl Talk {
         // A phone whose microphone has another rate can be a sample off, which is a moment of quiet here.
         let same = |p: &&mut Preview| p.part.start == part.start && p.part.end.abs_diff(part.end) <= 1;
         let known = self.preview.as_mut().filter(same).and_then(|p| p.known.take());
-        self.ears.take(id, &ear.pcm(&part), known)?;
+        self.ears.take(&self.phone, id, &ear.pcm(&part), known)?;
         ear.forget(to);
         Ok(())
     }
@@ -392,6 +398,33 @@ mod tests {
         assert_eq!((ear.sound.len(), ear.lost), (KEPT, 0));
         let part = ear.part(0, ear.cut).unwrap();
         assert!(part.start > at(199.) && part.end - part.start < at(3.), "{part:?}");
+    }
+
+    struct Deaf;
+
+    impl Ears for Deaf {
+        fn locked(&self) -> bool { false }
+        fn detector(&self) -> VadEngine { VadEngine::Fallback(SimpleVad::new(1000, 32)) }
+        fn busy(&self) -> bool { false }
+        fn preview(&self, _: &[u8]) -> Option<String> { None }
+        fn knows(&self, _: &str) -> bool { false }
+        fn take(&self, _: &str, _: &str, _: &[u8], _: Option<mpsc::Receiver<String>>) -> Result<(), Reply> { Ok(()) }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_phone_that_fell_silent_is_let_go() {
+        use futures_util::{SinkExt, sink, stream};
+        let answers = stream::unfold(10, |left| async move {
+            if left == 0 { std::future::pending::<()>().await; }
+            tokio::time::sleep(PING).await;
+            Some((Ok(Message::Pong(Default::default())), left - 1))
+        });
+        let started = tokio::time::Instant::now();
+        let mut to_phone = sink::drain().sink_map_err(|never| match never {});
+        let (mut answers, phones) = (std::pin::pin!(answers), Phones::default());
+        let end = serve(&mut to_phone, &mut answers, "a phone", Arc::new(Deaf), &phones);
+        assert!(tokio::time::timeout(Duration::from_secs(3600), end).await.expect("still open").is_none());
+        assert_eq!(started.elapsed().as_secs(), 10 * PING.as_secs() + SILENCE.as_secs());
     }
 
     #[test]

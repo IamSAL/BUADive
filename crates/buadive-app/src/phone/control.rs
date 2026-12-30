@@ -9,6 +9,7 @@ use futures_util::{Sink, Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
@@ -40,6 +41,12 @@ const FAILED: Duration = Duration::from_millis(50);
 /// Asking for a key frame gives up on what is on the way, so not every time.
 const FORGET: Duration = Duration::from_millis(500);
 const RESTARTS: u32 = 5;
+/// Pictures that may wait for a slow line. The phone's own word for what it has shown is not enough.
+const WAITING: u32 = 3;
+/// Someone who was typing or about to click needs this long to see that a question opened on the Mac.
+const NOTICE: Duration = Duration::from_millis(1500);
+/// Characters typed before the lock is looked at again.
+const TYPED: usize = 500;
 const SIZES: std::ops::RangeInclusive<u32> = 320..=4096;
 
 /// The Mac as this needs it. Tests bring their own.
@@ -47,6 +54,8 @@ pub(super) trait Mac: Send + Sync {
     fn locked(&self) -> bool;
     fn may_record(&self) -> bool;
     fn may_control(&self) -> bool;
+    /// How long an approval has been open on the Mac.
+    fn asking(&self) -> Option<Duration>;
     fn desk(&self) -> Box<dyn Desk>;
     /// Takes a moment.
     fn watch(&self, view: &View, rate: u32, tell: Tell) -> Result<Box<dyn Camera>>;
@@ -65,6 +74,10 @@ impl Mac for ThisMac {
 
     fn may_control(&self) -> bool {
         buadive_uia::ax::trusted()
+    }
+
+    fn asking(&self) -> Option<Duration> {
+        crate::confirm::open_for()
     }
 
     fn desk(&self) -> Box<dyn Desk> {
@@ -115,13 +128,18 @@ pub(super) async fn serve(
     if !allowed { return close(NOT_ALLOWED, "This phone hasn't signed in to the Mac yet"); }
     if let Some(refused) = refusal(&*mac) { return Some(refused); }
     let replaced = turns.take(phone);
-    let (out, mut waiting) = unbounded_channel();
+    let (out, mut waiting) = unbounded_channel::<Message>();
+    let written = Arc::new(AtomicU32::new(0));
     let write = async {
-        while let Some(message) = waiting.recv().await { send(to_phone, message).await?; }
+        while let Some(message) = waiting.recv().await {
+            let picture = message.is_binary();
+            send(to_phone, message).await?;
+            if picture { written.fetch_add(1, Ordering::Relaxed); }
+        }
         anyhow::Ok(())
     };
     tokio::select! {
-        end = Session::new(mac, out).run(from_phone) => end,
+        end = Session::new(mac, out, Arc::clone(&written)).run(from_phone) => end,
         _ = write => None,
         _ = replaced => close(REPLACED, "Control was opened again on this phone"),
     }
@@ -137,6 +155,8 @@ fn refusal(mac: &dyn Mac) -> Option<CloseFrame> {
 struct Session {
     mac: Arc<dyn Mac>,
     out: UnboundedSender<Message>,
+    /// How many pictures the connection took.
+    written: Arc<AtomicU32>,
     hands: Hands<dyn Desk>,
     moved: Instant,
     heard: Instant,
@@ -147,6 +167,8 @@ struct Session {
     displays: Vec<Display>,
     view: Option<View>,
     starting: Option<JoinHandle<Result<Box<dyn Camera>>>>,
+    /// What is starting is no longer wanted.
+    stale: bool,
     camera: Option<Box<dyn Camera>>,
     shots: UnboundedReceiver<Shot>,
     /// Starts since the last picture, and when to try the next one.
@@ -166,11 +188,11 @@ struct Session {
 }
 
 impl Session {
-    fn new(mac: Arc<dyn Mac>, out: UnboundedSender<Message>) -> Self {
+    fn new(mac: Arc<dyn Mac>, out: UnboundedSender<Message>, written: Arc<AtomicU32>) -> Self {
         let now = Instant::now();
         Self {
-            hands: Hands::new(mac.desk()), mac, out, moved: now - SETTLE, heard: now,
-            show: None, resting: false, displays: Vec::new(), view: None, starting: None, camera: None, shots: unbounded_channel().1,
+            hands: Hands::new(mac.desk()), mac, out, written, moved: now - SETTLE, heard: now,
+            show: None, resting: false, displays: Vec::new(), view: None, starting: None, stale: false, camera: None, shots: unbounded_channel().1,
             starts: 0, retry: None,
             flow: Flow::new(now), number: 0, encoding: false, want_key: true, announced: false, forgot: now - FORGET,
             sharpen: None, passes: 0, sharpening: false,
@@ -185,25 +207,16 @@ impl Session {
         for tick in [&mut look, &mut check, &mut ping] { tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay); }
         loop {
             tokio::select! {
-                // What the phone does goes before what it sees.
+                // The phone comes last, because only it can always have more to say.
                 biased;
-                message = from_phone.next() => {
-                    there = Instant::now();
-                    match message?.ok()? {
-                        Message::Text(text) => {
-                            self.heard = there;
-                            match serde_json::from_str(&text) {
-                                Ok(said) => self.hear(said),
-                                Err(e) => tracing::debug!("A phone sent something unknown: {e}"),
-                            }
-                        }
-                        Message::Ping(_) | Message::Pong(_) => {}
-                        _ => return None,
-                    }
-                }
                 started = async { self.starting.as_mut().expect("checked").await }, if self.starting.is_some() => {
                     self.starting = None;
-                    match started.context("the capture crashed").flatten() {
+                    let started = started.context("the capture crashed").flatten();
+                    match started {
+                        _ if self.stale => {
+                            drop(started);
+                            if !self.resting { self.start(); }
+                        }
                         Ok(camera) => self.camera = Some(camera),
                         Err(e) => {
                             tracing::warn!("The screen can't be shown on a phone: {e:#}");
@@ -233,6 +246,20 @@ impl Session {
                 _ = ping.tick() => {
                     if there.elapsed() >= GONE { return None; }
                     self.tell(Message::Ping(Default::default()));
+                }
+                message = from_phone.next() => {
+                    there = Instant::now();
+                    match message?.ok()? {
+                        Message::Text(text) => {
+                            self.heard = there;
+                            match serde_json::from_str(&text) {
+                                Ok(said) => self.hear(said),
+                                Err(e) => tracing::debug!("A phone sent something unknown: {e}"),
+                            }
+                        }
+                        Message::Ping(_) | Message::Pong(_) => {}
+                        _ => return None,
+                    }
                 }
             }
             self.pump();
@@ -280,6 +307,9 @@ impl Session {
                 false
             }
             _ if self.resting => false,
+            Said::Down { .. } if self.mac.asking().is_some_and(|open| open < NOTICE) => false,
+            // The question has the keyboard, and Return would allow it.
+            Said::Key { k, down: true } if k == "Return" && self.mac.asking().is_some() => false,
             Said::Move { x, y } => self.hands.go((x, y)).is_some(),
             Said::Down { b, x, y, clicks } => self.hands.press(b.into(), (x, y), clicks.unwrap_or(1)).is_some(),
             Said::Up { b, x, y } => self.hands.lift(b.into(), (x, y)).is_some(),
@@ -292,7 +322,10 @@ impl Session {
                 false
             }
             Said::Text { s } => {
-                self.hands.text(&s);
+                for part in s.chars().collect::<Vec<_>>().chunks(TYPED) {
+                    if self.mac.locked() || part.contains(&'\n') && self.mac.asking().is_some() { break; }
+                    self.hands.text(&String::from_iter(part));
+                }
                 false
             }
         };
@@ -300,8 +333,8 @@ impl Session {
     }
 
     fn look(&mut self) {
-        if self.resting || self.show.is_none() { return; }
         if self.heard.elapsed() >= SILENT && self.hands.holds() { self.hands.let_go(); }
+        if self.resting || self.show.is_none() { return; }
         if self.moved.elapsed() >= SETTLE && let Some((x, y)) = self.hands.strayed() {
             self.tell(Message::text(json!({ "t": "cursor", "x": x, "y": y }).to_string()));
         }
@@ -314,8 +347,8 @@ impl Session {
     // ---- the picture ----
 
     fn stop(&mut self) {
-        // A start that is still under way ends when its answer is dropped.
-        self.starting = None;
+        // A start can't be broken off, and only one at a time may be under way.
+        self.stale = self.starting.is_some();
         self.camera = None;
         self.shots = unbounded_channel().1;
         self.retry = None;
@@ -327,6 +360,7 @@ impl Session {
 
     fn start(&mut self) {
         self.stop();
+        if self.stale { return; }
         self.starts += 1;
         self.want_key = true;
         self.announced = false;
@@ -353,6 +387,7 @@ impl Session {
 
     /// Asks for a picture when there is something to show and room for it on the way.
     fn pump(&mut self) {
+        if self.number.wrapping_sub(self.written.load(Ordering::Relaxed)) >= WAITING { return; }
         let Some(camera) = self.camera.as_mut().filter(|_| !self.encoding && self.flow.room()) else { return };
         let sharpen = self.sharpen.is_some_and(|at| at <= Instant::now());
         let ask = Ask { key: self.want_key, again: sharpen || self.want_key, rate: self.flow.rate() };

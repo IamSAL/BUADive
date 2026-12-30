@@ -62,10 +62,13 @@ pub struct Phone {
 /// What a paired phone talks to. Tests bring their own.
 trait App: Clone + Send + Sync + 'static {
     fn state(&self) -> Value;
-    fn respond(&self, request: Request) -> impl Future<Output = Option<Reply>> + Send;
+    /// `from` is the phone's id.
+    fn respond(&self, request: Request, from: &str) -> impl Future<Output = Option<Reply>> + Send;
     #[cfg(target_os = "macos")]
     fn mac(&self) -> Arc<dyn control::Mac>;
     fn ears(&self) -> Arc<dyn live::Ears>;
+    /// The phone page is off.
+    fn off(&self);
 }
 
 impl App for Phone {
@@ -73,8 +76,8 @@ impl App for Phone {
         actions::state(self)
     }
 
-    async fn respond(&self, request: Request) -> Option<Reply> {
-        actions::respond(request, self).await
+    async fn respond(&self, request: Request, from: &str) -> Option<Reply> {
+        actions::respond(request, self, from).await
     }
 
     #[cfg(target_os = "macos")]
@@ -84,6 +87,10 @@ impl App for Phone {
 
     fn ears(&self) -> Arc<dyn live::Ears> {
         Arc::new(self.clone())
+    }
+
+    fn off(&self) {
+        actions::QUEUE.forget(None);
     }
 }
 
@@ -146,7 +153,10 @@ async fn supervise<A: App>(app: A, config: Arc<RwLock<AppConfig>>, access: Arc<A
             stop(&mut listening).await;
         }
         match route {
-            Ok(None) => access.offline(None),
+            Ok(None) => {
+                app.off();
+                access.offline(None);
+            }
             Err(problem) => access.offline(Some(problem)),
             Ok(Some(route)) if listening.is_none() => match listen(&app, &access, &machine, &route).await {
                 Ok(task) => {
@@ -430,7 +440,7 @@ impl<A: App> Site<A> {
                 },
                 None => Reply::error("404 Not Found", "This version of Dive comes without the Android app.").into(),
             },
-            _ => self.app.respond(request).await.map_or_else(missing, Into::into),
+            _ => self.app.respond(request, &visitor.id).await.map_or_else(missing, Into::into),
         }
     }
 }
