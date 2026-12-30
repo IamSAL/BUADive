@@ -10,7 +10,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
-use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Error, Message};
 
 const EVERY: Duration = Duration::from_millis(250);
@@ -18,6 +18,7 @@ const PING: Duration = Duration::from_secs(20);
 /// Browsers answer pings by themselves, so a phone this quiet is gone.
 const SILENCE: Duration = Duration::from_secs(60);
 const SEND: Duration = Duration::from_secs(20);
+const SHARING_OFF: u16 = 4001;
 const MAX_MESSAGE: usize = 1024 * 1024;
 
 pub(super) fn wanted(request: &Request) -> bool {
@@ -29,22 +30,24 @@ pub(super) async fn open<A: App, S: AsyncRead + AsyncWrite + Unpin + Send>(
     stream: &mut S, request: &Request, rest: Vec<u8>, visitor: &Visitor, site: &Site<A>,
 ) -> Result<(), Answer> {
     let accept = accept(request)?;
-    let screen = if request.path == "/api/vnc" {
-        let Ok(Ok(screen)) = timeout(Duration::from_secs(3), TcpStream::connect(site.screen_sharing)).await else {
-            return Err(Reply::error("503 Service Unavailable",
-                "Screen Sharing is off on your Mac. Turn it on in System Settings, General, Sharing.").into());
-        };
-        let _ = screen.set_nodelay(true);
-        Some(screen)
+    let live = request.path == "/api/vnc";
+    let screen = if live {
+        timeout(Duration::from_secs(3), TcpStream::connect(site.screen_sharing)).await.ok().and_then(Result::ok)
     } else {
         None
     };
+    if let Some(screen) = &screen { let _ = screen.set_nodelay(true); }
     let head = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
     if !matches!(timeout(SEND, stream.write_all(head.as_bytes())).await, Ok(Ok(()))) { return Ok(()); }
     let limits = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
     let (mut to_phone, mut from_phone) =
         WebSocketStream::from_partially_read(stream, rest, Role::Server, Some(limits)).await.split();
     match screen {
+        // A page cannot see why an upgrade was refused, only why a socket was closed.
+        None if live => {
+            let _ = send(&mut to_phone, Message::Close(Some(CloseFrame { code: SHARING_OFF.into(), reason: "Screen Sharing is off".into() }))).await;
+            return Ok(());
+        }
         None => tokio::select! {
             _ = events(&mut to_phone, &site.app) => {}
             _ = async { while next(&mut from_phone).await.is_some() {} } => {}

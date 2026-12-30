@@ -345,7 +345,7 @@ async fn only_the_owner_gets_in_and_only_the_page_can_send() {
         ("GET /api/events", format!("{host}{login}{socket}"), 403),
         ("GET /api/events", format!("{host}{login}{socket}{}", origin("https://evil.example")), 403),
         ("GET /api/events", format!("{host}{login}{socket}{}", origin(&format!("http://{HOST}"))), 403),
-        ("GET /api/vnc", format!("{host}{login}{socket}{own}"), 503),
+        ("GET /api/vnc", format!("{host}{login}{socket}{own}"), 101),
     ] {
         let raw = format!("{path} HTTP/1.1\r\n{headers}Cookie: dive={cookie}\r\n\r\n");
         assert_eq!(send(mac.connect().await, raw.as_bytes()).await.status, status, "{raw}");
@@ -439,6 +439,18 @@ async fn events_follow_the_state_and_end_with_the_phone() {
     assert!(!matches!(end, Some(Ok(Message::Text(_)))), "{end:?}");
     mac.until(|s| s.code.is_none() && s.devices.len() == 1).await;
     assert!(TcpStream::connect(("127.0.0.1", mac.port)).await.is_err());
+}
+
+#[tokio::test]
+async fn the_live_screen_says_when_screen_sharing_is_off() {
+    let mut mac = Mac::new(PhoneMode::Tailscale);
+    mac.start(([127, 0, 0, 1], port()).into());
+    let cookie = mac.pair("OnePlus").await;
+    let mut phone = mac.socket("/api/vnc", &cookie).await;
+    match phone.next().await.unwrap().unwrap() {
+        Message::Close(Some(why)) => assert_eq!(u16::from(why.code), 4001),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test]
