@@ -46,6 +46,22 @@ const REQUIRED: [&str; 4] = [TRANSCRIBE_LIB, ONNX_LIB, "ggml.dll", "ggml-cpu-x64
 #[cfg(target_os = "macos")]
 const REQUIRED: [&str; 6] = [TRANSCRIBE_LIB, ONNX_LIB, "libggml.dylib", "libggml-base.dylib", "libggml-cpu.dylib", "libggml-metal.dylib"];
 
+/// Two downloads of one file would write into each other. A cancelled one takes a moment to end.
+async fn one_at_a_time() -> Result<tokio::sync::MutexGuard<'static, ()>> {
+    static DOWNLOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    tokio::time::timeout(std::time::Duration::from_secs(2), DOWNLOAD.lock()).await
+        .context("Another speech model is downloading. Wait for it to finish.")
+}
+
+/// A partial file, removed when the download fails or is cancelled.
+struct Stage(PathBuf);
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 pub fn folder() -> Result<PathBuf> {
     Ok(buadive_core::paths::local_data_root().context("Missing local application folder")?
         .join("BUADive-Computer").join("voice-0.6"))
@@ -66,10 +82,11 @@ pub fn configure(cfg: &mut VoiceConfig, dir: &Path, model: SpeechModel) {
 /// Fast one-click download of just the pinned speech model
 /// when transcribe.cpp and Silero VAD are already available on this machine.
 pub async fn download_model(model: SpeechModel, mut progress: impl FnMut(u8)) -> Result<PathBuf> {
+    let _one = one_at_a_time().await?;
     let dir = models_folder()?;
     tokio::fs::create_dir_all(&dir).await?;
     let (name, url, size, hash) = model_file(model);
-    let stage = dir.join(format!("{name}.part"));
+    let stage = Stage(dir.join(format!("{name}.part")));
     let dest = dir.join(name);
 
     let client = reqwest::Client::builder()
@@ -78,7 +95,7 @@ pub async fn download_model(model: SpeechModel, mut progress: impl FnMut(u8)) ->
         .read_timeout(std::time::Duration::from_secs(45))
         .build()?;
     let mut response = client.get(url).send().await?.error_for_status()?;
-    let mut file = tokio::fs::File::create(&stage).await?;
+    let mut file = tokio::fs::File::create(&stage.0).await?;
     let mut digest = Sha256::new();
     let mut count = 0u64;
     let mut percent = 0u8;
@@ -99,7 +116,7 @@ pub async fn download_model(model: SpeechModel, mut progress: impl FnMut(u8)) ->
         count == size && format!("{:x}", digest.finalize()) == hash,
         "Could not verify {name}. Retry the download."
     );
-    tokio::fs::rename(stage, &dest).await?;
+    tokio::fs::rename(&stage.0, &dest).await?;
     Ok(dest)
 }
 
@@ -130,6 +147,7 @@ fn unpack(archive: &Path, root: &Path) -> Result<()> {
 }
 
 pub async fn download(dir: &Path, model: SpeechModel, mut progress: impl FnMut(u8)) -> Result<()> {
+    let _one = one_at_a_time().await?;
     let client = reqwest::Client::builder().https_only(true)
         .connect_timeout(std::time::Duration::from_secs(15))
         .read_timeout(std::time::Duration::from_secs(45)).build()?;
@@ -139,10 +157,10 @@ pub async fn download(dir: &Path, model: SpeechModel, mut progress: impl FnMut(u
     let mut received = 0;
     let mut percent = 0;
     for (name, url, size, hash) in files {
-        let stage = dir.join(format!("{name}.part"));
+        let stage = Stage(dir.join(format!("{name}.part")));
         let dest = dir.join(name);
         let mut response = client.get(url).send().await?.error_for_status()?;
-        let mut file = tokio::fs::File::create(&stage).await?;
+        let mut file = tokio::fs::File::create(&stage.0).await?;
         let mut digest = Sha256::new();
         let mut count = 0;
         while let Some(bytes) = response.chunk().await? {
@@ -158,11 +176,10 @@ pub async fn download(dir: &Path, model: SpeechModel, mut progress: impl FnMut(u
         ensure!(count == size && format!("{:x}", digest.finalize()) == hash,
             "Could not verify {name}. Retry the download.");
         if name.ends_with(".whl") {
-            let (source, root) = (stage.clone(), dir.to_owned());
+            let (source, root) = (stage.0.clone(), dir.to_owned());
             tokio::task::spawn_blocking(move || unpack(&source, &root)).await??;
-            tokio::fs::remove_file(stage).await?;
         } else {
-            tokio::fs::rename(stage, dest).await?;
+            tokio::fs::rename(&stage.0, dest).await?;
         }
         received += size;
     }

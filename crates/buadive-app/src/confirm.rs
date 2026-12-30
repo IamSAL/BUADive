@@ -703,11 +703,30 @@ unsafe extern "system" fn confirm_wnd_proc(
     }
 }
 
-static WAITING: parking_lot::RwLock<Option<String>> = parking_lot::RwLock::new(None);
+/// A question on the screen that a phone may answer too.
+struct Pending {
+    id: String,
+    request: ConfirmRequest,
+    dialog: std::process::Child,
+    /// Set by a phone.
+    answer: Option<bool>,
+}
 
-/// The action the user is being asked about right now.
-pub fn waiting() -> Option<String> {
-    WAITING.read().clone()
+static PENDING: parking_lot::Mutex<Vec<Pending>> = parking_lot::Mutex::new(Vec::new());
+
+/// The question the user is being asked right now, with its id.
+pub fn waiting() -> Option<(String, ConfirmRequest)> {
+    PENDING.lock().iter().find(|p| p.answer.is_none()).map(|p| (p.id.clone(), p.request.clone()))
+}
+
+/// Answers from a phone. `false` when the question is gone or was already answered.
+pub fn answer(id: &str, allow: bool) -> bool {
+    let mut pending = PENDING.lock();
+    let Some(asked) = pending.iter_mut().find(|p| p.id == id && p.answer.is_none()) else { return false };
+    // A closed dialog means the Mac answered first.
+    if !matches!(asked.dialog.try_wait(), Ok(None)) { return false; }
+    asked.answer = Some(allow);
+    true
 }
 
 /// Shows the sleek dark monotone confirmation popup (without voice/hub context, e.g. MCP/CLI).
@@ -715,38 +734,63 @@ pub fn request_human_confirmation(req: &ConfirmRequest) -> ConfirmOutcome {
     request_human_confirmation_live(req, None, None)
 }
 
-/// Shows the confirmation prompt with live voice Yes/No approval, Stop/Esc cancellation,
-/// and a 1-click "Bypass all" button.
+/// Shows the confirmation dialog until someone answers it here or on a phone, or presses Stop.
 #[cfg(not(windows))]
 pub fn request_human_confirmation_live(
     req: &ConfirmRequest,
     _voice: Option<VoiceEngine>,
-    _hub: Option<SteeringHub>,
+    hub: Option<SteeringHub>,
 ) -> ConfirmOutcome {
-    let body = req
-        .format_body()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n");
-    let script = format!(
-        "button returned of (display dialog \"{body}\" with title \"BUA Dive — Confirm\" buttons {{\"Bypass all\", \"Deny\", \"Allow\"}} default button \"Allow\" cancel button \"Deny\")"
-    );
-    *WAITING.write() = Some(req.action.clone());
-    let out = std::process::Command::new("/usr/bin/osascript")
-        .args(["-e", &script])
-        .output();
-    *WAITING.write() = None;
-    match out {
-        Ok(o) if o.status.success() => {
-            let txt = String::from_utf8_lossy(&o.stdout);
-            if txt.contains("Bypass") {
-                ConfirmOutcome::BypassAll
-            } else if txt.contains("Allow") {
-                ConfirmOutcome::Approved
+    // The text is an argument, so nothing in it can run as AppleScript.
+    let dialog = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", "on run argv", "-e", "button returned of (display dialog (item 1 of argv) with title \"BUA Dive — Confirm\" buttons {\"Bypass all\", \"Deny\", \"Allow\"} default button \"Allow\" cancel button \"Deny\")", "-e", "end run"])
+        .arg(req.format_body())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    match dialog {
+        Ok(dialog) => first_answer(req, dialog, || hub.as_ref().is_some_and(SteeringHub::is_cancelled)),
+        Err(_) => ConfirmOutcome::Denied,
+    }
+}
+
+#[cfg(not(windows))]
+fn first_answer(req: &ConfirmRequest, dialog: std::process::Child, stopped: impl Fn() -> bool) -> ConfirmOutcome {
+    let id = buadive_core::Uuid::new_v4().to_string();
+    PENDING.lock().push(Pending { id: id.clone(), request: req.clone(), dialog, answer: None });
+    loop {
+        {
+            let mut pending = PENDING.lock();
+            let Some(at) = pending.iter().position(|p| p.id == id) else { return ConfirmOutcome::Denied };
+            let asked = &mut pending[at];
+            let outcome = if stopped() {
+                Some(ConfirmOutcome::Denied)
+            } else if let Some(allow) = asked.answer {
+                Some(if allow { ConfirmOutcome::Approved } else { ConfirmOutcome::Denied })
             } else {
-                ConfirmOutcome::Denied
+                match asked.dialog.try_wait() {
+                    Ok(None) => None,
+                    Ok(Some(status)) if status.success() => Some(clicked(&mut asked.dialog)),
+                    _ => Some(ConfirmOutcome::Denied),
+                }
+            };
+            if let Some(outcome) = outcome {
+                let mut dialog = pending.remove(at).dialog;
+                let _ = dialog.kill();
+                let _ = dialog.wait();
+                return outcome;
             }
         }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(not(windows))]
+fn clicked(dialog: &mut std::process::Child) -> ConfirmOutcome {
+    let button = dialog.stdout.take().and_then(|out| std::io::read_to_string(out).ok()).unwrap_or_default();
+    match button.trim() {
+        "Bypass all" => ConfirmOutcome::BypassAll,
+        "Allow" => ConfirmOutcome::Approved,
         _ => ConfirmOutcome::Denied,
     }
 }
@@ -902,5 +946,56 @@ mod tests {
             assert_eq!(buadive_cursor::confirm_dialog_hwnd(), 0x7777);
         }
         assert_eq!(buadive_cursor::confirm_dialog_hwnd(), 0);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_first_answer_wins_and_closes_the_dialog() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        // Stands in for osascript, which would show a real dialog.
+        let ask = |name: &str, script: &str, stop: &Arc<AtomicBool>| {
+            let dialog = std::process::Command::new("/bin/sh").args(["-c", script])
+                .stdout(std::process::Stdio::piped()).spawn().unwrap();
+            let (pid, stop) = (dialog.id(), Arc::clone(stop));
+            let req = ConfirmRequest { action: name.into(), target: String::new(), detail: String::new() };
+            (pid, std::thread::spawn(move || first_answer(&req, dialog, || stop.load(Ordering::SeqCst))))
+        };
+        let id_of = |name: &str| {
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(p) = PENDING.lock().iter().find(|p| p.request.action == name) { break p.id.clone(); }
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let gone = |pid: u32| !std::process::Command::new("/bin/kill").args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null()).status().unwrap().success();
+        let running = Arc::new(AtomicBool::new(false));
+
+        for (allow, outcome) in [(true, ConfirmOutcome::Approved), (false, ConfirmOutcome::Denied)] {
+            let (pid, asked) = ask("phone", "exec sleep 30", &running);
+            let id = id_of("phone");
+            assert!(!answer("another question", allow));
+            assert!(answer(&id, allow));
+            assert!(!answer(&id, !allow), "only once");
+            assert_eq!(asked.join().unwrap(), outcome);
+            assert!(gone(pid));
+            assert!(!answer(&id, allow), "the question is gone");
+        }
+        for (button, outcome) in [("Allow", ConfirmOutcome::Approved), ("Bypass all", ConfirmOutcome::BypassAll), ("Deny", ConfirmOutcome::Denied)] {
+            assert_eq!(ask("mac", &format!("echo {button}"), &running).1.join().unwrap(), outcome);
+        }
+        assert_eq!(ask("mac", "echo Allow; exit 1", &running).1.join().unwrap(), ConfirmOutcome::Denied);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (pid, asked) = ask("stop", "exec sleep 30", &stop);
+        id_of("stop");
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(asked.join().unwrap(), ConfirmOutcome::Denied);
+        assert!(gone(pid));
+        assert!(!PENDING.lock().iter().any(|p| p.request.action == "stop"));
     }
 }
