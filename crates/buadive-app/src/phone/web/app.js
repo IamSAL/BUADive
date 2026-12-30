@@ -2,13 +2,14 @@ import { I, ARROW, ribbon, clock, esc, many, ago, native, ios, android, installe
 import { api, post, onrefused, ApiError, Link } from '/assets/net.js';
 import { Recorder, Outbox, LIMIT } from '/assets/recorder.js';
 import { speak, hush, unlock } from '/assets/speech.js';
+import { Zoom } from '/assets/zoom.js';
 
 const app = document.getElementById('app'), $ = q => app.querySelector(q), still = matchMedia('(prefers-reduced-motion:reduce)');
 const UP = 72, LEFT = 96;
 
 function remembered(key, fallback) { try { return JSON.parse(localStorage.getItem('dive.' + key)) ?? fallback; } catch { return fallback; } }
 function remember(key, value) { try { localStorage.setItem('dive.' + key, JSON.stringify(value)); } catch { /* a private window keeps nothing */ } }
-const prefs = { text: true, aloud: false, awake: true, swap: false, setup: false, mode: 'tailscale', ...remembered('prefs', {}) };
+const prefs = { text: true, aloud: false, awake: true, swap: false, hide: false, setup: false, mode: 'tailscale', ...remembered('prefs', {}) };
 const setPref = (k, v) => { prefs[k] = v; remember('prefs', prefs); };
 
 const s = { screen: 'loading', state: null, off: false, why: null, rec: null, ready: false, up: 0, left: 0, mine: 0, starting: [], gone: new Set(), all: false, edit: false, away: null, say: null, sayNote: '', unread: null, seen: new Map(), saved: null, tidy: false, pair: null, models: null, live: null, draft: { text: '', fix: '' }, shot: null, shotWhy: null };
@@ -55,7 +56,7 @@ const again = native ? btn('scan', 'wb', 'Scan the code') : '';
 const readd = 'Open Dive in Safari, connect it there, then add it to your home screen again.';
 const where = 'in Dive on your Mac, under Settings, Phone.';
 const screens = {
-  loading: () => `<div class="head">${mark_}<h1 class="app-t">BUA Dive</h1><span class="st" role="status">Connecting</span></div><div class="pic sk"></div><div class="log" style="gap:10px"><div class="sk" style="height:16px;width:42%"></div><div class="sk" style="height:26px;width:70%"></div></div>${dock()}`,
+  loading: () => `<div class="head">${mark_}<h1 class="app-t">BUA Dive</h1><span class="st" role="status">Connecting</span></div><div class="${prefs.hide ? 'putaway' : 'pic'} sk"></div><div class="log" style="gap:10px"><div class="sk" style="height:16px;width:42%"></div><div class="sk" style="height:26px;width:70%"></div></div>${dock()}`,
   scan: () => hero(native || !installed() ? 'Point your camera at the code on your Mac' : 'Connect this phone', native ? `The code is ${where}` : ios && installed() ? readd : "Use the phone's normal camera. The code opens Dive.", again, I.phone),
   pairing: () => hero('Connecting', 'Asking your Mac to let this phone in.', '<p role="status" class="vh">Connecting</p>'),
   pair: () => hero('Click Allow on your Mac', 'Your Mac should show the same number.', `<div class="num">${esc(s.pair.number)}</div><p role="status">Waiting for your Mac</p>`),
@@ -136,8 +137,13 @@ const views = {
     const old = $('.log'), before = parts.log?.html, gap = old ? old.scrollHeight - old.scrollTop - old.clientHeight : 0;
     part('head', homeHead());
     const locked = s.state?.locked;
-    part('pic', s.off ? `<div class="pic nopic"><b>Can't reach your Mac</b><span class="why">${esc(s.why ?? reach())}</span></div>`
-      : `<button type="button" class="pic${s.shot ? '' : ' nopic'}" data-act="live" aria-label="${locked ? 'Unlock' : 'Control'} your Mac">${s.shot ? `<img class="shot" alt="" src="${s.shot}">` : `<span class="why">${esc(s.shotWhy ?? (locked ? 'Your Mac is locked.' : 'Loading the picture'))}</span>`}<span class="ctl">${locked ? I.lock + 'Unlock' : I.open + 'Control'}</span></button>`);
+    if (!zoomable()) zoom.reset();
+    const control = locked ? I.lock + 'Unlock' : I.open + 'Control', named = `aria-label="${locked ? 'Unlock' : 'Control'} your Mac"`, corner = (act, name, inner, cls = '') => `<button type="button" class="ctl ${cls}" data-act="${act}" ${name}><span>${inner}</span></button>`;
+    const pic = part('pic', s.off ? `<div class="${prefs.hide ? 'putaway' : 'pic'} nopic"><b>Can't reach your Mac</b><span class="why">${esc(s.why ?? reach())}</span></div>`
+      : prefs.hide ? `<div class="putaway">${btn('unhide', 'unhide', I.show + 'Show screen')}<button type="button" data-act="live" ${named}>${control}</button></div>`
+      : `<div class="pic${s.shot ? zoom.on ? ' zoomed' : '' : ' nopic'}"${s.shot ? ` style="--r:${s.ratio}"` : ''}>${s.shot ? `<img class="shot" alt="" style="${zoom.style}" src="${s.shot}">` : `<span class="why">${esc(s.shotWhy ?? (locked ? 'Your Mac is locked.' : 'Loading the picture'))}</span>`}${corner('hide', 'aria-label="Hide the screen"', I.hide + 'Hide', 'hide')}${corner('fit', 'aria-label="Show the whole picture"', I.fit + 'Fit', 'full')}${corner('live', named, control)}</div>`);
+    // With large text one finger scrolls the page here, and without this it would take two fingers for that as well.
+    pic.ontouchstart = pic.ontouchmove = e => { if (e.touches.length > 1 && e.cancelable) e.preventDefault(); };
     const a = s.state?.approval;
     part('ask', a && !s.off ? `<div class="ask" role="alert" data-i="${esc(a.id)}"><b>Dive needs your approval</b><span tabindex="0">${esc([a.action, a.target].filter(Boolean).join(': ') + (a.detail ? '\n' + a.detail : ''))}</span><div class="two">${btn('allow', 'wb', 'Allow', a.id)}${btn('deny', 'gb', 'Deny', a.id)}</div>${btn('live', 'see', 'See it on your Mac')}</div>` : '');
     const what = [s.mine, groups().length, s.edit, a?.id].join(), after = lineHtml() + cards();
@@ -391,12 +397,22 @@ function newer(version) {
 const buzz = pattern => { if (navigator.userActivation?.hasBeenActive) navigator.vibrate?.(pattern); };
 let line; function announce(text) { line.textContent = ''; setTimeout(() => line.textContent = text, 50); }
 
-let looking;
+/* The Mac's picture */
+const zoomable = () => !!s.shot && !s.off && !s.state?.locked && !prefs.hide;
+const zoom = new Zoom(app, { ready: zoomable, open: () => { const b = $('.pic [data-act=live]'); if (b) act(b); }, rest: () => { if (zoom.pixels > 1280 && zoom.pixels > s.pixels) look(); } });
+function forget(why = null) { if (s.shot) URL.revokeObjectURL(s.shot); s.shot = null; s.shotWhy = why; }
+let looking, shooting;
+/** Each picture costs the Mac one, so none is asked for that nobody would see. */
 async function look() {
-  clearTimeout(looking); if (document.hidden || s.screen !== 'main') return; let wait = s.state?.running ? 1500 : 3000;
+  clearTimeout(looking); shooting?.abort(); shooting = null; if (document.hidden || s.screen !== 'main' || prefs.hide) return; let wait = s.state?.running ? 1500 : 3000;
   if (!s.off && s.state && !s.rec && !app.classList.contains('typing')) {
-    try { const blob = await api('/api/screen.jpg', { as: 'blob', wait: 10000 }), old = s.shot, url = URL.createObjectURL(blob); s.shot = url; if (s.screen === 'main') { views.main(); await $('.shot')?.decode().catch(() => {}); } if (old) URL.revokeObjectURL(old); }
-    catch (e) { if (s.shot) URL.revokeObjectURL(s.shot); s.shot = null; s.shotWhy = e.status ? e.message : 'No picture right now'; if (s.screen === 'main') update(); }
+    const mine = shooting = new AbortController(), px = zoom.pixels, sharp = px > 1280;
+    try {
+      const blob = await api('/api/screen.jpg' + (sharp ? '?max=' + px : ''), { as: 'blob', wait: sharp ? 20000 : 10000, abort: mine }), img = new Image(); if (mine !== shooting || prefs.hide) return;
+      const url = img.src = URL.createObjectURL(blob); await img.decode().catch(() => {}); if (mine !== shooting || prefs.hide) return URL.revokeObjectURL(url);
+      // The picture that is ready takes the old one's place, so there is no moment without one.
+      const old = s.shot; s.shot = url; s.pixels = px; s.ratio = img.naturalWidth / img.naturalHeight || 1.6; if (s.screen === 'main') { img.className = 'shot'; img.alt = ''; img.setAttribute('style', zoom.style); $('.shot')?.replaceWith(img); views.main(); } if (old) URL.revokeObjectURL(old);
+    } catch (e) { if (mine !== shooting || prefs.hide) return; forget(e.status ? e.message : 'No picture right now'); if (s.screen === 'main') update(); }
   } else wait = 500;
   clearTimeout(looking); looking = setTimeout(look, wait);
 }
@@ -405,7 +421,7 @@ async function look() {
 function show(screen) {
   if (s.rec && s.screen !== screen) cut('left');
   if (s.screen === 'live' && screen !== 'live') { s.live?.screen?.close(); s.live = null; } if (s.screen === 'install' && ios && location.hash) history.replaceState(history.state, '', '/');
-  app.querySelector('dialog')?.close(); const moved = s.screen !== screen, first = s.screen === 'loading'; s.screen = screen; s.edit = s.tidy = false; if (screen !== 'main') quiet();
+  app.querySelector('dialog')?.close(); zoom.reset(); const moved = s.screen !== screen, first = s.screen === 'loading'; s.screen = screen; s.edit = s.tidy = false; if (screen !== 'main') quiet();
   build(screens[screen](), CLASS[screen]); screen === 'live' ? openLive() : update(); load[screen]?.();
   if (moved && !first) ($('h2[tabindex]') ?? $('.scr h1[tabindex]') ?? $('.talk'))?.focus({ preventScroll: true });
 }
@@ -550,6 +566,9 @@ const handlers = {
     } catch (e) { toast(`Couldn't stop Dive. ${e.message}`); }
     out.paused = s.stopping = false; out.go(); update();
   },
+  fit: () => { zoom.fit(); $('.hide').focus({ preventScroll: true }); },
+  hide: () => { setPref('hide', true); look(); forget(); update(); $('.unhide').focus({ preventScroll: true }); },
+  unhide: () => { zoom.calm(); setPref('hide', false); update(); $('.hide').focus({ preventScroll: true }); look(); },
   fold: () => { s.all = !s.all; update(); if (s.all) $('.fold')?.scrollIntoView({ block: 'start' }); else $('.log').scrollTop = 1e6; },
   message: id => openSheet('message', '', id),
   remove: id => { const x = pending().find(x => x.id === id); sheet.close(); if (x) remove(x); $('.talk')?.focus({ preventScroll: true }); },

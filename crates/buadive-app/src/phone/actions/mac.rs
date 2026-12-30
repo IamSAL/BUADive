@@ -1,7 +1,7 @@
 //! The Mac itself: its screens, whether it is locked, and locking it.
 use anyhow::{Result, anyhow};
 use base64::Engine;
-use buadive_cursor::screenshot::{ScreenResolution, ScreenshotScope, capture_screenshot};
+use buadive_cursor::screenshot::{ScreenResolution, ScreenshotScope, capture_screen_jpeg, capture_screenshot};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -89,19 +89,38 @@ fn has_listener(table: &str, port: u16) -> bool {
     })
 }
 
-/// The display with the front window, because that is where Dive works.
-pub async fn screen() -> Result<Vec<u8>> {
-    if locked() { return Err(anyhow!("Your Mac is locked.")); }
-    static LAST: tokio::sync::Mutex<Option<(Instant, Vec<u8>)>> = tokio::sync::Mutex::const_new(None);
-    let mut last = LAST.lock().await;
-    if let Some((_, picture)) = last.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_millis(400)) { return Ok(picture.clone()); }
-    *last = None;
-    let shot = tokio::task::spawn_blocking(|| capture_screenshot(ScreenResolution::P720, ScreenshotScope::Screen, &[]));
-    let shot = tokio::time::timeout(Duration::from_secs(5), shot).await
-        .map_err(|_| anyhow!("Your Mac's screen didn't answer. It may be asleep."))???;
-    let picture = base64::engine::general_purpose::STANDARD.decode(shot.base64_data)?;
-    *last = Some((Instant::now(), picture.clone()));
+/// What a phone asks for with `max`, within reason. `None` is the usual picture.
+pub fn longest_side(query: &str) -> Option<u32> {
+    let max = query.split('&').find_map(|part| part.strip_prefix("max="))?;
+    Some(max.parse::<u32>().ok()?.clamp(320, 3840))
+}
+
+/// Each size with its last picture, so phones that zoom and phones that don't never get each other's.
+type Pictures = Vec<(Option<u32>, Instant, Vec<u8>)>;
+
+async fn recent(kept: &mut Pictures, max: Option<u32>, take: impl Future<Output = Result<Vec<u8>>>) -> Result<Vec<u8>> {
+    kept.retain(|(_, at, _)| at.elapsed() < Duration::from_millis(400));
+    if let Some((.., picture)) = kept.iter().find(|(size, ..)| *size == max) { return Ok(picture.clone()); }
+    let picture = take.await?;
+    kept.push((max, Instant::now(), picture.clone()));
     Ok(picture)
+}
+
+/// The display with the front window, because that is where Dive works.
+pub async fn screen(max: Option<u32>) -> Result<Vec<u8>> {
+    if locked() { return Err(anyhow!("Your Mac is locked.")); }
+    static KEPT: tokio::sync::Mutex<Pictures> = tokio::sync::Mutex::const_new(Vec::new());
+    recent(&mut *KEPT.lock().await, max, async {
+        let shot = tokio::task::spawn_blocking(move || match max {
+            Some(max) => capture_screen_jpeg(max),
+            None => {
+                let shot = capture_screenshot(ScreenResolution::P720, ScreenshotScope::Screen, &[])?;
+                Ok(base64::engine::general_purpose::STANDARD.decode(shot.base64_data)?)
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), shot).await
+            .map_err(|_| anyhow!("Your Mac's screen didn't answer. It may be asleep."))??
+    }).await
 }
 
 /// Counts as someone using the Mac for a moment, so the display is on for the task.
@@ -200,6 +219,48 @@ mod tests {
         assert!(listening(port));
         drop(listener);
         assert!(!listening(port));
+    }
+
+    #[test]
+    fn a_phone_asks_for_a_reasonable_size() {
+        for (query, side) in [("", None), ("max=", None), ("max=big", None), ("max=-1", None), ("maximum=900", None),
+            ("max=1", Some(320)), ("max=1920", Some(1920)), ("t=1&max=2560", Some(2560)), ("max=4000000000", Some(3840))] {
+            assert_eq!(longest_side(query), side, "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pictures_are_kept_for_a_moment_and_for_their_own_size() {
+        let mut kept = Pictures::new();
+        let picture = |name: &str| std::future::ready(Ok(name.as_bytes().to_vec()));
+        assert_eq!(recent(&mut kept, None, picture("small")).await.unwrap(), b"small");
+        assert_eq!(recent(&mut kept, Some(2560), picture("large")).await.unwrap(), b"large");
+        assert_eq!(recent(&mut kept, None, picture("newer")).await.unwrap(), b"small");
+        assert_eq!(recent(&mut kept, Some(2560), picture("newer")).await.unwrap(), b"large");
+        assert!(recent(&mut kept, Some(1920), std::future::ready(Err(anyhow!("asleep")))).await.is_err());
+        assert_eq!(recent(&mut kept, Some(1920), picture("awake")).await.unwrap(), b"awake", "a failure is not kept");
+        tokio::time::sleep(Duration::from_millis(410)).await;
+        assert_eq!(recent(&mut kept, None, picture("newer")).await.unwrap(), b"newer");
+        assert_eq!(kept.len(), 1, "old pictures are let go");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "takes pictures of this Mac's screen, which needs Screen Recording permission"]
+    async fn a_larger_picture_never_has_more_than_the_display() {
+        let size = |jpeg: &[u8]| {
+            let at = jpeg.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
+            let side = |i: usize| u32::from(u16::from_be_bytes([jpeg[at + i], jpeg[at + i + 1]]));
+            (side(7), side(5))
+        };
+        let most = buadive_cursor::remote::displays().iter().map(|d| (d.w.max(d.h) * d.scale) as u32).max().unwrap();
+        for max in [None, Some(320), Some(1920), Some(2560), Some(3840)] {
+            let begun = Instant::now();
+            let jpeg = screen(max).await.unwrap();
+            let (w, h) = size(&jpeg);
+            println!("{max:?}: {w}x{h}, {} KB, {} ms", jpeg.len() / 1024, begun.elapsed().as_millis());
+            assert!(w.max(h) <= max.unwrap_or(1280).min(most), "{w}x{h} for {max:?}");
+        }
     }
 
     #[test]
