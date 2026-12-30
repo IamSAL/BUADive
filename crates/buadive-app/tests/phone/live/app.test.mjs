@@ -321,6 +321,8 @@ for (const [name, dimensions, withKeys] of [['upright', [393, 852], false], ['wi
     mock.set({ running: true, activity: 'Waiting', approval: { id: 'q', action: 'Send the email', target: 'Mail', detail: '' }, thread: { id: 't1', turns: [...mock.state.thread.turns, turn('Send it')] } });
     await see('Dive needs your approval');
     await page.goBack();
+    // Allow ignores taps until the question has been there long enough to read.
+    await page.waitForTimeout(450);
     await tap('Allow');
     await see('The email is sent.');
   });
