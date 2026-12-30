@@ -14,11 +14,13 @@ export function turn(you, dive = null, at = Date.now(), ok = true) { return { id
 export class Mock {
   constructor() { this.reset(); this.sockets = new Set(); this.server = http.createServer((q, r) => this.answer(q, r)); this.lines = new Set(); this.server.on('connection', s => { this.lines.add(s); s.on('close', () => this.lines.delete(s)); }); this.server.on('upgrade', (q, socket) => this.upgrade(q, socket)); }
   reset() {
-    this.paired = true; this.why = 'unpaired'; this.faults = {}; this.log = []; this.pairing = { code: 'good', number: '47', state: 'waiting' }; this.answers = new Map(); this.down = this.hang = false; this.sockets_down = false; this.auto = true;
+    /** How long writing down, the step from the queue to the conversation, and a task take. */
+    this.hearing = 60; this.gap = 0; this.lag = 0; this.work = 300; this.taken = new Set(); clearTimeout(this.finishing);
+    this.paired = true; this.why = 'unpaired'; this.faults = {}; this.log = []; this.pairing = { code: 'good', number: '47', state: 'waiting' }; this.down = this.hang = false; this.sockets_down = false; this.auto = true;
     this.heard = 'Open Chrome'; this.reply = 'Chrome is open.'; this.clipboard = 'From the Mac'; this.saved = ['Open my calendar', 'Mute the sound', 'Show my downloads', 'Close all Finder windows'];
     this.models = [['cohere', 'Cohere Transcribe 2 Nano', '14 languages. Fast.', 300, true], ['whisper', 'Whisper v3', 'English. Slower, hears the whole sentence.', 1500, true], ['gigaam', 'GigaAM v4', 'Russian and English.', 220, false]].map(([id, label, about, mb, installed]) => ({ id, label, about, mb, installed, active: id === 'cohere' }));
     this.phone = { name: 'Test phone', mode: 'tailscale', mac: 'Test Mac', pin: null };
-    this.state = { running: false, activity: 'Ready', detail: null, locked: false, thread: { id: 't1', turns: [turn('Open my calendar', 'Your calendar is open.', Date.now() - 60000)] }, approval: null,
+    this.state = { running: false, activity: 'Ready', detail: null, locked: false, thread: { id: 't1', turns: [turn('Open my calendar', 'Your calendar is open.', Date.now() - 60000)] }, approval: null, queue: [], control: false,
       speech: { id: 'cohere', label: 'Cohere Transcribe 2 Nano', claude: false, download: null, error: null }, monitors: [{ id: 1, main: true, x: 0, y: 0, w: 1440, h: 900 }], screen_sharing: true, android_app: true, version: '1' };
     this.past = [{ id: 'p1', title: 'Rename the photos on my desktop', count: 3, at: Date.now() - 20 * 60000, turns: [turn('Rename the photos on my desktop', 'Renamed 12 photos.')] }, { id: 'p2', title: 'Turn on Do Not Disturb', count: 1, at: Date.now() - 3600000, turns: [turn('Turn on Do Not Disturb', 'Done.')] }];
   }
@@ -27,7 +29,7 @@ export class Mock {
   close() { this.lines.forEach(s => s.destroy()); return new Promise(done => this.server.close(done)); }
   /** Changes what the Mac says and tells every open page. */
   set(change) { Object.assign(this.state, change); this.tell(); }
-  tell() { for (const s of this.sockets) frame(s, JSON.stringify(this.state)); }
+  tell() { const news = JSON.stringify(this.state), send = () => { for (const s of this.sockets) frame(s, news); }; this.lag ? setTimeout(send, this.lag) : send(); }
   ping() { for (const s of this.sockets) frame(s, '{"ping":1}'); }
   cutSockets() { for (const s of this.sockets) s.destroy(); this.sockets.clear(); }
   /** The Mac is gone: open lines break and new ones are refused. */
@@ -36,11 +38,27 @@ export class Mock {
   sleep() { this.hang = true; this.cutSockets(); }
   remove() { this.paired = false; this.why = 'removed'; this.cutSockets(); }
   calls(p) { return this.log.filter(x => x.path === p); }
-  command(you) {
-    this.set({ running: true, activity: 'Acting', detail: 'Opening Chrome', thread: { id: this.state.thread.id ?? randomUUID(), turns: [...this.state.thread.turns, turn(you)] } });
-    if (this.auto) setTimeout(() => this.finish(), 300);
+  /** One command after another: the first that waits runs once nothing else does. */
+  next() {
+    const q = this.state.queue.find(q => q.state !== 'failed'); if (this.state.running || this.starting || q?.state !== 'waiting') return;
+    this.state.queue = this.state.queue.filter(x => x !== q); if (!this.gap) return this.command(q.you); this.starting = true; this.tell(); setTimeout(() => { this.starting = false; this.command(q.you); }, this.gap);
   }
-  finish(text = this.reply) { const turns = this.state.thread.turns; turns[turns.length - 1] = { ...turns.at(-1), dive: text, ok: true }; this.set({ running: false, activity: 'Ready', detail: null, approval: null }); }
+  take(q) { this.taken.add(q.id); this.set({ queue: [...this.state.queue, { reason: null, ...q }] }); }
+  /** `heard` is what every recording says, or a function of its place, its id and its sound. A failure is `{ reason }`. */
+  async write(id, sound) {
+    const n = this.recordings = (this.recordings ?? 0) + 1; await (this.writing = Promise.resolve(this.writing).then(() => new Promise(done => setTimeout(done, this.hearing))));
+    const said = typeof this.heard === 'function' ? this.heard(n, id, sound) : this.heard; if (!this.state.queue.some(q => q.id === id)) return;
+    if (said === 'Stop') { this.stop(); return; }
+    this.set({ queue: this.state.queue.map(q => q.id !== id ? q : said.reason ? { ...q, state: 'failed', reason: said.reason } : { ...q, you: said, state: 'waiting' }) }); this.next();
+  }
+  stop() { const removed = this.state.queue.filter(q => q.state !== 'failed').length; this.state.queue = []; if (this.state.running) this.finish('Stopped.'); else this.tell(); return removed; }
+  full(id) { return !this.taken.has(id) && this.state.queue.filter(q => q.state !== 'failed').length >= 50; }
+  command(you) {
+    clearTimeout(this.finishing); const now = this.state.thread.turns.at(-1); if (now && now.dive === null) Object.assign(now, { dive: 'Changed by your next command.', ok: null });
+    this.set({ running: true, activity: 'Acting', detail: 'Opening Chrome', thread: { id: this.state.thread.id ?? randomUUID(), turns: [...this.state.thread.turns, turn(you)] } });
+    if (this.auto) this.finishing = setTimeout(() => this.finish(), this.work);
+  }
+  finish(text = this.reply) { clearTimeout(this.finishing); const turns = this.state.thread.turns; turns[turns.length - 1] = { ...turns.at(-1), dive: text, ok: true }; this.set({ running: false, activity: 'Ready', detail: null, approval: null }); this.next(); }
 
   upgrade(q, socket) {
     socket.on('error', () => {}); if (this.hang) return; if (this.down || this.sockets_down || !this.paired || q.url !== '/api/events' || new URL(q.headers.origin ?? 'x:').host !== q.headers.host) return socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
@@ -55,20 +73,27 @@ export class Mock {
     if (p === '/') return file('index.html'); if (p === '/sw.js' || p === '/manifest.webmanifest') return file(p.slice(1)); if (/^\/assets\/[\w./-]+$/.test(p)) return file(p.slice(8));
     this.log.push({ path: p, method: q.method, body, id: url.searchParams.get('id'), json: q.headers['content-type'] === 'application/json' ? json() : null });
     if (q.method === 'POST' && q.headers['x-dive'] !== '1') return send(403, { error: 'Missing X-Dive.' });
-    const fault = this.faults[p]; if (fault) { if (fault.once) delete this.faults[p]; if (fault.wait) await new Promise(done => setTimeout(done, fault.wait)); if (fault.drop) return q.socket.destroy(); if (fault.status) return send(fault.status, fault.body ?? { error: fault.error }); }
+    const fault = this.faults[p]; if (fault) { if (fault.once) delete this.faults[p]; if (fault.wait) { await new Promise(done => setTimeout(done, fault.wait)); if (q.socket.destroyed) return; } if (fault.drop) return q.socket.destroy(); if (fault.status) return send(fault.status, fault.body ?? { error: fault.error }); }
     if (p === '/api/pair') {
       const { code } = json(), cookie = { 'Set-Cookie': 'dive=1; HttpOnly; SameSite=Strict; Path=/' }; if (code === 'handoff') { this.paired = true; return send(200, { id: 'h', number: '11', state: 'allowed' }, undefined, cookie); }
       return code === this.pairing.code ? send(200, { id: 'pair1', number: this.pairing.number, state: 'waiting' }) : send(410, { error: 'This code has expired.', reason: 'expired' });
     }
     if (p.startsWith('/api/pair/')) { if (this.pairing.state === 'allowed') { this.paired = true; return send(200, { state: 'allowed' }, undefined, { 'Set-Cookie': 'dive=1; HttpOnly; SameSite=Strict; Path=/' }); } return send(200, { state: this.pairing.state }); }
     if (!this.paired) return send(401, { error: 'This phone is not connected.', reason: this.why });
-    const locked = () => this.state.locked && send(423, { error: 'Your Mac is locked. Unlock it, then ask again.' }), once = (id, make) => { if (!this.answers.has(id)) this.answers.set(id, make()); send(200, this.answers.get(id)); };
+    const locked = () => this.state.locked && send(423, { error: 'Your Mac is locked. Unlock it, then ask again.' }), full = id => this.full(id) && send(429, { error: '50 messages are already waiting.' });
     switch (`${q.method} ${p}`) {
       case 'GET /api/state': return send(200, this.state);
       case 'GET /api/screen.jpg': return this.state.locked ? send(503, { error: 'Your Mac is locked.' }) : send(200, this.picture ?? PICTURE, 'image/jpeg');
-      case 'POST /api/text': return locked() || once(json().id, () => { this.command(json().text); return { heard: json().text }; });
-      case 'POST /api/voice': return locked() || once(url.searchParams.get('id'), () => { this.command(this.heard); return { heard: this.heard }; });
-      case 'POST /api/stop': if (this.state.running) this.finish('Stopped.'); return send(200, {});
+      case 'POST /api/text': {
+        const { id, text } = json(); if (locked() || full(id)) return; if (this.taken.has(id)) return send(200, { state: this.state.queue.some(q => q.id === id) ? 'waiting' : 'running' });
+        this.take({ id, you: text, state: 'waiting' }); this.next(); return send(200, { state: this.state.queue.some(q => q.id === id) ? 'waiting' : 'running' });
+      }
+      case 'POST /api/voice': { const id = url.searchParams.get('id'); if (locked() || full(id)) return; if (!this.taken.has(id)) { this.take({ id, you: null, state: 'hearing' }); this.write(id, body); } return send(202, { state: 'hearing' }); }
+      case 'POST /api/queue': {
+        const { id, do: what } = json(), q = this.state.queue.find(q => q.id === id); if (!q || what === 'now' && q.state !== 'waiting') return send(409, { error: 'That is no longer waiting.' });
+        this.set({ queue: this.state.queue.filter(x => x !== q) }); if (what === 'now') this.command(q.you); return send(200, {});
+      }
+      case 'POST /api/stop': return send(200, { removed: this.stop() });
       case 'POST /api/new': this.past.unshift({ id: this.state.thread.id, title: this.state.thread.turns.at(-1)?.you, count: this.state.thread.turns.length, at: Date.now(), turns: this.state.thread.turns }); this.set({ thread: { id: null, turns: [] } }); return send(200, {});
       case 'GET /api/threads': { const t = this.state.thread; return send(200, { threads: [...(t.id ? [{ id: t.id, title: t.turns.at(-1).you, count: t.turns.length, at: Date.now(), open: true, running: this.state.running }] : []), ...this.past.map(({ turns, ...x }) => ({ ...x, open: false, running: false }))] }); }
       case 'POST /api/approval': if (!this.state.approval || this.state.approval.id !== json().id) return send(409, { error: 'Already answered.' }); this.finish(json().allow ? 'The email is sent.' : 'Stopped. Nothing was sent.'); return send(200, {});
@@ -91,4 +116,4 @@ export class Mock {
 }
 function frame(socket, text) { const b = Buffer.from(text), head = b.length < 126 ? Buffer.from([0x81, b.length]) : Buffer.from([0x81, 126, b.length >> 8, b.length & 255]); socket.write(Buffer.concat([head, b])); }
 
-if (process.argv[1] === import.meta.filename) { const m = new Mock(), port = +(process.argv[2] ?? 18800); at = await m.listen(port); console.log(`http://localhost:${at}/`); }
+if (process.argv[1] === import.meta.filename) { const m = new Mock(), port = +(process.argv[2] ?? 18800), at = await m.listen(port); console.log(`http://localhost:${at}/`); }

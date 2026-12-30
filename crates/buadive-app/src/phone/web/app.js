@@ -1,18 +1,18 @@
 import { I, ARROW, ribbon, clock, esc, many, ago, native, ios, android, installed, phoneName } from '/assets/ui.js';
-import { api, post, onrefused, Link } from '/assets/net.js';
-import { Recorder, seconds, mark, forget, left, pcm } from '/assets/recorder.js';
+import { api, post, onrefused, ApiError, Link } from '/assets/net.js';
+import { Recorder, Outbox, LIMIT } from '/assets/recorder.js';
 import { speak, hush, unlock } from '/assets/speech.js';
 
 const app = document.getElementById('app'), $ = q => app.querySelector(q), still = matchMedia('(prefers-reduced-motion:reduce)');
-const UP = 72, LEFT = 96, MAX = 120;
+const UP = 72, LEFT = 96;
 
 function remembered(key, fallback) { try { return JSON.parse(localStorage.getItem('dive.' + key)) ?? fallback; } catch { return fallback; } }
 function remember(key, value) { try { localStorage.setItem('dive.' + key, JSON.stringify(value)); } catch { /* a private window keeps nothing */ } }
 const prefs = { text: true, aloud: false, awake: true, swap: false, setup: false, mode: 'tailscale', ...remembered('prefs', {}) };
 const setPref = (k, v) => { prefs[k] = v; remember('prefs', prefs); };
 
-const s = { screen: 'loading', state: null, off: false, why: null, rec: null, ready: false, up: 0, left: 0, held: [], sent: null, fail: null, retry: null, none: false, edit: false, away: null, say: null, sayNote: '', saved: null, tidy: false, pair: null, models: null, live: null, draft: { text: '', fix: '' }, shot: null, shotWhy: null };
-const thread = () => s.state?.thread ?? { id: null, turns: [] }, last = () => thread().turns.at(-1), busy = () => !!(s.state?.running || s.sent);
+const s = { screen: 'loading', state: null, off: false, why: null, rec: null, ready: false, up: 0, left: 0, mine: 0, starting: [], gone: new Set(), all: false, edit: false, away: null, say: null, sayNote: '', unread: null, seen: new Map(), saved: null, tidy: false, pair: null, models: null, live: null, draft: { text: '', fix: '' }, shot: null, shotWhy: null };
+const thread = () => s.state?.thread ?? { id: null, turns: [] }, last = () => thread().turns.at(-1), busy = () => !!(s.state?.running || inLine().length);
 
 /* Drawing. A part changes only where its markup did, so typing, taps, focus and scrolling survive updates. */
 let parts = {};
@@ -87,29 +87,52 @@ const BARRED = new Set(['loading', 'scan', 'pairing', 'pair', 'denied', 'expired
 function turnsHtml(turns, now) {
   const n = turns.length - 1;
   return turns.map((t, i) => {
-    const end = now && i === n, fix = now && s.edit === t.id, text = fix ? '' : t.dive ?? (end && s.state?.running && !t.fresh ? s.state.detail : '') ?? '';
-    const acts = end && t.dive && !busy() && !s.held.length && !s.fail && !s.none && !s.off, kept = s.saved?.includes(t.you);
-    return (now && s.away === t.id ? '<div class="away">While you were away</div>' : '') + `<div class="turn">${fix
+    const end = now && i === n, fix = now && s.edit === t.id, text = fix ? '' : t.dive ?? (end && s.state?.running ? s.state.detail : '') ?? '';
+    const acts = end && t.dive && !busy() && !troubles().length && !s.off, kept = s.saved?.includes(t.you);
+    return (now && s.away === t.id ? '<div class="away">While you were away</div>' : '') + `<div class="turn${i === n ? ' end' : ''}">${fix
       ? `<form class="fix" data-form="fix"><input name="text" value="${esc(s.draft.fix)}" autocomplete="off" enterkeyhint="send" aria-label="Edit your command"><div class="two"><button class="wb">Send again</button>${btn('edit', 'gb', 'Cancel')}</div></form>`
       : `<span class="q">${esc(t.you)}</span>`}${text ? `<p${text.length > 90 ? ' class="long"' : ''}>${esc(text)}</p>` : ''}${acts && !s.edit
-      ? `<div class="acts">${btn('edit', '', I.edit + 'Edit')}<button type="button" data-act="star" aria-pressed="${!!kept}">${I.star}${kept ? 'Saved' : 'Save'}</button><button type="button" data-act="say" aria-pressed="${s.say === t.id}">${I.speak}${s.say === t.id ? 'Stop reading' : 'Read aloud'}</button></div>${s.sayNote ? `<small role="status">${esc(s.sayNote)}</small>` : ''}` : ''}</div>`;
+      ? `<div class="acts">${btn('edit', '', I.edit + 'Edit')}<button type="button" data-act="star" aria-pressed="${!!kept}">${I.star}${kept ? 'Saved' : 'Save'}</button><button type="button" data-act="say" aria-pressed="${s.say === t.id}">${I.speak}${s.say === t.id ? 'Stop reading' : 'Read aloud'}</button></div>${s.sayNote ? `<small role="status">${esc(s.sayNote)}</small>` : ''}` : now && s.say === t.id ? `<div class="acts"><button type="button" data-act="say" aria-pressed="true">${I.speak}Stop reading</button></div>` : ''}</div>`;
   }).join('');
 }
-function cards() {
-  const card = (title, text, yes, no) => `<div class="held" role="status"><b>${title}</b><span>${text}</span>${yes ? `<div class="two">${yes}${no}</div>` : ''}</div>`;
-  return s.held.map(r => {
-    const long = clock(Math.round(seconds(r))), drop = btn('drop', 'gb', 'Discard', r.id);
-    return r.state === 'cut' ? card('Recording was interrupted', `${r.why === 'mic' ? 'It stopped' : 'You left Dive'} after ${long}, so this may be only part of what you wanted to say.`, btn('resend', 'wb', 'Send', r.id), drop)
-      : card("Couldn't send that", `${r.error ? esc(r.error) + ' ' : ''}Your ${long} recording is safe on this phone.`, btn('resend', 'wb', 'Try again', r.id), drop);
-  }).join('') + (s.fail ? card("Couldn't send that", `${esc(s.fail.message)}<br>“${esc(s.fail.text)}”`, btn('resend', 'wb', 'Try again', 'text'), btn('drop', 'gb', 'Discard', 'text')) : '')
-    + (s.none ? card("Didn't catch that", 'Hold the arrow and try again, a little closer to the phone.') : '');
+
+/* Messages on their way. What this phone still has to send and the Mac's queue are one list, matched by id. */
+const STATUS = { sending: 'Sending', offline: 'Not sent yet', full: 'Waiting on this phone', hearing: 'Writing it down', waiting: 'Waiting', starting: 'Starting' };
+const long = secs => clock(Math.max(1, Math.round(secs)));
+function pending() {
+  // The others wait for the first one.
+  const [next] = out.ready, queue = (s.state?.queue ?? []).filter(q => !s.gone.has(q.id)), there = new Set(queue.map(q => q.id));
+  return [...s.starting, ...queue.map(q => { const m = out.find(q.id); return { id: q.id, you: q.you ?? m?.text, secs: m?.secs, state: q.state, why: q.reason, kept: m }; }),
+    ...out.list.filter(m => !there.has(m.id) && !m.running).map(m => ({ id: m.id, you: m.text, secs: m.secs, why: m.why, error: m.error, local: true,
+      state: m.state === 'ready' ? next.full ? 'full' : s.off || next.stuck ? 'offline' : 'sending' : m.state !== 'sent' ? m.state : m.text === undefined ? 'hearing' : s.state?.running ? 'waiting' : 'starting' }))];
 }
-const shown = () => [...thread().turns, ...(s.sent ? [{ id: 'sent', you: s.sent.text, dive: null, fresh: true }] : [])];
+const inLine = () => pending().filter(x => x.state in STATUS), troubles = () => pending().filter(x => !(x.state in STATUS));
+const called = x => x.you ? esc(x.you) : 'Voice message' + (x.secs ? ', ' + long(x.secs) : '');
+function lineHtml() {
+  const list = inLine(); if (!list.length) return ''; const many_ = list.length > 3, open = many_ && s.all;
+  return (many_ ? `<button type="button" class="fold" data-act="fold" aria-expanded="${open}">${open ? `${list.length} messages` : `${list.length - 1} more waiting`}${I.fold}</button>` : '')
+    + `<ul class="line" aria-label="Messages on their way">${(many_ && !open ? list.slice(-1) : list).map(x => `<li data-i="${esc(x.id)}"><span><b>${called(x)}</b><small>${STATUS[x.state]}</small></span>${x.state === 'starting' ? '' : icon('message', 'dots', `Options for ${x.you ?? 'voice message'}`, x.id)}</li>`).join('')}</ul>`;
+}
+/** Those that need an answer, together where the cause is the same. */
+function groups() {
+  const all = new Map(); for (const x of troubles()) { const key = x.state === 'cut' ? x.id : [x.local, x.why, x.error].join(); all.set(key, [...all.get(key) ?? [], x]); } return [...all.values()];
+}
+const canRetry = x => x.local || x.you || x.kept;
+function cards() {
+  return groups().map(list => {
+    const [x] = list, n = list.length, quote = n === 1 && x.you ? `<br>“${esc(x.you)}”` : '', safe = !list.some(x => x.local || x.kept) ? '' : n > 1 ? ' They are safe on this phone.' : x.you ? '' : ` Your ${long(x.secs)} recording is safe on this phone.`;
+    const card = (title, text, yes, no = 'Remove') => `<div class="held" role="status" data-i="${esc(x.id)}"><b>${title}</b><span>${text}</span><div class="two">${yes ? btn('resend', 'wb', n > 1 && yes === 'Try again' ? 'Try all again' : yes, x.id) : ''}${btn('drop', 'gb', n > 1 ? 'Remove all' : no, x.id)}</div></div>`;
+    if (x.state === 'cut') return card('Recording was interrupted', `${x.why === 'mic' ? 'It stopped' : 'You left Dive'} after ${long(x.secs)}, so this may be only part of what you wanted to say.`, 'Send', 'Discard');
+    if (x.why === 'silence') return card(n > 1 ? `Didn't catch ${n} messages` : "Didn't catch that", 'Hold the arrow and try again, a little closer to the phone.');
+    if (x.why === 'stopped') return card(n > 1 ? `${n} messages were stopped` : 'Stopped before it started', `Dive has not done ${n > 1 ? 'them' : 'it'}.${quote}`, list.some(canRetry) && 'Try again');
+    return card(n > 1 ? `Couldn't send ${n} messages` : "Couldn't send that", `${esc(x.error ?? x.why ?? 'Something went wrong.')}${safe}${quote}`, list.some(canRetry) && 'Try again');
+  }).join('');
+}
 const reach = () => prefs.mode === 'wifi' ? 'Check that this phone is on the same Wi-Fi as your Mac. Your Mac may also be asleep.' : 'Check that this phone is online and Tailscale is connected. Your Mac may also be asleep.';
 
 const views = {
   main() {
-    const list = shown(); if (s.edit && !list.some(t => t.id === s.edit)) s.edit = false;
+    const list = thread().turns; if (s.edit && !list.some(t => t.id === s.edit)) s.edit = false;
     const old = $('.log'), before = parts.log?.html, gap = old ? old.scrollHeight - old.scrollTop - old.clientHeight : 0;
     part('head', homeHead());
     const locked = s.state?.locked;
@@ -117,11 +140,12 @@ const views = {
       : `<button type="button" class="pic${s.shot ? '' : ' nopic'}" data-act="live" aria-label="${locked ? 'Unlock' : 'Control'} your Mac">${s.shot ? `<img class="shot" alt="" src="${s.shot}">` : `<span class="why">${esc(s.shotWhy ?? (locked ? 'Your Mac is locked.' : 'Loading the picture'))}</span>`}<span class="ctl">${locked ? I.lock + 'Unlock' : I.open + 'Control'}</span></button>`);
     const a = s.state?.approval;
     part('ask', a && !s.off ? `<div class="ask" role="alert" data-i="${esc(a.id)}"><b>Dive needs your approval</b><span tabindex="0">${esc([a.action, a.target].filter(Boolean).join(': ') + (a.detail ? '\n' + a.detail : ''))}</span><div class="two">${btn('allow', 'wb', 'Allow', a.id)}${btn('deny', 'gb', 'Deny', a.id)}</div>${btn('live', 'see', 'See it on your Mac')}</div>` : '');
-    const what = list.at(-1)?.id + ':' + s.held.length + !!s.fail + s.none + s.edit;
-    const log = part('log', `<div class="log">${list.length || s.held.length || s.fail || s.none ? turnsHtml(list, true) + cards() : '<div class="turn"><p>What should Dive do?</p></div>'}</div>`);
-    if (what + a?.id !== s.what && app.classList.contains('big')) $('.scr').scrollTop = a ? 0 : 1e6;
+    const what = [s.mine, groups().length, s.edit, a?.id].join(), after = lineHtml() + cards();
+    for (const x of troubles()) if (!s.seen.has(x.id)) s.seen.set(x.id, Date.now());
+    const log = part('log', `<div class="log">${list.length || after ? turnsHtml(list, true) + after : '<div class="turn end"><p>What should Dive do?</p></div>'}</div>`);
+    if (what !== s.what && app.classList.contains('big')) $('.scr').scrollTop = a ? 0 : 1e6;
     const box = part('txt', prefs.text ? txt() : ''); box.hidden = !prefs.text || s.edit; if (prefs.text) fill(box);
-    if (what + a?.id !== s.what || gap < (parts.log.html === before ? 3 : 40)) log.scrollTop = 1e6; s.what = what + a?.id;
+    if (what !== s.what || gap < (parts.log.html === before ? 3 : 40)) log.scrollTop = 1e6; s.what = what;
     sides();
   },
   mic() {
@@ -184,15 +208,17 @@ const problem = (text, i) => `<div class="guide" role="alert"><h2 tabindex="-1">
 const notifying = () => { try { return { approvals: true, finished: true, ...JSON.parse(native.alerts()) }; } catch { return { approvals: true, finished: true }; } };
 const monitors = () => [...(s.state?.monitors ?? [])].sort((a, b) => b.main - a.main);
 function notice() {
-  if (s.held.some(r => r.state === 'cut')) return 'Recording was interrupted. Go back to send or discard it.';
-  if (s.held.length || s.fail) return "Couldn't send that. Go back to try again.";
-  if (s.none) return "Didn't catch that. Try again, a little closer to the phone.";
+  const all = troubles();
+  if (all.some(x => x.state === 'cut')) return 'Recording was interrupted. Go back to send or discard it.';
+  if (all.some(x => x.why !== 'silence')) return "Couldn't send that. Go back to try again.";
+  if (all.length) return "Didn't catch that. Try again, a little closer to the phone.";
   return s.state?.approval ? 'Dive needs your approval. Go back to answer.' : '';
 }
 function lastLine() {
   if (notice()) return notice();
   if (s.state?.locked) return 'Mac locked. Tap Keys to type your password.';
-  const t = shown().at(-1); return t?.dive ?? ((s.state?.running && s.state.detail) || t?.you || '');
+  const t = last(), line = inLine(); if (line.length && !s.state?.running) return `${STATUS[line.at(-1).state]}${line.at(-1).you ? ': ' + line.at(-1).you : ''}`;
+  return (line.length ? line.length + ' waiting. ' : '') + (t?.dive ?? ((s.state?.running && s.state.detail) || t?.you || ''));
 }
 function sides() {
   const l = s.live, live = s.screen === 'live' && l.kind === 'live', off = !live && s.off;
@@ -201,15 +227,19 @@ function sides() {
   part('sideR', live ? `<span style="display:contents">${tool('clip', 'Clipboard', 'clip')}${tool('esc', 'Esc', 'esc')}</span>` : off ? '' : tool('clip', 'Clipboard', 'clip'));
   paint();
 }
-function update() { views[s.screen]?.(); awake(); }
+function update() { views[s.screen]?.(); if (sheet?.open && sheet.about) fillMessage(); awake(); }
 
 /* The talk button */
 const rec = new Recorder(why => cut(why));
+// A long recording on a slow line takes a while, and one that has stopped moving should start over.
+const out = new Outbox((m, sound, abort) => sound ? api('/api/voice?id=' + encodeURIComponent(m.id), { body: sound, abort, wait: 20000 + sound.byteLength / 25 }) : post('/api/text', { id: m.id, text: m.text }, { abort, wait: 20000 }),
+  () => { settle(); update(); if (out.list.some(m => m.state === 'sent')) setTimeout(() => { settle(); update(); }, 4100); });
+out.paused = true;
 function paint() {
   const d = $('.dock'); if (!d) return;
-  s.rec ? d.dataset.rec = s.rec : delete d.dataset.rec; const off = (s.off || !s.state) && !s.rec; d.classList.toggle('near', s.left > .75); d.classList.toggle('off', off);
+  s.rec ? d.dataset.rec = s.rec : delete d.dataset.rec; const off = !s.state && !s.rec; d.classList.toggle('near', s.left > .75); d.classList.toggle('off', off);
   for (const [k, v] of [['--x', -s.left * 34 + 'px'], ['--y', -s.up * 26 + 'px'], ['--up', s.up], ['--turn', (s.left ? -118 * Math.min(1, s.left * 1.6) : s.up ? -27 * Math.min(1, s.up * 1.6) : 0) + 'deg']]) d.style.setProperty(k, v);
-  const sec = Math.floor(rec.secs), l = off ? (s.state || s.off ? 'Reconnecting' : 'Connecting') : !s.rec ? 'Hold or tap to talk' : s.rec === 'wait' ? 'Writing it down' : !s.ready ? 'Starting the microphone' : s.left > .75 ? 'Let go to cancel' : sec >= MAX - 15 ? `Sends in ${MAX - sec} seconds` : s.rec === 'lock' ? 'Tap to send' : 'Let go to send';
+  const sec = Math.floor(rec.secs), l = off ? (s.off ? 'Reconnecting' : 'Connecting') : !s.rec ? s.off && s.screen === 'live' ? 'Reconnecting' : 'Hold or tap to talk' : !s.ready ? 'Starting the microphone' : s.left > .75 ? 'Let go to cancel' : sec >= LIMIT - 15 ? `Sends in ${LIMIT - sec} seconds` : s.rec === 'lock' ? 'Tap to send' : 'Let go to send';
   for (const [q, text] of [['.time', clock(sec)], ['.lab', l]]) { const e = d.querySelector(q); if (e.textContent !== text) e.textContent = text; }
   const t = d.querySelector('.talk'), name = s.rec === 'lock' ? 'Send' : 'Talk to Dive'; t.disabled = off; if (t.ariaLabel !== name) t.ariaLabel = name;
 }
@@ -217,14 +247,14 @@ function dance() {
   const t0 = performance.now(), mine = s.dance = {};
   (function move(now) {
     if (!s.rec || mine !== s.dance) return;
-    const c = $('.dock canvas'); if (c) { if (rec.now && rec.secs >= MAX) release(true); if (still.matches) ribbon(c, 1.2, .6); else ribbon(c, (now - t0) / 1000, s.rec === 'wait' ? .05 : .08 + rec.level()); paint(); }
+    const c = $('.dock canvas'); if (c) { if (s.ready && rec.secs >= LIMIT - .4) release(true); if (still.matches) ribbon(c, 1.2, .6); else ribbon(c, (now - t0) / 1000, .08 + (s.ready ? rec.level() : 0)); paint(); }
     requestAnimationFrame(move);
   })(t0);
 }
 let from = null;
 async function press(how) {
-  if (s.rec || s.off || !s.state) return;
-  quiet(); s.none = false; s.rec = how; s.ready = s.late = false; s.up = s.left = 0; const mine = s.press = {}; update(); dance();
+  if (s.rec || !s.state) return;
+  quiet(); explained(); s.rec = how; s.ready = s.late = false; s.up = s.left = 0; const mine = s.press = {}; update(); dance();
   if (!navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode) { s.rec = null; paint(); return toast("This browser can't record. Type instead, or use Chrome or Safari."); }
   try { await rec.open(); }
   catch (e) {
@@ -236,44 +266,53 @@ async function press(how) {
   if (s.late) { rec.rest(); s.rec = null; paint(); awake(); return toast('The microphone is ready. Hold or tap to talk.'); }
   rec.start(); s.ready = true; buzz(20); paint();
 }
-async function release(send) {
-  if (!s.rec || s.rec === 'wait') return;
-  from = null; s.up = s.left = 0;
-  if (!send || !s.ready) { s.press = null; s.rec = null; rec.cancel(); paint(); return awake(); }
-  s.rec = 'wait'; paint(); const r = await rec.finish(); if (r) await deliver(r); s.rec = null; awake(); update();
+function release(send) {
+  if (!s.rec) return;
+  from = null; s.up = s.left = 0; s.rec = null; s.spoke = Date.now();
+  if (!s.ready) s.press = null; else if (send) { const { r, whole } = rec.finish(); sent(); out.add(r, whole); announce('Sending'); } else rec.cancel();
+  update(); aloud();
 }
 /** Half a command is never sent by itself: it waits for Send or Discard. */
 function cut(why) {
-  if (!s.rec || (s.rec === 'wait' && !rec.now)) return; from = null;
-  if (!s.ready) { s.press = null; s.rec = null; return paint(); }
-  const r = rec.end('cut', why); s.rec = null; s.up = s.left = 0; if (r && seconds(r) >= .4) s.held.push(r); else if (r) forget(r); update(); awake();
+  if (!s.rec) return; from = null; s.rec = null; s.up = s.left = 0; s.spoke = Date.now(); if (!s.ready) { s.press = null; return paint(); }
+  out.keep(rec.cut(why)); update(); aloud();
 }
-async function deliver(r) {
-  const after = last()?.id; let body;
-  try { body = await pcm(r); } catch (e) { console.warn(e); r.error = 'This phone could not prepare it.'; return hold(r); }
-  if (!body) { forget(r); s.none = true; return; }
-  try {
-    const got = await api('/api/voice?id=' + encodeURIComponent(r.id), { body, wait: 150000 }); forget(r); began(got.heard, after);
-  } catch (e) {
-    if (e.status === 422) { forget(r); s.none = true; return; }
-    r.error = e.status ? e.message : null; hold(r);
+function sent() { s.mine++; s.away = null; s.edit = false; }
+function run(text) { quiet(); sent(); out.write(text); if (s.screen !== 'main') go('main'); else update(); }
+/** An explanation that has been read goes away with the next try. */
+function explained() { for (const x of troubles()) if (x.why === 'silence' && Date.now() - (s.seen.get(x.id) ?? Date.now()) > 2000) remove(x); }
+
+/** Compares the Mac's news with what this phone knows, so a message is always in one place: here, in the queue, or in the conversation. */
+function follow(old, state) {
+  const queue = state.queue ?? [], known = new Set(old.thread.turns.map(t => t.id)), stopped = old.running && !state.running;
+  for (const q of old.queue ?? []) if (q.state !== 'failed' && !s.gone.has(q.id) && !queue.some(x => x.id === q.id) && !(stopped && !q.you)) {
+    const x = { id: q.id, you: q.you, secs: out.find(q.id)?.secs, state: 'starting' }; s.starting.push(x); setTimeout(() => { if (s.starting.includes(x)) { began(x); update(); } }, 3000);
+  }
+  for (const t of state.thread.turns) if (!known.has(t.id)) {
+    const x = s.starting.find(x => x.id === t.id) ?? s.starting.find(x => x.you === t.you) ?? s.starting[0]; if (x) { began(x); continue; }
+    const m = out.list.find(m => m.id === t.id || m.tried && !m.running && m.text === t.you); if (m) m.running = true;
   }
 }
-function hold(r) { mark(r, 'failed'); s.held.push(r); }
-function began(text, after) {
-  s.away = null; s.edit = false; if (last()?.id !== after || !text) return;
-  const mine = s.sent = { text, after }; setTimeout(() => { if (s.sent === mine) { s.sent = null; update(); } }, 10000);
+const began = x => s.starting = s.starting.filter(y => y !== x);
+/** Lets go of what the Mac has taken over. One without `sentAt` was sent before this page opened. */
+function settle() {
+  if (!s.state) return; const queue = s.state.queue ?? [];
+  for (const q of queue) if (s.gone.has(q.id)) unqueue(q.id);
+  for (const m of [...out.list]) {
+    const q = queue.find(q => q.id === m.id); if (q) m.seen = true; if (m.state !== 'sent') continue;
+    if (q ? q.state === 'waiting' || q.reason === 'silence' : m.running || m.seen || !m.sentAt || Date.now() - m.sentAt > 4000 || m.before && thread().turns.some(t => t.you === m.text && t.at > m.at - 30000)) out.drop(m.id);
+  }
 }
-async function run(text) {
-  quiet(); s.none = false; s.edit = false; s.fail = null; const after = last()?.id, id = s.retry?.text === text ? s.retry.id : crypto.randomUUID();
-  s.sent = { text, after }; s.away = null; if (s.screen !== 'main') go('main'); else update();
-  try { await post('/api/text', { id, text }, { wait: 30000 }); s.retry = null; if (s.sent) began(text, after); }
-  catch (e) { s.sent = null; s.retry = { text, id }; s.fail = { text, message: e.message }; }
-  update();
+const asking = new Set();
+async function unqueue(id, say) {
+  if (asking.has(id)) return; asking.add(id);
+  try { await post('/api/queue', { id, do: 'remove' }); } catch (e) { if (say && e.status === 409) toast('Dive already started that.'); else if (say) { s.gone.delete(id); toast(e.message); } }
+  asking.delete(id); update();
 }
+function remove(x) { const tried = out.find(x.id)?.tried; s.gone.add(x.id); out.drop(x.id); update(); if (!x.local) unqueue(x.id, true); else if (tried) unqueue(x.id); }
 
 app.addEventListener('pointerdown', e => {
-  const b = e.target.closest('.talk'); if (!b || b.disabled || e.button || s.rec === 'wait') return;
+  const b = e.target.closest('.talk'); if (!b || b.disabled || e.button) return;
   if (s.rec === 'lock') { from = { send: true }; return; }
   if (s.rec) return; b.setPointerCapture(e.pointerId); from = { x: e.clientX, y: e.clientY, at: e.timeStamp, id: e.pointerId }; press('hold');
 });
@@ -293,14 +332,14 @@ addEventListener('pointerup', () => { if (prefs.aloud) unlock(); }, { once: true
 app.addEventListener('pointercancel', () => { if (!from) return; from = null; if (s.rec !== 'hold') return; if (s.ready) cut('mic'); else s.late = true; });
 app.addEventListener('contextmenu', e => { if (e.target.closest('.dock')) e.preventDefault(); });
 app.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && s.rec && s.rec !== 'wait') release(false);
+  if (e.key === 'Escape' && s.rec) release(false);
   if (e.repeat && e.target.closest('.talk')) e.preventDefault();
   const to = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key]; if (to && e.target.matches('[role=radio]')) { e.preventDefault(); const all = [...app.querySelectorAll('[role=radio]')]; all[(all.indexOf(e.target) + to + all.length) % all.length].focus(); }
 });
 
 let lockHeld = null, lockWanted = false, lit = false;
 async function awake() {
-  const want = !!(s.rec || (prefs.awake && s.state?.running && !s.off)); if (want !== lit) native?.keepAwake(lit = want); if (want === lockWanted) return; lockWanted = want;
+  const want = !!(s.rec || (prefs.awake && busy() && !s.off)); if (want !== lit) native?.keepAwake(lit = want); if (want === lockWanted) return; lockWanted = want;
   if (!want) { lockHeld?.release(); lockHeld = null; return; }
   try { const l = await navigator.wakeLock.request('screen'); if (lockWanted && !lockHeld) { lockHeld = l; l.onrelease = () => { if (lockHeld === l) { lockHeld = null; lockWanted = false; } }; } else l.release(); } catch { lockWanted = false; /* hidden page or low battery: the next change asks again */ }
 }
@@ -308,7 +347,12 @@ async function awake() {
 /* Reading aloud */
 function quiet() { hush(); s.say = null; s.sayNote = ''; }
 async function read(t) {
-  rec.close(); quiet(); s.say = t.id; update(); const note = await speak(t.dive); if (s.say !== t.id) return; s.say = null; s.sayNote = note ?? ''; update();
+  rec.leave(); quiet(); s.say = t.id; update(); const note = await speak(t.dive); if (s.say !== t.id) return; s.say = null; s.sayNote = note ?? ''; update(); aloud();
+}
+/** Only the newest answer, once nobody is talking. Recordings often follow each other, so it waits a moment after one. */
+function aloud() {
+  clearTimeout(s.soon); if (s.rec || s.say || !s.unread) return; const wait = (s.spoke ?? 0) + 1500 - Date.now(); if (wait > 0) { s.soon = setTimeout(aloud, wait); return; }
+  const t = s.unread; s.unread = null; read(t);
 }
 
 /* What the Mac says */
@@ -316,11 +360,14 @@ const link = new Link(take, why => { const was = s.off; s.off = true; s.why = wh
 function take(state) {
   const old = s.state, first = !old, back = s.off; s.state = state; s.off = false;
   if (newer(state.version)) return;
-  const t = last(); if (s.sent && t?.id !== s.sent.after) s.sent = null;
+  if (old) follow(old, state); settle();
+  if (first) rec.warm()?.catch(() => {}); if (out.paused && !s.stopping) out.paused = false; if (back || first || (old.queue?.length ?? 0) > (state.queue?.length ?? 0)) out.hurry();
+  // One that was put aside for another command has words too, but no result.
+  const t = last(), done = thread().turns.findLast(x => x.dive != null && (x.ok != null || !state.running));
   if (s.fresh && !document.hidden) { s.fresh = false; s.away = awaySince(remembered('seen', null)); }
   if (!document.hidden && t) remember('seen', { id: t.id, done: t.dive != null, at: t.at });
   if (first) s.doneAt = t ? t.at - (t.dive == null) : 0;
-  else if (t?.dive != null && !state.running && t.at > s.doneAt) { s.doneAt = t.at; if (s.screen === 'main' || s.screen === 'live') announce(t.dive); if (prefs.aloud && !document.hidden && !s.rec) read(t); }
+  else if (done && done.at > s.doneAt) { s.doneAt = done.at; if (s.screen === 'main' || s.screen === 'live') announce(done.dive); if (prefs.aloud && !document.hidden) { s.unread = done; aloud(); } }
   if (state.approval && state.approval.id !== old?.approval?.id) { s.asked = Date.now(); buzz([40, 60, 40]); }
   if (s.screen === 'recent' && old && JSON.stringify([old.running, old.thread.id, old.thread.turns.length]) !== JSON.stringify([state.running, state.thread.id, state.thread.turns.length])) load.recent();
   if (s.live?.screen && JSON.stringify(state.monitors) !== JSON.stringify(old?.monitors)) { if (!monitors().some(m => m.id === s.live.mon) && s.live.mon !== 'all') s.live.mon = monitors()[0]?.id ?? 'all'; s.live.screen.setMonitors(state.monitors, s.live.mon); }
@@ -337,7 +384,7 @@ function awaySince(seen) {
 /** An updated Dive brings its own interface, so an open page starts over once it is idle. */
 function newer(version) {
   const known = remembered('version', null); if (known === version) return false;
-  if (known && (s.rec || s.edit || s.fail || app.querySelector('dialog') || [...app.querySelectorAll('input:not([type=checkbox])')].some(i => i.value))) return false;
+  if (known && (s.rec || rec.now || s.edit || out.list.some(m => m.unstored) || app.querySelector('dialog') || [...app.querySelectorAll('input:not([type=checkbox])')].some(i => i.value))) return false;
   remember('version', version); if (!known) return false; location.reload(); return true;
 }
 // Before the first touch the browser refuses, and writes an error each time.
@@ -356,7 +403,7 @@ async function look() {
 
 /* Moving between screens. Back on the phone does the same as Back on the screen. */
 function show(screen) {
-  if (s.rec && s.screen !== screen) s.rec === 'wait' || cut('left');
+  if (s.rec && s.screen !== screen) cut('left');
   if (s.screen === 'live' && screen !== 'live') { s.live?.screen?.close(); s.live = null; } if (s.screen === 'install' && ios && location.hash) history.replaceState(history.state, '', '/');
   app.querySelector('dialog')?.close(); const moved = s.screen !== screen, first = s.screen === 'loading'; s.screen = screen; s.edit = s.tidy = false; if (screen !== 'main') quiet();
   build(screens[screen](), CLASS[screen]); screen === 'live' ? openLive() : update(); load[screen]?.();
@@ -415,7 +462,10 @@ function enter() {
   const setup = !prefs.setup && !s.off && (native ? native.notifications() !== 'on' || !native.background() : (ios || android) && !installed());
   history.replaceState({ screen: 'main', depth: 0 }, '', '/'); show(setup ? native ? 'perms' : 'install' : 'main');
 }
-onrefused(reason => { if (BARRED.has(s.screen) && s.screen !== 'loading') return; if (s.code) return; link.stop(); s.state = null; if (s.rec) cut('left'); history.replaceState({ screen: 'main', depth: 0 }, '', '/'); show(reason === 'removed' ? 'removed' : 'scan'); });
+onrefused(reason => { if (BARRED.has(s.screen) && s.screen !== 'loading') return; if (s.code) return; link.stop(); s.state = null; cut('left'); disown(); history.replaceState({ screen: 'main', depth: 0 }, '', '/'); show(reason === 'removed' ? 'removed' : 'scan'); });
+
+/** What was meant for this Mac must not run by itself on the next one. */
+function disown() { out.paused = true; s.starting = []; out.fail(out.ready, 'This phone was disconnected before it was sent.'); }
 
 /* The live screen */
 async function openLive() {
@@ -437,9 +487,14 @@ function keys(on) {
 
 /* Sheets */
 let sheet;
+function fillMessage() {
+  const x = inLine().find(x => x.id === sheet.about); if (!x || x.state === 'starting') return sheet.close();
+  const html = `<h2 id="sheet-t" tabindex="-1" autofocus>${x.you ? STATUS[x.state] : called(x)}</h2><p class="words">${x.you ? esc(x.you) : STATUS[x.state]}</p><div class="two">${!x.local && x.state === 'waiting' ? btn('now', 'wb', 'Do it now', x.id) : ''}${btn('remove', 'gb', 'Remove', x.id)}${btn('shut', 'gb', 'Cancel')}</div>`;
+  if (html === sheet.html) return; const inside = sheet.contains(document.activeElement); sheet.innerHTML = sheet.html = html; if (inside) sheet.querySelector('h2').focus();
+}
 function openSheet(kind, note = '', text = null) {
   sheet?.remove(); sheet = document.createElement('dialog'); sheet.className = 'sheet'; sheet.setAttribute('aria-labelledby', 'sheet-t');
-  sheet.innerHTML = kind === 'bye' ? `<h2 id="sheet-t" tabindex="-1" autofocus>Disconnect this phone?</h2><p>To use Dive here again, you'll need to scan a new code at your Mac.</p>${note ? `<p class="bad" role="alert">${esc(note)}</p>` : ''}<div class="two">${btn('disconnect', 'wb', 'Disconnect')}${btn('shut', 'gb', 'Cancel')}</div>`
+  if (kind === 'message') { sheet.about = text; fillMessage(); } else sheet.innerHTML = kind === 'bye' ? `<h2 id="sheet-t" tabindex="-1" autofocus>Disconnect this phone?</h2><p>To use Dive here again, you'll need to scan a new code at your Mac.</p>${note ? `<p class="bad" role="alert">${esc(note)}</p>` : ''}<div class="two">${btn('disconnect', 'wb', 'Disconnect')}${btn('shut', 'gb', 'Cancel')}</div>`
     : `<h2 id="sheet-t" tabindex="-1" autofocus>Clipboard</h2>${note ? `<p class="bad" role="alert">${esc(note)}</p>` : ''}${kind === 'byhand' ? `<form data-form="paste"><textarea name="text" aria-label="Text to paste on your Mac" placeholder="Paste the text here"></textarea><div class="two"><button class="wb">Paste to Mac</button>${btn('shut', 'gb', 'Cancel')}</div></form>`
       : kind === 'take' ? `<div class="two">${btn('copynow', 'wb', 'Copy')}${btn('shut', 'gb', 'Cancel')}</div>`
         : `<button type="button" class="li" data-act="paste"><span>Paste to Mac<small>Puts the text you copied on this phone where the cursor is</small></span>${I.up}</button><button type="button" class="li" data-act="copy"><span>Copy from Mac<small>Gets the text you last copied on your Mac</small></span>${I.down}</button>`}`;
@@ -486,25 +541,43 @@ const handlers = {
   },
   askalerts: () => native.askNotifications(), askback: () => native.askBackground(), phonesettings: () => native.openSettings(),
   mic: async () => { try { await rec.open(); rec.close(); go('main'); toast('The microphone is ready.'); } catch (e) { rec.close(); s.mic = e.name; update(); if (!native) toast('Still blocked. Follow the steps, then try again.'); } },
-  stop: async () => { quiet(); try { await post('/api/stop'); s.sent = null; update(); } catch (e) { toast(`Couldn't stop Dive. ${e.message}`); } },
+  stop: async () => {
+    // Whatever was said before Stop must not reach the Mac after it.
+    quiet(); s.unread = null; const mine = out.ready; out.paused = s.stopping = true;
+    try {
+      const { removed = 0 } = await post('/api/stop'), left = mine.filter(m => m.state === 'ready' && out.find(m.id)), n = removed + left.length; left.forEach(m => { s.gone.add(m.id); out.drop(m.id); }); s.starting = [];
+      if (n) toast(`Stopped. ${many(n, 'waiting message')} ${n > 1 ? 'were' : 'was'} removed.`);
+    } catch (e) { toast(`Couldn't stop Dive. ${e.message}`); }
+    out.paused = s.stopping = false; out.go(); update();
+  },
+  fold: () => { s.all = !s.all; update(); if (s.all) $('.fold')?.scrollIntoView({ block: 'start' }); else $('.log').scrollTop = 1e6; },
+  message: id => openSheet('message', '', id),
+  remove: id => { const x = pending().find(x => x.id === id); sheet.close(); if (x) remove(x); $('.talk')?.focus({ preventScroll: true }); },
+  now: async id => { sheet.close(); try { await post('/api/queue', { id, do: 'now' }); } catch (e) { toast(e.status === 409 ? 'Dive already started that.' : e.message); } },
   cancel: () => release(false),
   allow: (id, b) => answer(id, true, b), deny: (id, b) => answer(id, false, b),
   edit: () => { s.edit = s.edit ? false : last().id; s.draft.fix = last()?.you ?? ''; quiet(); update(); const i = $('.fix input'); if (i) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); } else $('[data-act=edit]')?.focus(); },
   star: () => { const q = last().you, had = s.saved?.includes(q); keep(list => had ? list.filter(x => x !== q) : list.includes(q) ? list : [q, ...list]); },
-  say: () => { if (s.say) { quiet(); update(); } else read(last()); },
+  say: () => { if (s.say) { quiet(); s.unread = null; update(); } else read(last()); },
   resend: async id => {
-    if (id === 'text') return run(s.fail.text); if (s.rec) return;
-    const r = s.held.find(x => x.id === id); s.held = s.held.filter(x => x !== r); s.none = false; quiet(); s.rec = 'wait'; update(); dance(); await deliver(r); s.rec = null; update();
+    const list = groups().find(list => list.some(x => x.id === id)) ?? []; quiet(); s.mine++; out.retry(list.filter(x => x.local).map(x => out.find(x.id)));
+    for (const x of list) if (!x.local && canRetry(x)) { if (x.kept && !x.you) await out.again(x.kept); else out.write(x.you); remove(x); } update();
   },
-  drop: id => { if (id === 'text') s.fail = s.retry = null; else { forget(s.held.find(x => x.id === id)); s.held = s.held.filter(x => x.id !== id); } update(); },
-  new: async () => { try { await post('/api/new'); s.away = null; go('main'); } catch (e) { toast(e.message); } },
+  drop: id => { for (const x of groups().find(list => list.some(x => x.id === id)) ?? []) remove(x); },
+  new: async () => {
+    try {
+      // Everything sent so far belongs to the conversation that is open now.
+      for (let i = 0; out.ready.length; i++) { if (s.off || i > 60) throw new ApiError("Your last messages haven't reached your Mac yet. Try again in a moment."); await new Promise(done => setTimeout(done, 100)); }
+      await post('/api/new'); s.away = null; go('main');
+    } catch (e) { toast(e.message); }
+  },
   run: i => run(s.saved[i]), tidy: () => { s.tidy = !s.tidy; update(); },
   del: i => { const t = s.saved[i]; keep(list => list.filter((_, n) => n !== place(list, t, +i))); (app.querySelectorAll('[data-act=del]')[Math.min(i, s.saved.length - 1)] ?? $('.back'))?.focus(); },
   rise: i => { const t = s.saved[i]; keep(list => { const n = place(list, t, +i); return n > 0 ? list.with(n - 1, t).with(n, list[n - 1]) : list; }); app.querySelector(`[data-act=${i > 1 ? 'rise' : 'del'}][data-i="${i - 1}"]`)?.focus(); },
   pick: async id => { try { await post('/api/model', { id }); } catch (e) { toast(e.message); } load.model(); },
   stopmodel: async () => { try { await post('/api/model/cancel'); } catch (e) { toast(e.message); } load.model(); },
   bye: () => openSheet('bye'), shut: () => sheet.close(),
-  disconnect: async () => { try { await post('/api/disconnect'); } catch (e) { if (e.status !== 401) return openSheet('bye', e.message); } sheet?.close(); link.stop(); s.state = s.saved = null; native?.forget(); history.replaceState({ screen: 'main', depth: 0 }, '', '/'); show('scan'); },
+  disconnect: async () => { try { await post('/api/disconnect'); } catch (e) { if (e.status !== 401) return openSheet('bye', e.message); } sheet?.close(); link.stop(); s.state = s.saved = null; disown(); native?.forget(); history.replaceState({ screen: 'main', depth: 0 }, '', '/'); show('scan'); },
   clip: () => openSheet('clip'),
   paste: async () => {
     let text; try { text = native?.clipboard ? native.clipboard() : await navigator.clipboard.readText(); } catch { return openSheet('byhand', "This phone didn't let Dive read what you copied. Paste it here yourself."); }
@@ -530,7 +603,7 @@ async function answer(id, allow, b) {
   try { await post('/api/approval', { id, allow }); if (String(s.state.approval?.id) === id) { s.state = { ...s.state, approval: null }; update(); $('.talk')?.focus({ preventScroll: true }); } }
   catch (e) { both.forEach(x => x.disabled = false); toast(e.status === 409 ? 'That was already answered.' : e.message); if (e.status === 409) link.kick(); }
 }
-const ONCE = new Set(['run', 'drop', 'del', 'allow', 'deny']), going = new Set(); let tapped = {};
+const ONCE = new Set(['run', 'drop', 'del', 'allow', 'deny', 'message', 'resend']), going = new Set(); let tapped = {};
 /** A double tap, or a tap while the first is still on its way, does nothing more. */
 function act(b) {
   const { act: name, i } = b.dataset, key = name + ' ' + i, again = ONCE.has(name) && name === tapped.name && Date.now() - tapped.at < 400; tapped = { name, at: Date.now() };
@@ -569,11 +642,11 @@ visualViewport.addEventListener('resize', measure); visualViewport.addEventListe
 document.addEventListener('focusin', measure); document.addEventListener('focusout', () => setTimeout(measure, 60));
 
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { if (s.rec !== 'wait') cut('left'); rec.close(); quiet(); return; }
-  s.fresh = true; link.kick(); look(); if (s.live?.kind === 'lost') handlers.again();
+  if (document.hidden) { cut('left'); rec.leave(); quiet(); s.unread = null; return; }
+  s.fresh = true; link.kick(); out.hurry(); look(); if (s.live?.kind === 'lost') handlers.again();
 });
-addEventListener('pagehide', () => { if (s.rec !== 'wait') cut('left'); });
-addEventListener('online', () => link.kick()); addEventListener('offline', () => link.kick());
+addEventListener('pagehide', () => cut('left'));
+addEventListener('online', () => { link.kick(); out.hurry(true); }); addEventListener('offline', () => link.kick());
 addEventListener('beforeinstallprompt', e => { e.preventDefault(); s.prompt = e; });
 addEventListener('appinstalled', () => setPref('setup', true));
 window.diveAppChanged = () => { if (s.screen === 'mic') handlers.mic(); else update(); };
@@ -583,7 +656,7 @@ window.diveAppChanged = () => { if (s.screen === 'mic') handlers.mic(); else upd
   measure.probe = document.createElement('div'); measure.probe.className = 'vh'; measure.probe.style.cssText = 'height:auto;font-size:1rem;line-height:1'; measure.probe.textContent = 'A'; measure.probe.ariaHidden = 'true';
   line = document.createElement('div'); line.className = 'vh'; line.role = 'status'; document.body.append(line, measure.probe); measure(); new ResizeObserver(measure).observe(measure.probe);
   build(screens.loading(), CLASS.loading); paint(); navigator.serviceWorker?.register('/sw.js').catch(() => { /* a certificate made by the Mac itself is not enough for this */ });
-  s.fresh = true; s.held = await left();
+  s.fresh = true; await out.open();
   let waiting; try { waiting = JSON.parse(sessionStorage.getItem('dive.pair')); } catch { /* none */ }
   if (code) {
     s.code = decodeURIComponent(code); let known = false; try { await api('/api/phone', { wait: 8000 }); known = true; } catch { /* not paired, or not reachable: pairing says which */ }

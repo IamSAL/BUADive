@@ -6,13 +6,13 @@ const refused = new Set();
 /** Called with "unpaired" or "removed" when the Mac no longer knows this phone. */
 export const onrefused = f => refused.add(f);
 
-export async function api(path, { json, body, method = json !== undefined || body ? 'POST' : 'GET', wait = 15000, as = 'json' } = {}) {
-  let r, answer;
+export async function api(path, { json, body, method = json !== undefined || body ? 'POST' : 'GET', wait = 15000, as = 'json', abort = new AbortController() } = {}) {
+  let r, answer; const late = setTimeout(() => abort.abort(), wait);
   try {
-    r = await fetch(path, { method, body: json !== undefined ? JSON.stringify(json) : body, signal: AbortSignal.timeout(wait),
+    r = await fetch(path, { method, body: json !== undefined ? JSON.stringify(json) : body, signal: abort.signal,
       headers: { ...(method === 'POST' && { 'X-Dive': '1' }), ...(json !== undefined && { 'Content-Type': 'application/json' }) } });
     answer = r.ok && as === 'blob' ? await r.blob() : await r.json().catch(e => { if (e instanceof SyntaxError) return {}; throw e; });
-  } catch { throw new ApiError("Can't reach your Mac."); }
+  } catch { throw new ApiError("Can't reach your Mac."); } finally { clearTimeout(late); }
   if (r.ok) return answer;
   if (r.status === 401) refused.forEach(f => f(answer.reason));
   throw new ApiError(answer.error || "Your Mac didn't answer properly. Try again.", r.status, answer.reason);
