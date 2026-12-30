@@ -1,0 +1,559 @@
+import { I, ARROW, ribbon, clock, esc, many, ago, native, ios, android, installed, phoneName } from '/assets/ui.js';
+import { api, post, onrefused, Link } from '/assets/net.js';
+import { Recorder, seconds, mark, forget, left, pcm } from '/assets/recorder.js';
+import { speak, hush, unlock } from '/assets/speech.js';
+
+const app = document.getElementById('app'), $ = q => app.querySelector(q), still = matchMedia('(prefers-reduced-motion:reduce)');
+const UP = 72, LEFT = 96, MAX = 120;
+
+function remembered(key, fallback) { try { return JSON.parse(localStorage.getItem('dive.' + key)) ?? fallback; } catch { return fallback; } }
+function remember(key, value) { try { localStorage.setItem('dive.' + key, JSON.stringify(value)); } catch { /* a private window keeps nothing */ } }
+const prefs = { text: true, aloud: false, awake: true, swap: false, setup: false, mode: 'tailscale', ...remembered('prefs', {}) };
+const setPref = (k, v) => { prefs[k] = v; remember('prefs', prefs); };
+
+const s = { screen: 'loading', state: null, off: false, why: null, rec: null, ready: false, up: 0, left: 0, held: [], sent: null, fail: null, retry: null, none: false, edit: false, away: null, say: null, sayNote: '', saved: null, tidy: false, pair: null, models: null, live: null, draft: { text: '', fix: '' }, shot: null, shotWhy: null };
+const thread = () => s.state?.thread ?? { id: null, turns: [] }, last = () => thread().turns.at(-1), busy = () => !!(s.state?.running || s.sent);
+
+/* Drawing. A part is replaced only when its markup changed, so typing, focus and scrolling survive updates. */
+let parts = {};
+function build(html, cls = 'scr') { parts = {}; $('.scr')?.remove(); app.insertAdjacentHTML('afterbegin', `<main class="${cls}">${html}</main>`); }
+const slot = name => `<i data-part="${name}" hidden></i>`;
+function part(name, html) {
+  html ||= slot(name); if (parts[name]?.html === html) return parts[name].node;
+  const old = parts[name]?.node ?? $(`[data-part="${name}"]`); if (!old) return null;
+  const at = document.activeElement, focus = old.contains(at) && (at.dataset.act ? `[data-act="${at.dataset.act}"]` + (at.dataset.i ? `[data-i="${CSS.escape(at.dataset.i)}"]` : '') : at.name && `[name="${at.name}"]`), caret = focus && at.name ? [at.selectionStart, at.selectionEnd] : null;
+  const t = document.createElement('template'); t.innerHTML = html.trim(); const node = t.content.firstElementChild; old.replaceWith(node); parts[name] = { html, node };
+  const to = focus && (node.matches(focus) ? node : node.querySelector(focus)); if (to) { to.focus({ preventScroll: true }); if (caret) to.setSelectionRange(...caret); }
+  return node;
+}
+
+const btn = (act, cls, label, i) => `<button type="button" class="${cls}" data-act="${act}"${i === undefined ? '' : ` data-i="${esc(i)}"`}>${label}</button>`;
+const icon = (act, name, label, i, cls = '', more = '') => `<button type="button" class="ib ${cls}" data-act="${act}"${i === undefined ? '' : ` data-i="${esc(i)}"`} aria-label="${esc(label)}" ${more}>${I[name]}</button>`;
+const tool = (act, name, glyph, more = '') => `<button type="button" class="tool" data-act="${act}" ${more}>${I[glyph]}${name}</button>`;
+const mark_ = ARROW.replace('<svg ', '<svg class="mark" ');
+const head = (title, right = '') => `<div class="head">${icon('back', 'back', 'Back', undefined, 'back')}<h1 tabindex="-1">${title}</h1><span class="gap"></span>${right}</div>`;
+const fill = box => { if (box.elements.text.value !== s.draft.text) box.elements.text.value = s.draft.text; };
+const steps = list => `<ol>${list.map(x => `<li><span>${x}</span></li>`).join('')}</ol>`;
+const dock = () => `<div class="dock"><canvas></canvas><div class="lock when w-hold">${I.lock}<span>Slide up to go hands-free</span></div>
+  <div class="sideL when w-idle">${slot('sideL')}</div><div class="sideR when w-idle">${slot('sideR')}</div>
+  <div class="sideL when w-hold">${I.back}<span>Cancel</span></div><div class="sideL when w-lock"><button type="button" class="round" data-act="cancel" aria-label="Cancel recording">${I.bin}</button></div><div class="sideR when w-rec"><span class="time" role="timer" aria-live="off"></span></div>
+  <button type="button" class="talk" aria-describedby="lab">${ARROW}</button><div class="lab" id="lab"></div></div>`;
+const row = (act, title, small, i) => `<button type="button" class="li" data-act="${act}"${i === undefined ? '' : ` data-i="${esc(i)}"`}><span>${title}${small ? `<small>${small}</small>` : ''}</span>${I.next}</button>`;
+const toggle = (k, title, small, on) => `<label class="set"><span>${title}<small>${small}</small></span><input type="checkbox" role="switch" data-set="${k}" ${on ? 'checked' : ''}></label>`;
+const hero = (title, text, more = '', glyph = ARROW) => `<div class="hero">${glyph}<h2 tabindex="-1">${title}</h2><p>${text}</p>${more}</div>`;
+const txt = () => `<form class="txt" data-form="text"><input name="text" autocomplete="off" enterkeyhint="send" placeholder="Type a command" aria-label="Type a command"><button class="ib" aria-label="Send">${I.send}</button></form>`;
+
+const again = native ? btn('scan', 'wb', 'Scan the code') : '';
+const readd = 'Open Dive in Safari, connect it there, then add it to your home screen again.';
+const where = 'in Dive on your Mac, under Settings, Phone.';
+const screens = {
+  loading: () => `<div class="head">${mark_}<h1 class="app-t">BUA Dive</h1><span class="st" role="status">Connecting</span></div><div class="pic sk"></div><div class="log" style="gap:10px"><div class="sk" style="height:16px;width:42%"></div><div class="sk" style="height:26px;width:70%"></div></div>${dock()}`,
+  scan: () => hero(native || !installed() ? 'Point your camera at the code on your Mac' : 'Connect this phone', native ? `The code is ${where}` : ios && installed() ? readd : "Use the phone's normal camera. The code opens Dive.", again, I.phone),
+  pairing: () => hero('Connecting', 'Asking your Mac to let this phone in.', '<p role="status" class="vh">Connecting</p>'),
+  pair: () => hero('Click Allow on your Mac', 'Your Mac should show the same number.', `<div class="num">${esc(s.pair.number)}</div><p role="status">Waiting for your Mac</p>`),
+  denied: () => hero('Your Mac said no', `Someone clicked Don't allow. To try again, scan the new code ${where}`, again),
+  expired: () => hero('This code has expired', ios && installed() ? readd : `Each code works once, for five minutes. Scan the new one ${where}`, again),
+  removed: () => hero('This phone was removed', ios && installed() ? `Someone removed it in Dive on your Mac. ${readd}` : `Someone removed it in Dive on your Mac. To connect again, scan the code under Settings, Phone.`, again),
+  nopair: () => hero("Couldn't connect", esc(s.pair.error), btn('pair', 'wb', 'Try again')),
+  install: () => ios ? `<div class="guide"><h2 tabindex="-1">Connected. Now add Dive to your home screen</h2><p>iPhone needs you to do this part.</p>${steps(['Tap <b>Share</b> in Safari', 'Choose <b>Add to Home Screen</b>', 'Tap <b>Add</b>, then open Dive from there within ten minutes'])}${btn('skip', 'gb', 'Not now')}</div>`
+    : s.state?.android_app === false ? hero('Install Dive', 'It opens full screen from your home screen.', btn('webapp', 'wb go', 'Install') + btn('skip', 'quiet', 'Not now'))
+      : hero('Install Dive', 'Get notified when Dive finishes or needs your approval.', `<a class="btn wb go" href="/app.apk" download="BUA-Dive.apk" data-act="apk">Install</a>${btn('webapp', 'quiet', 'Use the web app instead')}`),
+  apk: () => `${prefs.setup ? head('') : ''}<div class="guide"><h2 tabindex="-1">Downloading Dive</h2><p>It comes from your Mac, not the Play Store, so Android asks you to confirm.</p>${steps(['Open the download when it finishes', 'If asked, allow installs from your browser', 'Tap <b>Install</b>, then come back here'])}<p>Dive opens already connected. You don't need to scan again.</p><div class="two" style="margin-top:20px">${btn('handoff', 'wb', 'Open Dive')}<a class="btn gb" href="/app.apk" download="BUA-Dive.apk">Download again</a></div><p class="note" role="status">${slot('apk')}</p></div>`,
+  webapp: () => `<div class="guide"><h2 tabindex="-1">Add Dive to your home screen</h2><p>Your browser needs you to do this part.</p>${steps(["Open the browser's <b>⋮</b> menu", 'Tap <b>Add to Home screen</b>', 'Tap <b>Install</b> or <b>Add</b>'])}${btn('skip', 'gb', 'Done')}</div>`,
+  perms: () => slot('perms'),
+  main: () => slot('head') + slot('pic') + slot('ask') + slot('log') + slot('txt') + dock(),
+  mic: () => slot('head') + slot('mic') + `<p class="note" style="margin:0 2px 10px">You can still type.</p>${txt().replace('class="txt"', 'class="txt" style="margin-bottom:18px"')}`,
+  recent: () => head('Recent', btn('new', 'wb', 'New')) + slot('list'),
+  thread: () => head('Earlier') + slot('list') + '<p class="note">This one is only for reading. New commands go to the conversation that is open now.</p>',
+  saved: () => slot('head') + slot('list'),
+  settings: () => head('Settings') + slot('list'),
+  model: () => head('Speech model') + slot('list'),
+  notif: () => head('Notifications') + slot('list'),
+  live: () => slot('head') + `<div class="view"><div class="vnc"></div>${slot('over')}</div>` + slot('form') + slot('last') + dock(),
+};
+const CLASS = { loading: 'scr home2', main: 'scr home2', live: 'scr livescr' };
+const DEPTH = { mic: 1, recent: 1, saved: 1, settings: 1, live: 1, thread: 2, model: 2, notif: 2, apk: 2 };
+/** Screens that can only be left by doing what they say, so Back must not bring them up again. */
+const BARRED = new Set(['loading', 'scan', 'pairing', 'pair', 'denied', 'expired', 'removed', 'nopair']);
+
+function turnsHtml(turns, now) {
+  const n = turns.length - 1;
+  return turns.map((t, i) => {
+    const end = now && i === n, text = t.dive ?? (end && s.state?.running && !t.fresh ? s.state.detail : '') ?? '';
+    const acts = end && t.dive && !busy() && !s.held.length && !s.fail && !s.none && !s.off, kept = s.saved?.includes(t.you);
+    return (now && s.away === t.id ? '<div class="away">While you were away</div>' : '') + `<div class="turn">${now && s.edit === t.id
+      ? `<form class="fix" data-form="fix"><input name="text" value="${esc(s.draft.fix)}" autocomplete="off" enterkeyhint="send" aria-label="Edit your command"><div class="two"><button class="wb">Send again</button>${btn('edit', 'gb', 'Cancel')}</div></form>`
+      : `<span class="q">${esc(t.you)}</span>`}${text ? `<p${text.length > 90 ? ' class="long"' : ''}>${esc(text)}</p>` : ''}${acts && !s.edit
+      ? `<div class="acts">${btn('edit', '', I.edit + 'Edit')}<button type="button" data-act="star" aria-pressed="${!!kept}">${I.star}${kept ? 'Saved' : 'Save'}</button><button type="button" data-act="say" aria-pressed="${s.say === t.id}">${I.speak}${s.say === t.id ? 'Stop reading' : 'Read aloud'}</button></div>${s.sayNote ? `<small role="status">${esc(s.sayNote)}</small>` : ''}` : ''}</div>`;
+  }).join('');
+}
+function cards() {
+  const card = (title, text, yes, no) => `<div class="held" role="status"><b>${title}</b><span>${text}</span>${yes ? `<div class="two">${yes}${no}</div>` : ''}</div>`;
+  return s.held.map(r => {
+    const long = clock(Math.round(seconds(r))), drop = btn('drop', 'gb', 'Discard', r.id);
+    return r.state === 'cut' ? card('Recording was interrupted', `${r.why === 'mic' ? 'It stopped' : 'You left Dive'} after ${long}, so this may be only part of what you wanted to say.`, btn('resend', 'wb', 'Send', r.id), drop)
+      : card("Couldn't send that", `${r.error ? esc(r.error) + ' ' : ''}Your ${long} recording is safe on this phone.`, btn('resend', 'wb', 'Try again', r.id), drop);
+  }).join('') + (s.fail ? card("Couldn't send that", `${esc(s.fail.message)}<br>“${esc(s.fail.text)}”`, btn('resend', 'wb', 'Try again', 'text'), btn('drop', 'gb', 'Discard', 'text')) : '')
+    + (s.none ? card("Didn't catch that", 'Hold the arrow and try again, a little closer to the phone.') : '');
+}
+const shown = () => [...thread().turns, ...(s.sent ? [{ id: 'sent', you: s.sent.text, dive: null, fresh: true }] : [])];
+const reach = () => prefs.mode === 'wifi' ? 'Check that this phone is on the same Wi-Fi as your Mac. Your Mac may also be asleep.' : 'Check that this phone is online and Tailscale is connected. Your Mac may also be asleep.';
+
+const views = {
+  main() {
+    part('head', homeHead());
+    const locked = s.state?.locked;
+    part('pic', s.off ? `<div class="pic nopic"><b>Can't reach your Mac</b><span class="why">${esc(s.why ?? reach())}</span></div>`
+      : `<button type="button" class="pic${s.shot ? '' : ' nopic'}" data-act="live" aria-label="${locked ? 'Unlock' : 'Control'} your Mac">${s.shot ? '<img class="shot" alt="">' : `<span class="why">${esc(s.shotWhy ?? (locked ? 'Your Mac is locked.' : 'Loading the picture'))}</span>`}<span class="ctl">${locked ? I.lock + 'Unlock' : I.open + 'Control'}</span></button>`);
+    const img = $('.shot'); if (img && s.shot && img.src !== s.shot) img.src = s.shot;
+    const a = s.state?.approval;
+    part('ask', a && !s.off ? `<div class="ask" role="alert"><b>Dive needs your approval</b><span tabindex="0">${esc([a.action, a.target].filter(Boolean).join(': ') + (a.detail ? '\n' + a.detail : ''))}</span><div class="two">${btn('allow', 'wb', 'Allow', a.id)}${btn('deny', 'gb', 'Deny', a.id)}</div>${btn('live', 'see', 'See it on your Mac')}</div>` : '');
+    const old = $('.log'), y = old?.scrollTop, low = !old || old.scrollHeight - y - old.clientHeight < 40, list = shown(), what = list.at(-1)?.id + ':' + s.held.length + !!s.fail + s.none + s.edit;
+    const log = part('log', `<div class="log">${list.length || s.held.length || s.fail || s.none ? turnsHtml(list, true) + cards() : '<div class="turn"><p>What should Dive do?</p></div>'}</div>`);
+    if (log !== old) log.scrollTop = low || what + a?.id !== s.what ? 1e6 : y;
+    if (what + a?.id !== s.what && app.classList.contains('big')) $('.scr').scrollTop = a ? 0 : 1e6; s.what = what + a?.id;
+    const box = part('txt', prefs.text ? txt() : ''); box.hidden = !prefs.text || s.edit; if (prefs.text) fill(box);
+    sides();
+  },
+  mic() {
+    part('head', homeHead('No microphone'));
+    const [title, body] = s.mic === 'NotFoundError' ? ["Dive can't find a microphone", `<p>Connect one or use another phone.</p>${btn('mic', 'wb', 'Check again')}`]
+      : ["Dive can't use the microphone", native ? `<p>Android is blocking it. Open Dive's settings, tap <b>Permissions</b>, then <b>Microphone</b> and allow it.</p>${btn('phonesettings', 'wb', 'Open settings')}`
+        : `<p>It's blocked for this page. To allow it:</p>${steps(ios ? ["Open the iPhone's <b>Settings</b>", 'Go to <b>Apps</b>, <b>Safari</b>, <b>Microphone</b>', 'Choose <b>Allow</b>, then come back'] : ["Open Chrome's <b>⋮</b> menu, then <b>Settings</b>", 'Go to <b>Site settings</b>, <b>Microphone</b>', 'Tap this page and choose <b>Allow</b>'])}${btn('mic', 'wb', 'Check again')}`];
+    fill($('.txt')); part('mic', `<div class="guide"><h2 tabindex="-1">${title}</h2>${body.replace('</p><button', '</p><button style="margin-top:20px"')} ${btn('back', 'quiet', 'Back')}</div>`);
+  },
+  recent() {
+    const t = s.threads;
+    part('list', s.listError ? problem(s.listError, 'recent') : !t ? skeleton() : `<div class="list">${t.map(x => row(x.open ? 'open' : 'thread', `<b>${esc(x.title)}</b>`, `${many(x.count, 'command')}, ${x.running ? 'working now' : x.open ? 'open now' : ago(x.at)}`, x.id)).join('')}<p class="note">Includes what you said at the Mac. The list empties when Dive restarts.</p></div>`);
+  },
+  thread() { part('list', s.listError ? problem(s.listError, 'thread') : !s.past ? skeleton() : `<div class="log">${turnsHtml(s.past.turns, false)}</div>`); },
+  saved() {
+    const list = s.saved;
+    part('head', head('Saved', list?.length ? btn('tidy', 'gb', s.tidy ? 'Done' : 'Edit') : ''));
+    part('list', s.listError && !list ? problem(s.listError, 'saved') : !list ? skeleton() : !list.length ? '<div class="guide"><h2 tabindex="-1">Nothing saved yet</h2><p>After a command works, tap Save under the answer. It will be here on every phone you use.</p></div>'
+      : `<div class="list">${list.map((t, i) => s.tidy ? `<div class="li">${icon('del', 'bin', 'Delete ' + t, i, 'danger')}<input data-name="${i}" value="${esc(t)}" maxlength="500" autocomplete="off" enterkeyhint="done" aria-label="Rename ${esc(t)}">${icon('rise', 'send', `Move ${t} up`, i, '', i ? '' : 'disabled style="opacity:.3"')}</div>`
+        : `<button type="button" class="li" data-act="run" data-i="${i}"><span><b>${esc(t)}</b></span>${I.play}</button>`).join('')}${s.tidy ? '' : '<p class="note">Tap one to run it. Dive still asks for approval when it needs to.</p>'}</div>`);
+  },
+  settings() {
+    const alerts = native && notifying();
+    part('list', `<div class="list">${toggle('text', 'Text box', 'Type commands as well as speaking', prefs.text)}${toggle('aloud', 'Read answers aloud', 'On this phone, never on your Mac', prefs.aloud)}${toggle('awake', 'Keep screen on while Dive works', 'So you see when it finishes', prefs.awake)}${toggle('swap', 'Swap ⌘ and ⌥', 'If they are the wrong way round on the live screen', prefs.swap)}${row('model', 'Speech model', esc(s.state?.speech?.label ?? 'Not connected'))}${native ? row('notif', 'Notifications', native.notifications() !== 'on' ? 'Blocked by Android' : alerts.approvals && alerts.finished ? 'Approvals and finished tasks' : alerts.approvals ? 'Approvals only' : alerts.finished ? 'Finished tasks only' : 'Off')
+      : android && s.state?.android_app ? `<a class="btn li" href="/app.apk" download="BUA-Dive.apk" data-act="apk"><span>Get notifications<small>Installs the Android app</small></span>${I.next}</a>` : ''}${!native && !installed() && (ios || android) ? row('install', 'Add to home screen', 'Opens Dive full screen, like an app') : ''}
+      <h2 class="grp">Connected to</h2><div class="li"><span>${esc(s.phone?.mac || 'Your Mac')}<small>${prefs.mode === 'wifi' ? 'On this Wi-Fi only' : 'Over Tailscale, from any network'}</small></span></div><button type="button" class="li" data-act="bye"><span class="danger">Disconnect this phone</span></button></div>`);
+  },
+  model() {
+    const sp = s.state?.speech;
+    part('list', s.listError ? problem(s.listError, 'model') : !s.models ? skeleton() : `<div class="list" role="radiogroup" aria-label="Speech model">${s.models.map(m => sp?.download?.id === m.id
+      ? `<div class="li"><span>${esc(m.label)}<small>Downloading to your Mac, ${Math.round(sp.download.percent)}%</small><div class="bar3" role="progressbar" aria-label="Download" aria-valuenow="${Math.round(sp.download.percent)}"><i style="width:${+sp.download.percent}%"></i></div></span>${btn('stopmodel', 'gb', 'Cancel')}</div>`
+      : `<button type="button" class="li" role="radio" aria-checked="${m.active}" data-act="pick" data-i="${esc(m.id)}"><span>${esc(m.label)}<small>${sp?.error?.id === m.id ? `${esc(sp.error.message || 'Download failed.')} Tap to try again.` : esc(m.about) + (m.installed ? '' : ` Downloads ${m.mb} MB first.`)}</small></span><i class="rad"></i></button>`).join('')}<p class="note">This also changes the model Dive uses at the Mac.${sp?.claude ? ' Claude Code dictation only hears the Mac, so your phone uses the model marked here.' : ''}</p></div>`);
+  },
+  notif() {
+    const on = native.notifications(), a = notifying();
+    part('list', `<div class="list">${on === 'on' ? '' : `<div class="li"><span>Android is blocking notifications<small>Allow them to hear from Dive</small></span>${on === 'blocked' ? btn('phonesettings', 'wb', 'Open settings') : btn('askalerts', 'wb', 'Allow')}</div>`}${toggle('approvals', 'Dive needs approval', 'Allow or deny from the notification', a.approvals)}${toggle('finished', 'Dive finished', "Only when Dive isn't open on this phone", a.finished)}<p class="note">Android also shows a small "Connected to your Mac" notice. It keeps the connection open.</p></div>`);
+  },
+  perms() {
+    const on = native.notifications(), back = native.background(), all = on === 'on' && back;
+    part('perms', `<div class="guide"><h2 tabindex="-1">Let Dive reach you</h2><p>So you know when it finishes or needs your approval.</p><div style="margin:14px 0 22px"><div class="li"><span>Notifications<small>When Dive finishes or asks</small></span>${on === 'on' ? I.check : on === 'blocked' ? btn('phonesettings', 'wb', 'Settings') : btn('askalerts', 'wb', 'Allow')}</div><div class="li"><span>Run in the background<small>Keeps the connection to your Mac. Uses some battery.</small></span>${back ? I.check : btn('askback', 'wb', 'Allow')}</div></div>${btn('skip', all ? 'wb' : 'gb', all ? 'Start using Dive' : 'Skip for now')}</div>`);
+  },
+  apk() { part('apk', s.apkNote ? `<span>${esc(s.apkNote)}</span>` : ''); },
+  live() {
+    const l = s.live, many_ = (s.state?.monitors?.length ?? 0) > 1, form = l.kind === 'signin', live = l.kind === 'live', main = $('.scr');
+    main.classList.toggle('signin', form); main.classList.toggle('keys', !!l.keys);
+    const seg = many_ ? `<div class="seg" role="group" aria-label="Monitor">${[['all', 'All', 'All monitors'], ...monitors().map((m, i) => [m.id, i + 1, 'Monitor ' + (i + 1)])].map(([id, n, name]) => `<button type="button" data-act="mon" data-i="${esc(id)}" aria-pressed="${String(l.mon) === String(id)}" aria-label="${name}">${n}</button>`).join('')}</div>` : '';
+    part('head', form ? head('Control your Mac') : l.keys ? head('Your Mac', btn('keys', 'wb', 'Done')) : head(live && many_ && !s.state?.locked ? '<span class="live-t">Your Mac</span>' : 'Your Mac', (s.state?.running ? '<button type="button" class="ib" data-act="stop" aria-label="Stop"><i class="stopsq"></i></button>' : '') + (live && !s.state?.locked ? seg + icon('lock', 'lock', 'Lock Mac') : '')));
+    const over = (title, text, act) => `<div class="state" role="status"><b>${title}</b><span>${text}</span>${btn('again', 'wb', act)}</div>`;
+    part('over', l.kind === 'connecting' ? '<div class="state" role="status"><i class="spin l"></i><b>Connecting to your Mac</b></div>' : l.kind === 'lost' ? over('The live screen stopped', 'The connection dropped. You can still talk to Dive below.', 'Reconnect')
+      : l.kind === 'broken' ? over("The live screen didn't open", 'It could not be loaded from your Mac.', 'Try again') : l.kind === 'sharing-off' ? over('Screen Sharing is off', 'On your Mac, open System Settings, General, Sharing and turn on Screen Sharing.', 'Try again') : l.label ? `<div class="sent" role="status">${esc(l.label)}</div>` : '');
+    $('.view').hidden = form;
+    part('form', form ? `<form class="form" data-form="signin"><p>Sign in with the name and password you use on your Mac.</p><label>Name<input name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required value="${esc(l.name)}"></label><label>Password<input name="password" type="password" autocomplete="current-password" required ${l.wrong ? 'aria-invalid="true" aria-describedby="bad"' : ''}></label>${l.wrong ? '<p class="bad" id="bad" role="alert">That name or password isn\'t right. Use the ones you unlock your Mac with.</p>' : ''}<button class="wb">Connect</button><small>Dive doesn't save your password.</small></form>` : '');
+    part('last', form || l.keys ? '' : `<div class="last"><span>${esc(lastLine())}</span></div>`);
+    $('.dock').hidden = form || !!l.keys; sides();
+  },
+};
+const homeHead = state => `<div class="head">${mark_}<h1 class="app-t">BUA Dive</h1>${!state && busy() && !s.off ? `<span class="chip" role="status"><i class="spin"></i>${esc(s.state?.running ? s.state.activity : 'Starting')}</span>` : `<span class="st" role="status">${state ?? (s.off ? 'Offline' : s.state?.locked ? 'Locked' : 'Ready')}</span>`}<span class="gap"></span>${icon('recent', 'recent', 'Recent')}${icon('settings', 'gear', 'Settings')}</div>`;
+const skeleton = () => `<div class="list" aria-busy="true">${[60, 45, 70].map(w => `<div class="li"><div class="sk" style="height:18px;width:${w}%"></div></div>`).join('')}</div>`;
+const problem = (text, i) => `<div class="guide" role="alert"><h2 tabindex="-1">Couldn't load this</h2><p style="margin-bottom:20px">${esc(text)}</p>${btn('load', 'wb', 'Try again', i)}</div>`;
+const notifying = () => { try { return { approvals: true, finished: true, ...JSON.parse(native.alerts()) }; } catch { return { approvals: true, finished: true }; } };
+const monitors = () => [...(s.state?.monitors ?? [])].sort((a, b) => b.main - a.main);
+function lastLine() {
+  if (s.held.some(r => r.state === 'cut')) return 'Recording was interrupted. Go back to send or discard it.';
+  if (s.held.length || s.fail) return "Couldn't send that. Go back to try again.";
+  if (s.none) return "Didn't catch that. Try again, a little closer to the phone.";
+  if (s.state?.approval) return 'Dive needs your approval. Go back to answer.';
+  if (s.state?.locked) return 'Mac locked. Tap Keys to type your password.';
+  const t = shown().at(-1); return t?.dive ?? ((s.state?.running && s.state.detail) || t?.you || '');
+}
+function sides() {
+  const l = s.live, live = s.screen === 'live', off = live ? l.kind !== 'live' : s.off;
+  const stop = `<button type="button" class="round" data-act="stop" aria-label="Stop"><i class="stopsq"></i></button>`;
+  part('sideL', live && !off ? `<span style="display:contents">${tool('zoom', l.zoom ? 'Fit' : 'Zoom', 'zoom', `aria-pressed="${!!l.zoom}"`)}${tool('keys', 'Keys', 'keys')}</span>` : off && !live ? '' : busy() ? stop : live ? '' : tool('saved', 'Saved', 'star'));
+  part('sideR', live && !off ? `<span style="display:contents">${tool('clip', 'Clipboard', 'clip')}${tool('esc', 'Esc', 'esc')}</span>` : off ? '' : tool('clip', 'Clipboard', 'clip'));
+  paint();
+}
+function update() { views[s.screen]?.(); awake(); }
+
+/* The talk button */
+const rec = new Recorder(why => cut(why));
+function paint() {
+  const d = $('.dock'); if (!d) return;
+  s.rec ? d.dataset.rec = s.rec : delete d.dataset.rec; const off = (s.off || !s.state) && !s.rec; d.classList.toggle('near', s.left > .75); d.classList.toggle('off', off);
+  for (const [k, v] of [['--x', -s.left * 34 + 'px'], ['--y', -s.up * 26 + 'px'], ['--up', s.up], ['--turn', (s.left ? -118 * Math.min(1, s.left * 1.6) : s.up ? -27 * Math.min(1, s.up * 1.6) : 0) + 'deg']]) d.style.setProperty(k, v);
+  const sec = Math.floor(rec.secs), l = off ? (s.state || s.off ? 'Reconnecting' : 'Connecting') : !s.rec ? 'Hold or tap to talk' : s.rec === 'wait' ? 'Writing it down' : !s.ready ? 'Starting the microphone' : s.left > .75 ? 'Let go to cancel' : sec >= MAX - 15 ? `Sends in ${MAX - sec} seconds` : s.rec === 'lock' ? 'Tap to send' : 'Let go to send';
+  for (const [q, text] of [['.time', clock(sec)], ['.lab', l]]) { const e = d.querySelector(q); if (e.textContent !== text) e.textContent = text; }
+  const t = d.querySelector('.talk'), name = s.rec === 'lock' ? 'Send' : 'Talk to Dive'; t.disabled = off; if (t.ariaLabel !== name) t.ariaLabel = name;
+}
+function dance() {
+  const t0 = performance.now(), mine = s.dance = {};
+  (function move(now) {
+    if (!s.rec || mine !== s.dance) return;
+    const c = $('.dock canvas'); if (c) { if (rec.now && rec.secs >= MAX) release(true); if (still.matches) ribbon(c, 1.2, .6); else ribbon(c, (now - t0) / 1000, s.rec === 'wait' ? .05 : .08 + rec.level()); paint(); }
+    requestAnimationFrame(move);
+  })(t0);
+}
+let from = null;
+async function press(how) {
+  if (s.rec || s.off || !s.state) return;
+  quiet(); s.none = false; s.rec = how; s.ready = s.late = false; s.up = s.left = 0; const mine = s.press = {}; paint(); dance(); awake();
+  if (!navigator.mediaDevices?.getUserMedia || !window.AudioWorkletNode) { s.rec = null; paint(); return toast("This browser can't record. Type instead, or use Chrome or Safari."); }
+  try { await rec.start(); }
+  catch (e) {
+    console.warn(e); rec.close(); if (mine !== s.press || !s.rec) return; s.rec = null; from = null; awake(); paint();
+    return /NotAllowed|Security|NotFound/.test(e.name) ? (s.mic = e.name, go('mic')) : toast('The microphone is busy. Close other apps that use it, then try again.');
+  }
+  if (mine !== s.press || !s.rec || document.hidden) { rec.cancel(); if (mine === s.press) { s.rec = null; paint(); } return; }
+  // The finger may be up again after the permission question.
+  if (s.late) { rec.cancel(); s.rec = null; paint(); awake(); return toast('The microphone is ready. Hold or tap to talk.'); }
+  s.ready = true; buzz(20); paint();
+}
+async function release(send) {
+  if (!s.rec || s.rec === 'wait') return;
+  from = null; s.up = s.left = 0;
+  if (!send || !s.ready) { s.press = null; s.rec = null; rec.cancel(); paint(); return awake(); }
+  s.rec = 'wait'; paint(); const r = await rec.finish(); if (r) await deliver(r); s.rec = null; awake(); update();
+}
+/** Half a command is never sent by itself: it waits for Send or Discard. */
+function cut(why) {
+  if (!s.rec || (s.rec === 'wait' && !rec.now)) return; from = null;
+  if (!s.ready) { s.press = null; s.rec = null; return paint(); }
+  const r = rec.end('cut', why); s.rec = null; s.up = s.left = 0; if (r && seconds(r) >= .4) s.held.push(r); else if (r) forget(r); update(); awake();
+}
+async function deliver(r) {
+  const after = last()?.id; let body;
+  try { body = await pcm(r); } catch (e) { console.warn(e); r.error = 'This phone could not prepare it.'; return hold(r); }
+  if (!body) { forget(r); s.none = true; return; }
+  try {
+    const got = await api('/api/voice?id=' + encodeURIComponent(r.id), { body, wait: 150000 }); forget(r); began(got.heard, after);
+  } catch (e) {
+    if (e.status === 422) { forget(r); s.none = true; return; }
+    r.error = e.status ? e.message : null; hold(r);
+  }
+}
+function hold(r) { mark(r, 'failed'); s.held.push(r); }
+function began(text, after) {
+  s.away = null; s.edit = false; if (last()?.id !== after || !text) return;
+  const mine = s.sent = { text, after }; setTimeout(() => { if (s.sent === mine) { s.sent = null; update(); } }, 10000);
+}
+async function run(text) {
+  quiet(); s.none = false; s.edit = false; s.fail = null; const after = last()?.id, id = s.retry?.text === text ? s.retry.id : crypto.randomUUID();
+  s.sent = { text, after }; s.away = null; if (s.screen !== 'main') go('main'); else update();
+  try { await post('/api/text', { id, text }, { wait: 30000 }); s.retry = null; if (s.sent) began(text, after); }
+  catch (e) { s.sent = null; s.retry = { text, id }; s.fail = { text, message: e.message }; }
+  update();
+}
+
+app.addEventListener('pointerdown', e => {
+  const b = e.target.closest('.talk'); if (!b || b.disabled || e.button || s.rec === 'wait') return;
+  if (s.rec === 'lock') { from = { send: true }; return; }
+  if (s.rec) return; b.setPointerCapture(e.pointerId); from = { x: e.clientX, y: e.clientY, at: Date.now(), id: e.pointerId }; press('hold');
+});
+app.addEventListener('pointermove', e => {
+  if (!from || from.send || e.pointerId !== from.id || s.rec !== 'hold') return;
+  const up = Math.max(0, from.y - e.clientY), side = Math.max(0, from.x - e.clientX); s.up = side > up || up < 6 ? 0 : Math.min(1, up / UP); s.left = side > up && side > 6 ? Math.min(1, side / LEFT) : 0;
+  if (s.up === 1) { s.rec = 'lock'; s.up = 0; buzz(20); } paint();
+});
+app.addEventListener('pointerup', e => {
+  s.pointer = Date.now(); const f = from; if (!f || (!f.send && e.pointerId !== f.id)) return; from = null; rec.wake();
+  if (f.send) return e.target.closest('.talk') && release(true); if (s.rec !== 'hold') return; if (s.left > .75) return release(false);
+  if (Date.now() - f.at < 300) { s.rec = 'lock'; s.up = s.left = 0; return paint(); }
+  if (!s.ready) { s.late = true; return; } release(true);
+});
+app.addEventListener('pointercancel', () => { if (!from) return; from = null; if (s.rec !== 'hold') return; if (s.ready) cut('mic'); else s.late = true; });
+app.addEventListener('contextmenu', e => { if (e.target.closest('.dock')) e.preventDefault(); });
+app.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && s.rec && s.rec !== 'wait') release(false);
+  if (e.repeat && e.target.closest('.talk')) e.preventDefault();
+  const to = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key]; if (to && e.target.matches('[role=radio]')) { e.preventDefault(); const all = [...app.querySelectorAll('[role=radio]')]; all[(all.indexOf(e.target) + to + all.length) % all.length].focus(); }
+});
+
+let lockHeld = null, lockWanted = false;
+async function awake() {
+  const want = !!(s.rec || (prefs.awake && s.state?.running && !s.off)); if (want === lockWanted) return; lockWanted = want; native?.keepAwake(want);
+  if (!want) { lockHeld?.release(); lockHeld = null; return; }
+  try { const l = await navigator.wakeLock.request('screen'); if (lockWanted) { lockHeld = l; l.onrelease = () => { if (lockHeld === l) { lockHeld = null; lockWanted = false; } }; } else l.release(); } catch { lockWanted = false; /* hidden page or low battery: the next change asks again */ }
+}
+
+/* Reading aloud */
+function quiet() { hush(); s.say = null; s.sayNote = ''; }
+async function read(t) {
+  rec.close(); quiet(); s.say = t.id; update(); const note = await speak(t.dive); if (s.say !== t.id) return; s.say = null; s.sayNote = note ?? ''; update();
+}
+
+/* What the Mac says */
+const link = new Link(take, why => { const was = s.off; s.off = true; s.why = why; if (s.screen === 'loading') enter(); else if (!was || s.screen === 'main') update(); });
+function take(state) {
+  const old = s.state, first = !old; s.state = state; s.off = false;
+  if (newer(state.version)) return;
+  const t = last(); if (s.sent && t?.id !== s.sent.after) s.sent = null;
+  if (s.fresh && !document.hidden) { s.fresh = false; s.away = awaySince(remembered('seen', null)); }
+  if (!document.hidden && t) remember('seen', { id: t.id, done: t.dive != null, at: t.at });
+  if (first) s.doneAt = t ? t.at - (t.dive == null) : 0;
+  else if (t?.dive != null && !state.running && t.at > s.doneAt) { s.doneAt = t.at; if (s.screen === 'main' || s.screen === 'live') announce(t.dive); if (prefs.aloud && !document.hidden && !s.rec) read(t); }
+  if (state.approval && state.approval.id !== old?.approval?.id) buzz([40, 60, 40]);
+  if (s.live?.screen && JSON.stringify(state.monitors) !== JSON.stringify(old?.monitors)) { if (!monitors().some(m => m.id === s.live.mon) && s.live.mon !== 'all') s.live.mon = monitors()[0]?.id ?? 'all'; s.live.screen.setMonitors(state.monitors, s.live.mon); }
+  if (s.screen === 'model' && old && JSON.stringify([old.speech.id, old.speech.download?.id]) !== JSON.stringify([state.speech.id, state.speech.download?.id])) load.model();
+  if (s.screen === 'loading') enter(); else update();
+  if (first && !s.saved) api('/api/saved').then(got => { s.saved ??= got.items; update(); }, () => {});
+}
+function awaySince(seen) {
+  const turns = thread().turns; if (!seen || !turns.length) return null;
+  const i = turns.findIndex(t => t.id === seen.id);
+  const from = i < 0 ? turns.find(t => t.at > seen.at) : !seen.done && turns[i].dive != null ? turns[i] : turns[i + 1]; return from?.id ?? null;
+}
+/** An updated Dive brings its own interface, so an open page starts over once it is idle. */
+function newer(version) {
+  const known = remembered('version', null); if (known === version) return false;
+  if (known && (s.rec || s.edit || app.querySelector('dialog') || [...app.querySelectorAll('input:not([type=checkbox])')].some(i => i.value))) return false;
+  remember('version', version); if (!known) return false; location.reload(); return true;
+}
+// Before the first touch the browser refuses, and writes an error each time.
+const buzz = pattern => { if (navigator.userActivation?.hasBeenActive) navigator.vibrate?.(pattern); };
+let line; function announce(text) { line.textContent = ''; setTimeout(() => line.textContent = text, 50); }
+
+let looking;
+async function look() {
+  clearTimeout(looking); let wait = s.state?.running ? 1500 : 3000;
+  if (s.screen === 'main' && !document.hidden && !s.off && s.state && !s.rec && !app.classList.contains('typing')) {
+    try { const blob = await api('/api/screen.jpg', { as: 'blob', wait: 10000 }), old = s.shot, url = URL.createObjectURL(blob); s.shot = url; if (s.screen === 'main') { views.main(); await $('.shot')?.decode().catch(() => {}); } if (old) URL.revokeObjectURL(old); }
+    catch (e) { if (s.shot) URL.revokeObjectURL(s.shot); s.shot = null; s.shotWhy = e.status ? e.message : 'No picture right now'; if (s.screen === 'main') update(); }
+  } else wait = 500;
+  clearTimeout(looking); looking = setTimeout(look, wait);
+}
+
+/* Moving between screens. Back on the phone does the same as Back on the screen. */
+function show(screen) {
+  if (s.rec && s.screen !== screen) s.rec === 'wait' || cut('left');
+  if (s.screen === 'live' && screen !== 'live') { s.live?.screen?.close(); s.live = null; } if (s.screen === 'install' && ios && location.hash) history.replaceState(history.state, '', '/');
+  app.querySelector('dialog')?.close(); const moved = s.screen !== screen, first = s.screen === 'loading'; s.screen = screen; s.edit = s.tidy = false; if (screen !== 'main') quiet();
+  build(screens[screen](), CLASS[screen]); screen === 'live' ? openLive() : update(); load[screen]?.();
+  if (moved && !first) ($('h2[tabindex]') ?? $('.scr h1[tabindex]') ?? $('.talk'))?.focus({ preventScroll: true });
+}
+function go(screen) {
+  const now = history.state?.depth ?? 0, to = DEPTH[screen] ?? 0;
+  if (to > now) history.pushState({ screen, depth: to, up: now }, ''); else if (to < now) { s.next = screen; return history.go(-hops(now, to)); } else history.replaceState({ screen, depth: to, up: history.state?.up }, '', location.hash.startsWith('#pair') && ios ? location.href : '/');
+  show(screen);
+}
+/** Going straight from the main screen to a second-level one takes one step, not two. */
+const hops = (now, to) => now === 2 && to === 0 && history.state?.up === 1 ? 2 : 1;
+addEventListener('popstate', e => {
+  const open = app.querySelector('dialog'); const next = s.next; s.next = null; const to = next ?? e.state?.screen ?? 'main';
+  if (open && !next && to === s.screen) return open.close(); if (BARRED.has(s.screen) && !next) return;
+  if (next && (DEPTH[next] ?? 0) === (e.state?.depth ?? 0)) history.replaceState({ ...e.state, screen: next, depth: DEPTH[next] ?? 0 }, ''); show(screens[to] && !BARRED.has(to) || next ? to : 'main');
+});
+
+const load = {
+  async list(name, get) { s.listError = null; try { await get(); } catch (e) { s.listError = e.message; } if (s.screen === name) update(); },
+  recent: () => load.list('recent', async () => { s.threads = (await api('/api/threads')).threads; }),
+  thread: () => { s.past = null; return load.list('thread', async () => { s.past = await api('/api/threads/' + encodeURIComponent(history.state.id)); }); },
+  saved: () => load.list('saved', async () => { const got = (await api('/api/saved')).items; if (!s.tidy) s.saved = got; }),
+  model: () => load.list('model', async () => { s.models = (await api('/api/models')).models; }),
+  settings: async () => { try { s.phone = await api('/api/phone'); setPref('mode', s.phone.mode); if (s.screen === 'settings') update(); } catch { /* the last known answer stays */ } },
+  main: () => look(),
+  /** iPhone keeps a home screen app apart from Safari, so the address it saves carries its own way in. */
+  install: async () => {
+    if (!ios) return; document.querySelector('link[rel=manifest]')?.remove();
+    try { const { url } = await post('/api/handoff'); if (s.screen === 'install') history.replaceState(history.state, '', '/#pair=' + encodeURIComponent(new URL(url).searchParams.get('code'))); } catch (e) { toast(e.message); }
+  },
+};
+
+/* Connecting this phone */
+async function pair() {
+  show('pairing');
+  try {
+    const got = await post('/api/pair', { code: s.code, name: await phoneName() });
+    if (got.state === 'allowed') return paired();
+    s.pair = got; try { sessionStorage.setItem('dive.pair', JSON.stringify(got)); } catch { /* only a reload would miss it */ } waitForMac();
+  } catch (e) { if (e.reason === 'expired' || e.status === 410) return show('expired'); s.pair = { error: e.status ? e.message : reach() }; show('nopair'); }
+}
+async function waitForMac() {
+  show('pair'); const { id } = s.pair;
+  for (;;) {
+    let state; try { ({ state } = await api('/api/pair/' + encodeURIComponent(id), { wait: 8000 })); } catch (e) { if (e.status === 404 || e.status === 410) state = 'expired'; }
+    if (state && state !== 'waiting') { try { sessionStorage.removeItem('dive.pair'); } catch { /* nothing to remove */ } return state === 'allowed' ? paired() : show(state); }
+    await new Promise(done => setTimeout(done, 1000));
+  }
+}
+async function paired() { s.code = null; s.state = null; s.off = false; s.fresh = true; show('loading'); link.start(); }
+/** The first screen after the Mac answered, or didn't. */
+function enter() {
+  const setup = !prefs.setup && !s.off && (native ? native.notifications() !== 'on' || !native.background() : (ios || android) && !installed());
+  history.replaceState({ screen: 'main', depth: 0 }, '', '/'); show(setup ? native ? 'perms' : 'install' : 'main');
+}
+onrefused(reason => { if (BARRED.has(s.screen) && s.screen !== 'loading') return; if (s.code) return; link.stop(); s.state = null; if (s.rec) cut('left'); history.replaceState({ screen: 'main', depth: 0 }, '', '/'); show(reason === 'removed' ? 'removed' : 'scan'); });
+
+/* The live screen */
+async function openLive() {
+  const l = s.live = { kind: 'connecting', mon: monitors()[0]?.id ?? 'all' }; update();
+  if (s.state?.screen_sharing === false) { l.kind = 'sharing-off'; return update(); }
+  try {
+    const { LiveScreen } = await import('/assets/live.js'); if (s.live !== l) return;
+    l.screen = new LiveScreen($('.vnc'), {
+      onstatus: ({ kind, wrong }) => { if (s.live !== l) return; const was = l.kind; l.kind = kind; l.wrong = !!wrong; if (kind !== 'live') { if (l.keys) keys(false); l.zoom = false; } update(); if (kind === 'signin' && was !== 'signin') $(wrong ? '.form [type=password]' : '.form input')?.focus(); },
+      onsent: label => { if (s.live !== l) return; clearTimeout(l.fading); l.label = label; update(); l.fading = setTimeout(() => { l.label = ''; if (s.live === l) update(); }, 1500); },
+    });
+    l.screen.setSwap(prefs.swap); l.screen.setMonitors(s.state?.monitors ?? [], l.mon); l.screen.connect();
+  } catch (e) { console.warn(e); if (s.live === l) { l.kind = 'broken'; update(); } }
+}
+function keys(on) {
+  const l = s.live; l.keys = on; if (on) { const rows = l.screen.keyRows(); l.rows = rows; $('.scr').append(rows); } else { l.screen.hideKeys(); l.rows?.remove(); } update();
+}
+
+/* Sheets */
+let sheet;
+function openSheet(kind, note = '', text = null) {
+  sheet?.remove(); sheet = document.createElement('dialog'); sheet.className = 'sheet'; sheet.setAttribute('aria-labelledby', 'sheet-t');
+  sheet.innerHTML = kind === 'bye' ? `<h2 id="sheet-t" tabindex="-1" autofocus>Disconnect this phone?</h2><p>To use Dive here again, you'll need to scan a new code at your Mac.</p>${note ? `<p class="bad" role="alert">${esc(note)}</p>` : ''}<div class="two">${btn('disconnect', 'wb', 'Disconnect')}${btn('shut', 'gb', 'Cancel')}</div>`
+    : `<h2 id="sheet-t" tabindex="-1" autofocus>Clipboard</h2>${note ? `<p class="bad" role="alert">${esc(note)}</p>` : ''}${kind === 'byhand' ? `<form data-form="paste"><textarea name="text" aria-label="Text to paste on your Mac" placeholder="Paste the text here"></textarea><div class="two"><button class="wb">Paste to Mac</button>${btn('shut', 'gb', 'Cancel')}</div></form>`
+      : kind === 'take' ? `<div class="two">${btn('copynow', 'wb', 'Copy')}${btn('shut', 'gb', 'Cancel')}</div>`
+        : `<button type="button" class="li" data-act="paste"><span>Paste to Mac<small>Puts the text you copied on this phone where the cursor is</small></span>${I.up}</button><button type="button" class="li" data-act="copy"><span>Copy from Mac<small>Gets the text you last copied on your Mac</small></span>${I.down}</button>`}`;
+  sheet.text = text; sheet.onclose = e => e.target.remove(); sheet.onclick = e => { const b = sheet.getBoundingClientRect(); if (e.target === sheet && (e.clientY < b.top || e.clientX < b.left || e.clientX > b.right)) sheet.close(); }; app.append(sheet); sheet.showModal();
+}
+async function toMac(text) {
+  if (!text) return openSheet('clip', "There's no copied text on this phone. Copy some, then try again.");
+  try { await post('/api/clipboard', { text }, { wait: 30000 }); sheet?.close(); toast('Pasted on your Mac'); } catch (e) { openSheet('byhand', e.message); sheet.querySelector('textarea').value = text; }
+}
+let fading;
+function toast(text) { app.querySelector('.toast')?.remove(); clearTimeout(fading); const t = document.createElement('div'); t.className = 'toast'; t.role = 'status'; app.append(t); t.textContent = text; fading = setTimeout(() => t.remove(), Math.max(2600, text.length * 70)); }
+
+async function keep(change) {
+  const old = s.saved;
+  try { s.saved = change(old ?? (await api('/api/saved')).items); update(); s.saved = (await post('/api/saved', { items: s.saved })).items; } catch (e) { s.saved = old; toast(e.message); }
+  update();
+}
+const handlers = {
+  back: () => history.state?.depth ? history.back() : go('main'),
+  recent: () => go('recent'), settings: () => go('settings'), saved: () => go('saved'), live: () => go('live'), notif: () => go('notif'), model: () => go('model'), install: () => go('install'), open: () => go('main'),
+  thread: id => { history.pushState({ screen: 'thread', depth: 2, up: 1, id }, ''); show('thread'); },
+  load: name => { s.listError = null; update(); load[name](); },
+  scan: () => native.scan(), pair,
+  skip: () => { setPref('setup', true); go('main'); },
+  apk: () => { s.apkNote = ''; go('apk'); },
+  webapp: async () => {
+    if (!s.prompt) return go('webapp');
+    const p = s.prompt; s.prompt = null; p.prompt(); if ((await p.userChoice).outcome === 'accepted') handlers.skip();
+  },
+  handoff: async () => {
+    s.apkNote = '';
+    try {
+      const { url } = await post('/api/handoff'), a = document.createElement('a'); a.href = url; app.append(a); a.click(); a.remove(); setPref('setup', true);
+      setTimeout(() => { if (!document.hidden && s.screen === 'apk') { s.apkNote = "Nothing happened? Finish installing Dive first, then tap Open Dive again."; update(); } }, 2500);
+    } catch (e) { s.apkNote = e.message; }
+    update();
+  },
+  askalerts: () => native.askNotifications(), askback: () => native.askBackground(), phonesettings: () => native.openSettings(),
+  mic: async () => { try { await rec.open(); rec.close(); go('main'); toast('The microphone is ready.'); } catch (e) { rec.close(); s.mic = e.name; update(); toast('Still blocked. Follow the steps, then try again.'); } },
+  stop: async () => { quiet(); try { await post('/api/stop'); s.sent = null; update(); } catch (e) { toast(`Couldn't stop Dive. ${e.message}`); } },
+  cancel: () => release(false),
+  allow: (id, b) => answer(id, true, b), deny: (id, b) => answer(id, false, b),
+  edit: () => { s.edit = s.edit ? false : last().id; s.draft.fix = last()?.you ?? ''; quiet(); update(); const i = $('.fix input'); if (i) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); } else $('[data-act=edit]')?.focus(); },
+  star: () => { const q = last().you; keep(list => list.includes(q) ? list.filter(x => x !== q) : [q, ...list]); },
+  say: () => { if (s.say) { quiet(); update(); } else read(last()); },
+  resend: async id => {
+    if (id === 'text') return run(s.fail.text); if (s.rec) return;
+    const r = s.held.find(x => x.id === id); s.held = s.held.filter(x => x !== r); s.none = false; quiet(); s.rec = 'wait'; update(); dance(); await deliver(r); s.rec = null; update();
+  },
+  drop: id => { if (id === 'text') s.fail = s.retry = null; else { forget(s.held.find(x => x.id === id)); s.held = s.held.filter(x => x.id !== id); } update(); },
+  new: async () => { try { await post('/api/new'); s.away = null; go('main'); } catch (e) { toast(e.message); } },
+  run: i => run(s.saved[i]), tidy: () => { s.tidy = !s.tidy; update(); },
+  del: async i => { await keep(list => list.filter((_, n) => n !== +i)); (app.querySelectorAll('[data-act=del]')[Math.min(i, s.saved.length - 1)] ?? $('.back'))?.focus(); },
+  rise: async i => { await keep(list => list.with(i - 1, list[i]).with(+i, list[i - 1])); app.querySelector(`[data-act=${i > 1 ? 'rise' : 'del'}][data-i="${i - 1}"]`)?.focus(); },
+  pick: async id => { try { await post('/api/model', { id }); } catch (e) { toast(e.message); } load.model(); },
+  stopmodel: async () => { try { await post('/api/model/cancel'); } catch (e) { toast(e.message); } load.model(); },
+  bye: () => openSheet('bye'), shut: () => sheet.close(),
+  disconnect: async () => { try { await post('/api/disconnect'); } catch (e) { if (e.status !== 401) return openSheet('bye', e.message); } sheet?.close(); link.stop(); s.state = s.saved = null; native?.forget(); history.replaceState({ screen: 'main', depth: 0 }, '', '/'); show('scan'); },
+  clip: () => openSheet('clip'),
+  paste: async () => {
+    let text; try { text = await navigator.clipboard.readText(); } catch { return openSheet('byhand', "This phone didn't let Dive read what you copied. Paste it here yourself."); }
+    toMac(text);
+  },
+  copy: async () => {
+    let failed, got; const text = api('/api/clipboard', { wait: 30000 }).then(r => got = r.text, e => { failed = e; throw e; }); text.catch(() => {});
+    // iPhone only lets a page copy during the tap itself, so the promise goes in before the answer is here.
+    try { await navigator.clipboard.write([new ClipboardItem({ 'text/plain': text.then(t => new Blob([t], { type: 'text/plain' })) })]); }
+    catch { await text.catch(() => {}); return failed ? openSheet('clip', failed.message) : openSheet('take', "Got the text from your Mac. Tap Copy to put it on this phone's clipboard.", got); }
+    sheet?.close(); toast('Copied to this phone');
+  },
+  copynow: async () => { const { text } = sheet; try { await navigator.clipboard.writeText(text); sheet.close(); toast('Copied to this phone'); } catch { openSheet('clip', "This phone didn't let Dive copy. Allow the clipboard for this page in your browser's settings."); } },
+  zoom: () => { const l = s.live; l.zoom = !l.zoom; l.screen.zoom(l.zoom); update(); }, keys: () => keys(!s.live.keys), esc: () => s.live.screen.press('Esc'),
+  mon: id => { const l = s.live; l.mon = id === 'all' ? id : monitors().find(m => String(m.id) === id).id; if (l.zoom) l.screen.zoom(l.zoom = false); l.screen.setMonitors(s.state.monitors, l.mon); update(); },
+  lock: async () => { try { await post('/api/lock'); } catch (e) { toast(e.message); } },
+  again: () => { const l = s.live; if (!l.screen || s.state?.screen_sharing === false) return openLive(); l.kind = 'connecting'; update(); l.screen.connect(); },
+};
+async function answer(id, allow, b) {
+  const both = b.parentElement.querySelectorAll('button'); both.forEach(x => x.disabled = true);
+  try { await post('/api/approval', { id: s.state.approval?.id ?? id, allow }); if (String(s.state.approval?.id) === id) { s.state = { ...s.state, approval: null }; update(); $('.talk')?.focus({ preventScroll: true }); } }
+  catch (e) { both.forEach(x => x.disabled = false); toast(e.status === 409 ? 'That was already answered.' : e.message); if (e.status === 409) link.kick(); }
+}
+app.addEventListener('click', e => {
+  const b = e.target.closest('[data-act]'); if (b && !b.disabled) return handlers[b.dataset.act](b.dataset.i, b);
+  // Keyboards and screen readers click without a finger ever touching the button.
+  if (e.target.closest('.talk') && !(Date.now() - s.pointer < 700)) s.rec ? release(true) : press('lock');
+});
+app.addEventListener('submit', e => {
+  e.preventDefault(); const f = e.target, text = f.elements.text?.value.trim();
+  if (f.dataset.form === 'signin') { const { username, password } = f.elements; s.live.kind = 'connecting'; s.live.wrong = false; s.live.name = username.value.trim(); s.live.screen.signIn(s.live.name, password.value); return update(); }
+  if (f.dataset.form === 'paste') return toMac(f.elements.text.value); if (!text) return;
+  s.draft[f.dataset.form] = ''; f.reset(); document.activeElement.blur(); run(text);
+});
+app.addEventListener('input', e => { const kind = e.target.form?.dataset.form; if (kind in s.draft) s.draft[kind] = e.target.value; });
+app.addEventListener('change', e => {
+  const { set, name } = e.target.dataset, on = e.target.checked;
+  if (name !== undefined) { const v = e.target.value.trim(); if (!v) e.target.value = s.saved[name]; else keep(list => list.with(+name, v)); }
+  if (set === 'approvals' || set === 'finished') { const a = { ...notifying(), [set]: on }; native.setAlerts(a.approvals, a.finished); } else if (set) { setPref(set, on); if (set === 'aloud' && on) unlock(); }
+  if (set) update();
+});
+
+/* The phone around the page */
+function measure() {
+  const v = visualViewport, wide = innerWidth > innerHeight, field = document.activeElement?.matches?.('input:not([type=checkbox]),textarea');
+  measure.full = measure.wide === wide ? Math.max(measure.full, v.height) : v.height; measure.wide = wide;
+  const keyboard = field && v.scale < 1.05 && measure.full - v.height > 120, under = Math.max(0, innerHeight - v.height), set = (k, x) => x == null ? app.style.removeProperty(k) : app.style.setProperty(k, x + 'px');
+  set('--h', keyboard ? v.height : null); set('--top', keyboard ? v.offsetTop : null); set('--kb', keyboard ? under : null);
+  app.classList.toggle('kb', !!keyboard); app.classList.toggle('typing', !!keyboard && !document.activeElement.closest('.sheet,.livescr'));
+  app.classList.toggle('big', measure.probe.offsetHeight > 24);
+}
+visualViewport.addEventListener('resize', measure); visualViewport.addEventListener('scroll', measure); addEventListener('resize', measure);
+document.addEventListener('focusin', measure); document.addEventListener('focusout', () => setTimeout(measure, 60));
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { if (s.rec !== 'wait') cut('left'); rec.close(); quiet(); return; }
+  s.fresh = true; link.kick(); look(); if (s.live?.kind === 'lost') handlers.again();
+});
+addEventListener('pagehide', () => { if (s.rec !== 'wait') cut('left'); });
+addEventListener('online', () => link.kick()); addEventListener('offline', () => link.kick());
+addEventListener('beforeinstallprompt', e => { e.preventDefault(); s.prompt = e; });
+addEventListener('appinstalled', () => setPref('setup', true));
+window.diveAppChanged = () => update();
+
+(async function start() {
+  const code = location.hash.match(/^#pair=(.+)/)?.[1]; history.replaceState({ screen: 'main', depth: 0 }, '', '/');
+  measure.probe = document.createElement('div'); measure.probe.className = 'vh'; measure.probe.style.cssText = 'height:auto;font-size:1rem;line-height:1'; measure.probe.textContent = 'A'; measure.probe.ariaHidden = 'true';
+  line = document.createElement('div'); line.className = 'vh'; line.role = 'status'; document.body.append(line, measure.probe); measure(); new ResizeObserver(measure).observe(measure.probe);
+  build(screens.loading(), CLASS.loading); paint(); navigator.serviceWorker?.register('/sw.js').catch(() => { /* a certificate made by the Mac itself is not enough for this */ });
+  s.fresh = true; s.held = await left();
+  let waiting; try { waiting = JSON.parse(sessionStorage.getItem('dive.pair')); } catch { /* none */ }
+  if (code) {
+    s.code = decodeURIComponent(code); let known = false; try { await api('/api/phone', { wait: 8000 }); known = true; } catch { /* not paired, or not reachable: pairing says which */ }
+    return known ? paired() : pair();
+  }
+  if (waiting) { s.pair = waiting; return waitForMac(); }
+  link.start(); setTimeout(() => { if (s.screen === 'loading') { s.off = true; enter(); } }, 6000);
+})();
