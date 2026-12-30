@@ -80,7 +80,7 @@ impl Mac {
         std::fs::write(dir.join("served"), served(HOST, port).to_string()).unwrap();
         let program = dir.join("tailscale");
         std::fs::write(&program, "#!/bin/sh\n[ \"$TAILSCALE_BE_CLI\" = true ] || exit 1\ncd \"$(dirname \"$0\")\"\ncase \"$*\" in\n'status --json') cat status;;\n\
-            'serve status --json') cat serve;;\n*) echo \"$*\" >> calls; [ -f broken ] && exit 1; cp served serve;;\nesac\n").unwrap();
+            'serve status --json') cat serve;;\n*' off') echo \"$*\" >> calls; echo '{}' > serve;;\n*) echo \"$*\" >> calls; [ -f broken ] && exit 1; cp served serve;;\nesac\n").unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
         let config = AppConfig { phone_page: true, phone_mode: mode, phone_wifi_network: Some("home".into()), ..Default::default() };
         let mut mac = Self {
@@ -653,6 +653,36 @@ async fn wifi_uses_its_own_certificate_on_the_agreed_network_only() {
     assert!(status.code.unwrap().url.starts_with(&format!("https://{HOST}/#pair=")));
     assert!(TcpStream::connect(&host).await.is_err(), "one mode at a time");
     assert_eq!(mac.call("GET", "/api/phone", &cookie, b"").await.json()["pin"], Value::Null);
+}
+
+#[tokio::test]
+async fn phones_never_reach_another_program_on_dives_port() {
+    let mut mac = Mac::new(PhoneMode::Tailscale);
+    mac.code().await;
+    let added = format!("serve --bg --https=8443 http://127.0.0.1:{}\n", mac.port);
+    let removed = "serve --https=8443 off\n";
+    mac.config.write().phone_page = false;
+    for _ in 0..50 {
+        if mac.calls() != added { break; }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(mac.calls(), format!("{added}{removed}"));
+
+    let taken = TcpListener::bind(("127.0.0.1", mac.port)).await.unwrap();
+    mac.config.write().phone_page = true;
+    mac.until(|s| matches!(s.problem, Some(Problem::Failed(_)))).await;
+    assert_eq!(mac.calls(), format!("{added}{removed}"), "nothing is shared while the port is taken");
+
+    // An entry left from a crash, with the port taken meanwhile.
+    std::fs::write(mac.dir.join("serve"), served(HOST, mac.port).to_string()).unwrap();
+    mac._task = JoinSet::new();
+    mac.access.offline(None);
+    mac.start(SocketAddr::from(([127, 0, 0, 1], 1)));
+    mac.until(|s| matches!(s.problem, Some(Problem::Failed(_)))).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(mac.calls(), format!("{added}{removed}{removed}"));
+    drop(taken);
+    mac.code().await;
 }
 
 #[tokio::test]

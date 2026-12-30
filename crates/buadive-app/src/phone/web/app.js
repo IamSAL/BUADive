@@ -502,7 +502,7 @@ const handlers = {
   disconnect: async () => { try { await post('/api/disconnect'); } catch (e) { if (e.status !== 401) return openSheet('bye', e.message); } sheet?.close(); link.stop(); s.state = s.saved = null; native?.forget(); history.replaceState({ screen: 'main', depth: 0 }, '', '/'); show('scan'); },
   clip: () => openSheet('clip'),
   paste: async () => {
-    let text; try { text = await navigator.clipboard.readText(); } catch { return openSheet('byhand', "This phone didn't let Dive read what you copied. Paste it here yourself."); }
+    let text; try { text = native?.clipboard ? native.clipboard() : await navigator.clipboard.readText(); } catch { return openSheet('byhand', "This phone didn't let Dive read what you copied. Paste it here yourself."); }
     return toMac(text);
   },
   copy: async () => {

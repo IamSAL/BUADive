@@ -9,7 +9,7 @@ One web interface, served by the Mac app and shown by a phone browser, a home sc
 | Tailscale (default) | `127.0.0.1:8788`, published by `tailscale serve --bg --https=8443` | Tailscale's certificate | Requests whose `Tailscale-User-Login` is this Mac's own login |
 | Same Wi-Fi | port 8789 on the Mac's address in that network, only while `phone_mode` is `wifi` and the Mac is on the network the user agreed to | Dive's own certificate | Anyone on the network, so everything except pairing needs a paired phone |
 
-Exactly one mode is active. Nothing listens while `phone_page` is off.
+Exactly one mode is active. Dive removes its own `tailscale serve` entry when Tailscale mode is switched off or another program holds the port. Nothing listens while `phone_page` is off.
 
 ## Who may do what
 
@@ -73,4 +73,4 @@ Thread { id: string|null, turns: [{id, you, dive: string|null, ok: bool|null, at
 
 ## Bridge offered by the Android app
 
-`window.DiveApp`, absent elsewhere: `version()`, `notifications()` → `"on"|"off"|"blocked"`, `askNotifications()`, `background()` → bool, `askBackground()`, `openSettings()`, `setAlerts(approvals: bool, finished: bool)`, `alerts()` → JSON `{"approvals","finished"}`, `keepAwake(on: bool)`, `scan()`, `forget()`, and three that replace browser features a WebView lacks: `clipboard()` → the phone's copied text, `speak(text)`, `stopSpeaking()`. After any permission question the app calls `window.diveAppChanged?.()`.
+`window.DiveApp`, absent elsewhere: `version()`, `notifications()` → `"on"|"off"|"blocked"`, `askNotifications()`, `background()` → bool, `askBackground()`, `openSettings()`, `setAlerts(approvals: bool, finished: bool)`, `alerts()` → JSON `{"approvals","finished"}`, `keepAwake(on: bool)`, `scan()`, `forget()`, and three that replace browser features a WebView lacks: `clipboard()` → the phone's copied text, `speak(text)`, `stopSpeaking()`. When `speak` ends, the app calls `window.diveSpoken?.(problem)` with `null` or a sentence that says why it can't. After any permission question the app calls `window.diveAppChanged?.()`.

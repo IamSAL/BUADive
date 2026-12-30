@@ -123,6 +123,7 @@ async fn supervise<A: App>(app: A, config: Arc<RwLock<AppConfig>>, access: Arc<A
             () = changed(&config, &wanted) => {
                 stop(&mut listening).await;
                 access.offline(None);
+                if wanted == Wanted::Tailscale { net::withdraw(&machine).await; }
                 continue;
             }
         };
@@ -139,6 +140,7 @@ async fn supervise<A: App>(app: A, config: Arc<RwLock<AppConfig>>, access: Arc<A
                 }
                 Err(e) => {
                     tracing::warn!("The phone page can't start: {e:#}");
+                    if matches!(route.via, Via::Tailscale(_)) { net::withdraw(&machine).await; }
                     access.offline(Some(setup::Problem::Failed(format!("Dive can't listen for phones: {e:#}"))));
                 }
             },
@@ -158,6 +160,7 @@ async fn supervise<A: App>(app: A, config: Arc<RwLock<AppConfig>>, access: Arc<A
             () = changed(&config, &wanted) => {
                 stop(&mut listening).await;
                 access.offline(None);
+                if wanted == Wanted::Tailscale { net::withdraw(&machine).await; }
             }
         }
     }

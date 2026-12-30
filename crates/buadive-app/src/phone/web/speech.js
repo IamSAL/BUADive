@@ -17,6 +17,8 @@ async function voices() {
 /** Resolves to null once it has finished or was stopped, or to a sentence that says why it can't. */
 export async function speak(text) {
   hush(); const mine = turn, code = language(text), name = new Intl.DisplayNames(['en'], { type: 'language' }).of(code);
+  // A WebView has no speechSynthesis, so the Android app reads.
+  if (window.DiveApp?.speak) return new Promise(done => { window.diveSpoken = problem => done(mine === turn ? problem || null : null); window.DiveApp.speak(text); });
   if (!window.speechSynthesis) return "This browser can't read aloud.";
   const fits = (await voices()).filter(v => v.localService && v.lang.slice(0, 2).toLowerCase() === code && !/^[a-z]/i.test(v.lang[2] ?? ''));
   if (mine !== turn) return null;
@@ -33,6 +35,6 @@ export async function speak(text) {
   }
   return null;
 }
-export function hush() { turn++; window.speechSynthesis?.cancel(); }
+export function hush() { turn++; window.diveSpoken?.(null); window.DiveApp?.stopSpeaking?.(); window.speechSynthesis?.cancel(); }
 /** iPhone only speaks by itself after it has spoken once from a tap. */
 export function unlock() { if (window.speechSynthesis) speechSynthesis.speak(new SpeechSynthesisUtterance('')); }

@@ -149,6 +149,10 @@ async fn publish(machine: &Machine, program: &Path, host: &str) -> Result<(), Pr
     if let Some((at, problem)) = &*machine.published.lock() && at.elapsed() < PUBLISH_AGAIN {
         return Err(problem.clone());
     }
+    // Whoever holds the port would get every phone's requests, cookie included.
+    if std::net::TcpListener::bind(("127.0.0.1", machine.tailscale_port)).is_err() {
+        return Err(Problem::Failed(format!("Another app uses port {} on this Mac. Quit it, then try again.", machine.tailscale_port)));
+    }
     let port = format!("--https={PUBLIC_PORT}");
     let result = run(program, &["serve", "--bg", &port, &target], Duration::from_secs(15)).await.map_err(|e| {
         tracing::warn!("tailscale serve failed: {e:#}");
@@ -156,6 +160,23 @@ async fn publish(machine: &Machine, program: &Path, host: &str) -> Result<(), Pr
     });
     *machine.published.lock() = result.as_ref().err().map(|problem| (Instant::now(), problem.clone()));
     result.map(drop)
+}
+
+/// Takes Dive's own entry away again, so phones never reach something else on its port.
+pub(super) async fn withdraw(machine: &Machine) {
+    let Some(program) = machine.tailscale.iter().find(|p| p.is_file()) else { return };
+    let target = format!("http://127.0.0.1:{}", machine.tailscale_port);
+    let suffix = format!(":{PUBLIC_PORT}");
+    let Ok(serve) = read(program, &["serve", "status", "--json"]).await else { return };
+    let ours = serve["Web"].as_object().is_some_and(|web| {
+        let mut entries = web.iter().filter(|(name, _)| name.ends_with(&suffix)).peekable();
+        entries.peek().is_some() && entries.all(|(_, entry)| {
+            entry["Handlers"].as_object().is_some_and(|h| h.len() == 1) && entry["Handlers"]["/"]["Proxy"] == target
+        })
+    });
+    if ours && let Err(e) = run(program, &["serve", &format!("--https={PUBLIC_PORT}"), "off"], Duration::from_secs(15)).await {
+        tracing::warn!("Tailscale still shares Dive's port: {e:#}");
+    }
 }
 
 async fn read(program: &Path, args: &[&str]) -> Result<Value> {
