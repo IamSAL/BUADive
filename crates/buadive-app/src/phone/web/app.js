@@ -77,7 +77,7 @@ const screens = {
   settings: () => head('Settings') + slot('list'),
   model: () => head('Speech model') + slot('list'),
   notif: () => head('Notifications') + slot('list'),
-  live: () => slot('head') + `<div class="view"><div class="vnc"></div>${slot('over')}</div>` + slot('form') + slot('last') + dock(),
+  live: () => slot('head') + `<div class="view">${slot('over')}${slot('note')}</div>` + slot('form') + slot('last') + dock(),
 };
 const CLASS = { loading: 'scr home2', main: 'scr home2', live: 'scr livescr' };
 const DEPTH = { mic: 1, recent: 1, saved: 1, settings: 1, live: 1, thread: 2, model: 2, notif: 2, apk: 2 };
@@ -172,7 +172,7 @@ const views = {
     const over = (title, text, act) => `<div class="state" role="status"><b>${title}</b><span>${text}</span>${btn('again', 'wb', act)}</div>`;
     part('over', l.kind === 'connecting' ? '<div class="state" role="status"><i class="spin l"></i><b>Connecting to your Mac</b></div>' : l.kind === 'lost' ? over('The live screen stopped', 'The connection dropped. You can still talk to Dive below.', 'Reconnect')
       : l.kind === 'broken' ? over("The live screen didn't open", 'It could not be loaded from your Mac.', 'Try again') : l.kind === 'sharing-off' ? over('Screen Sharing is off', 'On your Mac, open System Settings, General, Sharing and turn on Screen Sharing.', 'Try again') : l.label ? `<div class="sent" role="status">${esc(l.label)}</div>` : '');
-    $('.view').hidden = form;
+    $('.view').hidden = form; part('note', notice() ? `<div class="sent now" role="status">${esc(notice())}</div>` : '');
     part('form', form ? `<form class="form" data-form="signin"><p>Sign in with the name and password you use on your Mac.</p><label>Name<input name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required value="${esc(l.name)}"></label><label>Password<input name="password" type="password" autocomplete="current-password" required ${l.wrong ? 'aria-invalid="true" aria-describedby="bad"' : ''}></label>${l.wrong ? '<p class="bad" id="bad" role="alert">That name or password isn\'t right. Use the ones you unlock your Mac with.</p>' : ''}<button class="wb">Connect</button><small>Dive doesn't save your password.</small></form>` : '');
     part('last', form || l.keys ? '' : `<div class="last"><span>${esc(lastLine())}</span></div>`);
     $('.dock').hidden = form || !!l.keys; sides();
@@ -183,11 +183,14 @@ const skeleton = () => `<div class="list" aria-busy="true">${[60, 45, 70].map(w 
 const problem = (text, i) => `<div class="guide" role="alert"><h2 tabindex="-1">Couldn't load this</h2><p style="margin-bottom:20px">${esc(text)}</p>${btn('load', 'wb', 'Try again', i)}</div>`;
 const notifying = () => { try { return { approvals: true, finished: true, ...JSON.parse(native.alerts()) }; } catch { return { approvals: true, finished: true }; } };
 const monitors = () => [...(s.state?.monitors ?? [])].sort((a, b) => b.main - a.main);
-function lastLine() {
+function notice() {
   if (s.held.some(r => r.state === 'cut')) return 'Recording was interrupted. Go back to send or discard it.';
   if (s.held.length || s.fail) return "Couldn't send that. Go back to try again.";
   if (s.none) return "Didn't catch that. Try again, a little closer to the phone.";
-  if (s.state?.approval) return 'Dive needs your approval. Go back to answer.';
+  return s.state?.approval ? 'Dive needs your approval. Go back to answer.' : '';
+}
+function lastLine() {
+  if (notice()) return notice();
   if (s.state?.locked) return 'Mac locked. Tap Keys to type your password.';
   const t = shown().at(-1); return t?.dive ?? ((s.state?.running && s.state.detail) || t?.you || '');
 }
@@ -311,7 +314,7 @@ async function read(t) {
 /* What the Mac says */
 const link = new Link(take, why => { const was = s.off; s.off = true; s.why = why; if (s.screen === 'loading') enter(); else if (!was || s.screen === 'main') update(); });
 function take(state) {
-  const old = s.state, first = !old; s.state = state; s.off = false;
+  const old = s.state, first = !old, back = s.off; s.state = state; s.off = false;
   if (newer(state.version)) return;
   const t = last(); if (s.sent && t?.id !== s.sent.after) s.sent = null;
   if (s.fresh && !document.hidden) { s.fresh = false; s.away = awaySince(remembered('seen', null)); }
@@ -322,6 +325,7 @@ function take(state) {
   if (s.screen === 'recent' && old && JSON.stringify([old.running, old.thread.id, old.thread.turns.length]) !== JSON.stringify([state.running, state.thread.id, state.thread.turns.length])) load.recent();
   if (s.live?.screen && JSON.stringify(state.monitors) !== JSON.stringify(old?.monitors)) { if (!monitors().some(m => m.id === s.live.mon) && s.live.mon !== 'all') s.live.mon = monitors()[0]?.id ?? 'all'; s.live.screen.setMonitors(state.monitors, s.live.mon); }
   if (s.screen === 'model' && old && JSON.stringify([old.speech.id, old.speech.download?.id]) !== JSON.stringify([state.speech.id, state.speech.download?.id])) load.model();
+  if (back && s.live?.screen && ['live', 'lost'].includes(s.live.kind)) handlers.again();
   if (s.screen === 'loading') enter(); else update();
   if (first && !s.saved) api('/api/saved').then(got => { s.saved ??= got.items; update(); }, () => {});
 }
@@ -415,12 +419,13 @@ onrefused(reason => { if (BARRED.has(s.screen) && s.screen !== 'loading') return
 
 /* The live screen */
 async function openLive() {
-  const l = s.live = { kind: 'connecting', mon: monitors()[0]?.id ?? 'all' }; update();
+  s.live?.screen?.close(); const l = s.live = { kind: 'connecting', mon: monitors()[0]?.id ?? 'all' }; update();
   if (s.state?.screen_sharing === false) { l.kind = 'sharing-off'; return update(); }
   try {
     const { LiveScreen } = await import('/assets/live.js'); if (s.live !== l) return;
-    l.screen = new LiveScreen($('.vnc'), {
+    l.screen = new LiveScreen($('.view'), {
       onstatus: ({ kind, wrong }) => { if (s.live !== l) return; const was = l.kind; l.kind = kind; l.wrong = !!wrong; if (kind !== 'live') { if (l.keys) keys(false); l.zoom = false; } update(); if (kind === 'signin' && was !== 'signin') $(wrong ? '.form [type=password]' : '.form input')?.focus(); },
+      onzoom: on => { if (s.live === l) { l.zoom = on; update(); } },
       onsent: label => { if (s.live !== l) return; clearTimeout(l.fading); l.label = label; update(); l.fading = setTimeout(() => { l.label = ''; if (s.live === l) update(); }, 1500); },
     });
     l.screen.setSwap(prefs.swap); l.screen.setMonitors(s.state?.monitors ?? [], l.mon); l.screen.connect();
@@ -513,9 +518,9 @@ const handlers = {
     sheet?.close(); toast('Copied to this phone');
   },
   copynow: async () => { const { text } = sheet; try { await navigator.clipboard.writeText(text); sheet.close(); toast('Copied to this phone'); } catch { openSheet('clip', "This phone didn't let Dive copy. Allow the clipboard for this page in your browser's settings."); } },
-  zoom: () => { const l = s.live; l.zoom = !l.zoom; l.screen.zoom(l.zoom); update(); }, keys: () => keys(!s.live.keys), esc: () => s.live.screen.press('Esc'),
-  mon: id => { const l = s.live; l.mon = id === 'all' ? id : monitors().find(m => String(m.id) === id).id; if (l.zoom) l.screen.zoom(l.zoom = false); l.screen.setMonitors(s.state.monitors, l.mon); update(); },
-  lock: async () => { try { await post('/api/lock'); } catch (e) { toast(e.message); } },
+  zoom: () => s.live.screen.zoom(!s.live.zoom), keys: () => keys(!s.live.keys), esc: () => s.live.screen.press('Esc'),
+  mon: id => { const l = s.live; l.mon = id === 'all' ? id : monitors().find(m => String(m.id) === id).id; if (l.zoom) l.screen.zoom(false); l.screen.setMonitors(s.state.monitors, l.mon); update(); },
+  lock: async () => { try { await post('/api/lock'); if (s.live?.zoom) s.live.screen.zoom(false); } catch (e) { toast(e.message); } },
   again: () => { const l = s.live; if (!l.screen || s.state?.screen_sharing === false) return openLive(); l.kind = 'connecting'; update(); l.screen.connect(); },
 };
 async function answer(id, allow, b) {

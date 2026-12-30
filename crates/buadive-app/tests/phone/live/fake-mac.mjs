@@ -69,6 +69,9 @@ class Pipe {
 
 export class FakeMac {
   events = [];
+  pipes = [];
+  /// Set to answer every further request for the picture, as a Mac with something moving does.
+  frame = null;
   mode = 'on'; // 'on', 'off' (Screen Sharing is off) or 'reason' (refuses with a reason and closes)
   user = 'someone';
   password = 'pæss wørd';
@@ -79,16 +82,22 @@ export class FakeMac {
 
   async start(port) {
     this.http = createServer((req, res) => this.file(req, res));
-    this.http.on('upgrade', (req, socket) => {
-      const accept = createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
-      socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
-      const pipe = this.pipe = new Pipe(socket);
-      if (this.mode === 'off') return pipe.close(4001);
-      this.serve(pipe).catch(e => { if (e.message !== 'closed') throw e; });
-    });
+    this.http.on('upgrade', (req, socket) => this.upgrade(req, socket));
     await new Promise(ready => this.http.listen(port, '127.0.0.1', ready));
     this.url = `http://127.0.0.1:${port}/`;
   }
+
+  upgrade(req, socket) {
+    const accept = createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    const pipe = this.pipe = new Pipe(socket);
+    this.pipes.push(pipe);
+    if (this.mode === 'off') return pipe.close(4001);
+    this.serve(pipe).catch(e => { if (e.message !== 'closed') throw e; });
+  }
+
+  /// How many phones are connected right now.
+  watching() { return this.pipes.filter(p => !p.ended).length; }
 
   stop() { this.pipe?.socket.destroy(); this.http.closeAllConnections(); this.http.close(); }
 
@@ -130,7 +139,7 @@ export class FakeMac {
       const [message] = await pipe.take(1);
       if (message === 0) await pipe.take(19);
       else if (message === 2) await pipe.take(4 * (await pipe.take(3)).readUInt16BE(1));
-      else if (message === 3) { await pipe.take(9); if (first) this.paint(); first = false; }
+      else if (message === 3) { await pipe.take(9); if (first) this.paint(); else this.frame?.(pipe); first = false; }
       else if (message === 4) { const b = await pipe.take(7); this.events.push([b[0] ? 'down' : 'up', b.readUInt32BE(3)]); }
       else if (message === 5) { const b = await pipe.take(5); this.events.push(['mouse', b[0], b.readUInt16BE(1), b.readUInt16BE(3)]); }
       else throw new Error('unexpected message ' + message);
