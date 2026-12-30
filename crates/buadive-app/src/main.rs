@@ -480,6 +480,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let mut events = hub.subscribe();
     let runner = harness.clone();
     let settings = Arc::clone(&cfg);
+    let stopped = hub.clone();
     let new_session_signal = Arc::new(AtomicBool::new(false));
     let new_session_bg = Arc::clone(&new_session_signal);
     rt.spawn(async move {
@@ -501,7 +502,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 _ => continue,
             };
-            if runner.status().running { continue; }
+            if runner.status().running || stopped.stopped_since(&ev) { continue; }
             if new_session_bg.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 active_session = None;
             }
