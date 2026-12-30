@@ -34,7 +34,7 @@ Wrong codes are rate limited with 429. Codes and tokens come from the system's r
 | Request | Body | Answer |
 |---|---|---|
 | `GET /api/state` | | `State` |
-| `GET /api/screen.jpg` | | JPEG, or 503 with a reason |
+| `GET /api/screen.jpg?max=…` | | JPEG, or 503 with a reason. `max` is the longest side in pixels, as today without it and never more than the display has. The Mac takes a picture only when asked, so a phone that hides the screen costs nothing |
 | `POST /api/text` | `{"id","text"}` | `{"state":"running"\|"waiting"}`, 423 while the Mac is locked, 413 over 64 KB, 429 with 50 messages waiting |
 | `POST /api/voice?id=…` | 16 kHz mono i16 little-endian PCM, at most two minutes | `202 {"state":"hearing"}` as soon as the sound has arrived, 423, 429 |
 | `POST /api/queue` | `{"id","do":"now"\|"remove"}` | `{}`, 409 when it is no longer waiting |
@@ -65,7 +65,8 @@ State {
   running: bool, activity: "Ready"|"Starting"|"Reading"|"Thinking"|"Acting"|"Watching"|"Verifying"|"Waiting",
   detail: string|null, locked: bool, thread: Thread,
   queue: [{id, you: string|null, state: "hearing"|"waiting"|"failed", reason: "silence"|"stopped"|string|null}],  // oldest first
-  control: bool,                           // this phone has signed in to the Mac once approval: {id, action, target, detail}|null,
+  control: bool,                           // this phone has signed in to the Mac once
+  approval: {id, action, target, detail}|null,
   speech: {id, label, claude: bool, download: {id, percent}|null, error: {id, message}|null},
   monitors: [{id, main, x, y, w, h}],      // points, same space as the live screen
   screen_sharing: bool, android_app: bool, version: string
@@ -77,7 +78,7 @@ Thread { id: string|null, turns: [{id, you, dive: string|null, ok: bool|null, at
 
 - `/api/events`: the server sends `State` as JSON on connect and whenever it changes, at most four times a second, and `{"ping":n}` every 20 seconds. The phone sends nothing.
 - `/api/vnc`: binary frames, bytes to and from this Mac's Screen Sharing on `127.0.0.1:5900`; closes with 4001 when Screen Sharing is off. Used to sign in the first time and while the Mac is locked. noVNC signs in with the Mac's own name and password, which Dive neither keeps nor logs. Dive only watches the reply: when Screen Sharing accepts the sign-in, the phone is remembered as allowed to control (`control` in `phones.json`, cleared when the phone is removed).
-- `/api/control`: Dive's own fast picture and input, for a phone with `control`. Closes with 4003 without it, 4004 while the Mac is locked, 4005 without Screen Recording permission, 4006 without Accessibility permission.
+- `/api/control`: Dive's own fast picture and input, for a phone with `control`. Closes with 4003 without it, 4004 while the Mac is locked, 4005 without Screen Recording permission or when someone stopped the recording from the menu bar, 4006 without Accessibility permission, 4002 when a newer session of the same phone took over, and 1011 when the screen could not be captured.
 
 ### `/api/control`
 
@@ -91,9 +92,20 @@ From the phone, JSON:
 
 - `{"t":"show","monitor":id|"all","max":pixels}` first, and to change monitor. `max` is the longest side worth sending. `{"t":"key frame"}` after a decoder error. `{"t":"rest"}` and `{"t":"go"}` while hidden.
 - `{"t":"ack","n":number}` for each shown picture. The Mac keeps few pictures on the way, drops old ones instead of queueing, and lowers the bitrate when acks fall behind.
-- `{"t":"move","x","y"}`, `{"t":"down"|"up","b":"left"|"right","x","y","clicks":1|2|3}`, `{"t":"scroll","dx","dy"}` in points. A move with a button down drags.
+- `{"t":"move","x","y"}`, `{"t":"down"|"up","b":"left"|"right","x","y","clicks":1|2|3}`, `{"t":"scroll","dx","dy"}` in points; positive moves the content right and down, as under a finger. A move with a button down drags.
 - `{"t":"key","k":name,"down":bool}` with the names on the key rows (`"⌘"`, `"⌥"`, `"⌃"`, `"⇧"`, `"Esc"`, `"Tab"`, `"Space"`, `"Return"`, `"←"`, `"F5"`, …) or one character for its key on a US layout; `{"t":"text","s"}` types any text.
 - Everything held is let go when the socket closes, rests, or is silent for five seconds.
+
+- `/api/live`: a phone's hands-free talk while it goes on, described below. Closes with 4004 while the Mac is locked.
+
+### `/api/live`
+
+Live talk is cut into sentences, and each one becomes an ordinary voice message with its own `id`: it goes through the same queue, waits its turn, and Stop, Remove and failures work the same. The phone keeps every sentence until the Mac has it, so losing this socket loses nothing: the phone then finds the pauses itself and sends each sentence with `POST /api/voice`.
+
+- From the phone, binary: `u32` big-endian number of the first sample since the socket opened, then 16 kHz mono i16 little-endian PCM, about ten times a second.
+- From the phone, JSON: `{"t":"take","id","from","to"}` makes the samples from `from` up to `to` a voice message. It is answered with `{"t":"taken","id"}`, or `{"t":"refused","id","status","error"}` as `POST /api/voice` would. `id` works across both ways of sending, so a retry is safe. Messages the phone still had to send from before go first.
+- From the Mac, JSON: `{"t":"pause","at":sample}` when a sentence seems finished, `{"t":"words","from":sample,"text"}` with what was understood since `from`, replacing earlier words for it. Words are a preview: they give way to real messages and to the Mac's own microphone, may come late or not at all, and are never run.
+- The Mac keeps at most the last two minutes of sound, forgets what was taken, and stores nothing.
 
 ## Bridge offered by the Android app
 
