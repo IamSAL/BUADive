@@ -465,8 +465,17 @@ fn run_with_config(
                         st.last_error = Some(format!("Mic error: {e:#}"));
                     }
                     // If user did not mute, retry cleanly after a short backoff (e.g. USB mic reconnect)
-                    if listening_flag.load(Ordering::SeqCst) {
-                        std::thread::sleep(Duration::from_secs(2));
+                    // and keep answering, because a Mac without a microphone stays here.
+                    let retry = Instant::now() + Duration::from_secs(2);
+                    while listening_flag.load(Ordering::SeqCst) {
+                        match cmd_rx.recv_timeout(retry.saturating_duration_since(Instant::now())) {
+                            Ok(VoiceCmd::Transcribe(samples, reply)) => { let _ = reply.send(stt.transcribe(&samples)); }
+                            Ok(VoiceCmd::Reload(cfg)) => return Some(cfg),
+                            Ok(VoiceCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                            Ok(VoiceCmd::SetDevice(dev)) => { selected_device = dev; break; }
+                            Ok(VoiceCmd::StartListening | VoiceCmd::StopListening) => {}
+                            Err(mpsc::RecvTimeoutError::Timeout) => break,
+                        }
                     }
                 }
             }
@@ -1080,7 +1089,8 @@ fn run_continuous_listening(
     Ok(exit_reason)
 }
 
-fn is_cancel_command(text: &str) -> bool {
+/// Words that only mean Stop.
+pub fn is_cancel_command(text: &str) -> bool {
     let clean: String = text
         .chars()
         .filter(|c| c.is_alphanumeric() || c.is_whitespace())

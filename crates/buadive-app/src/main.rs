@@ -474,52 +474,15 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         }
     });
 
-    // One receiver owns both dispatch and steering. Always stay in ONE single continuous session
-    // across mute/unmute, Stop/Cancel, >90s idle gaps, or model switches so context is NEVER lost
-    // and Recent never splits one session into multiple chats (unless user clicks "New").
-    let mut events = hub.subscribe();
-    let runner = harness.clone();
-    let settings = Arc::clone(&cfg);
-    let stopped = hub.clone();
     let new_session_signal = Arc::new(AtomicBool::new(false));
-    let new_session_bg = Arc::clone(&new_session_signal);
-    rt.spawn(async move {
-        let mut active_session: Option<buadive_agent::AgentRunOutcome> = None;
-        loop {
-            let ev = match events.recv().await {
-                Ok(ev) if ev.signal == SteerSignal::PrepareSession => {
-                    if !runner.status().running {
-                        let prep_runner = runner.clone();
-                        let prep_cfg = settings.read().clone();
-                        tokio::spawn(async move {
-                            prep_runner.prepare_for_activation(&prep_cfg).await;
-                        });
-                    }
-                    continue;
-                }
-                Ok(ev) if ev.signal == SteerSignal::UtteranceEnd || !ev.text_changed => continue,
-                Ok(ev) if ev.is_user_intent() => ev,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                _ => continue,
-            };
-            if runner.status().running || stopped.stopped_since(&ev) { continue; }
-            if new_session_bg.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                active_session = None;
-            }
-            notch::wake();
-            let config = settings.read().clone();
-            match runner.run_with_events(ev, config, None, active_session.as_ref(), &mut events).await {
-                Ok(outcome) => {
-                    active_session = Some(outcome);
-                    notch::wake();
-                }
-                Err(e) => {
-                    runner.set_status_text(format!("Error: {e:#}"));
-                    notch::wake();
-                }
-            }
-        }
-    });
+    let phone = phone::Phone {
+        harness: harness.clone(),
+        voice: voice.clone(),
+        hub: hub.clone(),
+        config: Arc::clone(&cfg),
+        new_session: Arc::clone(&new_session_signal),
+    };
+    rt.spawn(start_tasks(phone.clone(), hub.subscribe(), None));
 
     let open_companion = Arc::new(AtomicBool::new(false));
     let quit = Arc::new(AtomicBool::new(false));
@@ -531,13 +494,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         open_companion: Arc::clone(&open_companion),
         quit: Arc::clone(&quit),
     });
-    rt.spawn(phone::run(phone::Phone {
-        harness: harness.clone(),
-        voice: voice.clone(),
-        hub: hub.clone(),
-        config: Arc::clone(&cfg),
-        new_session: Arc::clone(&new_session_signal),
-    }));
+    rt.spawn(phone::run(phone));
     reachable::apply(&cfg.read());
     app_control::spawn(&rt, &hub, voice.clone(), Arc::clone(&cfg), Arc::clone(&open_companion));
     notch::spawn_dynamic_notch(notch_shared)?;
@@ -567,6 +524,55 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     // Already reported. A failed exit would make macOS reopen the app the user just quit.
     if let Err(e) = updates::finish() { package::report_error(&e); }
     Ok(())
+}
+
+/// One receiver owns both dispatch and steering. Always stay in ONE single continuous session
+/// across mute/unmute, Stop/Cancel, >90s idle gaps, or model switches so context is NEVER lost
+/// and Recent never splits one session into multiple chats (unless user clicks "New").
+/// Messages from phones are asked for only here, so one never meets the task before it.
+async fn start_tasks(phone: phone::Phone, mut events: tokio::sync::broadcast::Receiver<SteerEvent>, window: Option<isize>) {
+    let runner = &phone.harness;
+    let mut active_session: Option<buadive_agent::AgentRunOutcome> = None;
+    loop {
+        let next = tokio::select! {
+            // What is said at the Mac goes first.
+            biased;
+            ev = events.recv() => ev,
+            ev = phone.next_message() => Ok(ev),
+        };
+        let ev = match next {
+            Ok(ev) if ev.signal == SteerSignal::PrepareSession => {
+                if !runner.status().running {
+                    let prep_runner = runner.clone();
+                    let prep_cfg = phone.config.read().clone();
+                    tokio::spawn(async move {
+                        prep_runner.prepare_for_activation(&prep_cfg).await;
+                    });
+                }
+                continue;
+            }
+            Ok(ev) if ev.signal == SteerSignal::UtteranceEnd || !ev.text_changed => continue,
+            Ok(ev) if ev.is_user_intent() => ev,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            _ => continue,
+        };
+        if runner.status().running || phone.hub.stopped_since(&ev) { continue; }
+        if phone.new_session.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            active_session = None;
+        }
+        notch::wake();
+        let config = phone.config.read().clone();
+        match runner.run_with_events(ev, config, window, active_session.as_ref(), &mut events).await {
+            Ok(outcome) => {
+                active_session = Some(outcome);
+                notch::wake();
+            }
+            Err(e) => {
+                runner.set_status_text(format!("Error: {e:#}"));
+                notch::wake();
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
