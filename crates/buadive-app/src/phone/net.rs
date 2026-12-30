@@ -159,7 +159,13 @@ async fn publish(machine: &Machine, program: &Path, host: &str) -> Result<(), Pr
 }
 
 async fn read(program: &Path, args: &[&str]) -> Result<Value> {
-    Ok(serde_json::from_slice(&run(program, args, Duration::from_secs(8)).await?)?)
+    let limit = Duration::from_secs(8);
+    // Without an answer every phone is disconnected, so a busy Mac gets a second try.
+    let answer = match run(program, args, limit).await {
+        Err(_) => run(program, args, limit).await?,
+        Ok(answer) => answer,
+    };
+    Ok(serde_json::from_slice(&answer)?)
 }
 
 async fn run(program: &Path, args: &[&str], limit: Duration) -> Result<Vec<u8>> {

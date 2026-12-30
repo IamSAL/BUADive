@@ -383,6 +383,25 @@ async fn phones_get_in_soon_after_tailscale_comes_back() {
 }
 
 #[tokio::test]
+async fn one_slow_answer_from_tailscale_disconnects_nobody() {
+    let mac = Mac::new(PhoneMode::Tailscale);
+    let cookie = mac.pair("First").await;
+    let mut events = mac.socket("/api/events", &cookie).await;
+    assert!(events.next().await.unwrap().unwrap().is_text());
+    let asked = mac.ask(&mac.code().await, "Second").await.json();
+    let (program, slow) = (mac.dir.join("tailscale"), mac.dir.join("slow"));
+    let script = std::fs::read_to_string(&program).unwrap();
+    std::fs::write(&slow, "").unwrap();
+    std::fs::write(&program, script.replace("case ", "[ -f slow ] && rm slow && exec sleep 9\ncase ")).unwrap();
+    while slow.exists() {
+        mac.access.status();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(timeout(Duration::from_secs(10), events.next()).await.is_err(), "the page stays connected");
+    assert_eq!(mac.access.status().asking.unwrap().id, asked["id"].as_str().unwrap());
+}
+
+#[tokio::test]
 async fn only_the_owner_gets_in_and_only_the_page_can_send() {
     let mac = Mac::new(PhoneMode::Tailscale);
     let cookie = mac.pair("OnePlus").await;
