@@ -82,10 +82,10 @@ class AlertsTest {
     }
 
     @Test
-    fun `waits longer after each failure, up to a minute`() {
+    fun `waits longer after each failure, up to ten minutes`() {
         assertEquals(listOf(1_000L, 2_000L, 4_000L, 8_000L), (0..3).map { retryDelay(it, 1.0) })
-        assertEquals(60_000L, retryDelay(6, 1.0))
-        assertEquals(60_000L, retryDelay(1_000, 1.0))
-        assertTrue(retryDelay(1_000, 0.0) == 30_000L)
+        assertEquals(600_000L, retryDelay(10, 1.0))
+        assertEquals(600_000L, retryDelay(1_000, 1.0))
+        assertTrue(retryDelay(1_000, 0.0) == 300_000L)
     }
 }

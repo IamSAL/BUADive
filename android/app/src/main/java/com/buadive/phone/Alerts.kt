@@ -59,8 +59,11 @@ class Alerts(running: Boolean) {
     }
 }
 
-private const val LONGEST_WAIT = 60_000L
+private const val LONGEST_WAIT = 600_000L
 
-/** Doubles from one second to a minute. [random] is 0 to 1 and spreads the retries. */
+/**
+ * Doubles from one second to ten minutes, because each try keeps the phone awake for up to 20 seconds.
+ * [random] is 0 to 1 and spreads the retries.
+ */
 fun retryDelay(attempt: Int, random: Double): Long =
-    (min(LONGEST_WAIT, 1_000L shl min(attempt, 6)) * (0.5 + random / 2)).toLong()
+    (min(LONGEST_WAIT, 1_000L shl min(attempt, 10)) * (0.5 + random / 2)).toLong()

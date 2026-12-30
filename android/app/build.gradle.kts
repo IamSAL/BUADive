@@ -14,7 +14,8 @@ android {
     defaultConfig {
         applicationId = "com.buadive.phone"
         minSdk = 29
-        targetSdk = 37
+        // From 37 on, Android asks for the local network, and counts the Mac as part of it even over Tailscale.
+        targetSdk = 36
         versionCode = major.toInt() * 1_000_000 + minor.toInt() * 1_000 + patch.toInt()
         versionName = "$major.$minor.$patch"
     }
