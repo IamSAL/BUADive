@@ -11,6 +11,7 @@ mod instance;
 mod mcp;
 mod notch;
 mod phone;
+mod reachable;
 mod startup;
 
 use anyhow::Result;
@@ -534,7 +535,9 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         voice: voice.clone(),
         hub: hub.clone(),
         config: Arc::clone(&cfg),
+        new_session: Arc::clone(&new_session_signal),
     }));
+    reachable::apply(&cfg.read());
     app_control::spawn(&rt, &hub, voice.clone(), Arc::clone(&cfg), Arc::clone(&open_companion));
     notch::spawn_dynamic_notch(notch_shared)?;
 

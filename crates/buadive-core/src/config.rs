@@ -358,6 +358,15 @@ impl Default for VoiceConfig {
     }
 }
 
+/// How phones reach this computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PhoneMode {
+    #[default]
+    Tailscale,
+    Wifi,
+}
+
 /// Speech models offered in Settings. The configured `stt_model_path` decides which one is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SpeechModel {
@@ -614,6 +623,19 @@ pub struct AppConfig {
     /// Serve a page on this computer for the user's phone, published with `tailscale serve`
     #[serde(default)]
     pub phone_page: bool,
+    #[serde(default)]
+    pub phone_mode: PhoneMode,
+    /// The one network the user agreed to serve phones on without Tailscale
+    #[serde(default)]
+    pub phone_wifi_network: Option<String>,
+    #[serde(default)]
+    pub phone_tip_seen: bool,
+    /// Keep this computer from sleeping while the phone page is on
+    #[serde(default)]
+    pub keep_awake: bool,
+    /// Wake this computer every day at this time (`HH:MM`)
+    #[serde(default)]
+    pub daily_wake: Option<String>,
     /// Launch BUA Dive quietly in the background (notch + tray) when Windows starts
     #[serde(default)]
     pub launch_at_startup: bool,
@@ -661,6 +683,11 @@ impl Default for AppConfig {
             answers_on_screen: false,
             close_to_tray: true,
             phone_page: false,
+            phone_mode: PhoneMode::default(),
+            phone_wifi_network: None,
+            phone_tip_seen: false,
+            keep_awake: false,
+            daily_wake: None,
             launch_at_startup: false,
             excluded_apps: default_excluded_apps(),
             set_of_mark_enabled: true,

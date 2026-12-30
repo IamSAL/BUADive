@@ -1,0 +1,60 @@
+//! What the Phone tab of the Mac window shows and does. The window polls [`status`].
+use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Problem {
+    /// Tailscale is not installed.
+    NoTailscale,
+    /// Tailscale is installed but not running or signed out.
+    TailscaleOff,
+    /// Same Wi-Fi was chosen but the user has not accepted the risk yet.
+    WifiNotAgreed,
+    /// This Mac left the network the user agreed to.
+    OtherNetwork,
+    NoNetwork,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Code {
+    pub url: String,
+    pub left: Duration,
+}
+
+/// A phone that scanned the code and waits for an answer on the Mac.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asking {
+    pub id: String,
+    pub name: String,
+    pub number: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    pub added: i64,
+    pub last_used: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Status {
+    pub problem: Option<Problem>,
+    pub code: Option<Code>,
+    pub asking: Option<Asking>,
+    pub devices: Vec<Device>,
+}
+
+/// Cheap enough for every frame. Codes only exist while this is being called and nothing is wrong.
+pub fn status() -> Status {
+    Status::default()
+}
+
+pub fn answer(_id: &str, _allow: bool) {}
+
+pub fn remove(_id: &str) {}
+
+/// Identifies the network this Mac is on now, for `phone_wifi_network`. `None` without one.
+pub fn current_network() -> Option<String> {
+    None
+}

@@ -67,11 +67,11 @@ function show(answer, line) {
   if (answer.error) say(answer.error, 'it bad');
 }
 
-$('stop').onclick = async () => { try { await post('/stop'); say('Stopped', 'it'); } catch { say('Could not reach your Mac.', 'it bad'); } };
+$('stop').onclick = async () => { try { await post('/api/stop'); say('Stopped', 'it'); } catch { say('Could not reach your Mac.', 'it bad'); } };
 $('form').onsubmit = async e => {
   e.preventDefault(); const text = $('text').value.trim(); if (!text) return;
   $('text').value = ''; const line = say(text, 'me');
-  try { show(await post('/text', text), line); } catch { say('Could not reach your Mac.', 'it bad'); $('text').value = text; }
+  try { show(await post('/api/text', text), line); } catch { say('Could not reach your Mac.', 'it bad'); $('text').value = text; }
 };
 
 async function start() {
@@ -102,7 +102,7 @@ async function send(blob) {
     if (sound.duration > 118) { line.remove(); return say('That was over two minutes. Try a shorter one.', 'it bad'); }
     const wave = sound.getChannelData(0), pcm = new Int16Array(wave.length);
     for (let i = 0; i < wave.length; i++) pcm[i] = Math.max(-1, Math.min(1, wave[i])) * 32767;
-    show(await post('/voice', pcm.buffer), line);
+    show(await post('/api/voice', pcm.buffer), line);
   } catch { line.remove(); say('Could not send that. Check your connection.', 'it bad'); }
 }
 const talk = $('talk');
@@ -115,7 +115,7 @@ if (!window.isSecureContext || !navigator.mediaDevices || !window.MediaRecorder)
 async function poll() {
   let wait = 3000;
   if (!document.hidden) try {
-    const r = await fetch('/state'), s = await r.json(); if (!r.ok) throw new Error(s.error);
+    const r = await fetch('/api/state'), s = await r.json(); if (!r.ok) throw new Error(s.error);
     body.className = s.running ? 'busy' : ''; $('activity').textContent = s.activity; $('detail').textContent = s.detail || '';
     $('model').textContent = 'Heard by ' + s.model + (s.claude ? '. Claude Code dictation only hears the Mac’s mic' : '');
     const note = s.locked ? 'Your Mac is locked. Unlock it over screen sharing first.'
@@ -131,7 +131,7 @@ async function poll() {
 let old = null;
 async function look() {
   if (!document.hidden) try {
-    const r = await fetch('/screen.jpg'); if (!r.ok) throw new Error((await r.json()).error);
+    const r = await fetch('/api/screen.jpg'); if (!r.ok) throw new Error((await r.json()).error);
     const url = URL.createObjectURL(await r.blob()); $('shot').src = url; $('shot').hidden = false; $('noview').hidden = true;
     if (old) URL.revokeObjectURL(old); old = url;
   } catch (e) { $('shot').hidden = true; $('noview').hidden = false; $('noview').textContent = e instanceof TypeError ? 'No picture right now' : e.message; }
