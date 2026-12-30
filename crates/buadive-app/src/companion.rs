@@ -1,4 +1,5 @@
 mod accounts;
+mod phone_tab;
 use buadive_agent::{
     run_sandbox_deterministic_tests, run_test_case, AgentHarness, LiveStatus, TestCaseResult,
     TestMode,
@@ -22,6 +23,7 @@ use rune_kit::{
     Button, ButtonSkin, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch,
     TextInput,
 };
+use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -94,6 +96,13 @@ fn logo(size: f32) -> El {
     el().size(size,size).pixels(pixels)
 }
 
+const PAGE_MODEL: usize = 0;
+const PAGE_VOICE: usize = 1;
+const PAGE_CONTROLS: usize = 2;
+const PAGE_PHONE: usize = 3;
+const PAGE_PROVIDERS: usize = 4;
+const PAGE_UPDATES: usize = 5;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
     Timeline,
@@ -164,8 +173,12 @@ pub struct CompanionState {
     intro_seconds: f32,
     toast: Option<String>,
 
+    phone: phone_tab::PhoneTab,
+
     // Cached snapshots updated from background events / sync tick
     cfg_snapshot: AppConfig,
+    /// The shared settings as this window last saw them. What differs in `cfg_snapshot` was changed here.
+    cfg_seen: AppConfig,
     live_status: LiveStatus,
     voice_ui: VoiceUiState,
     input_devices: Vec<String>,
@@ -231,6 +244,8 @@ impl CompanionState {
             discovering_providers: true,
             test_results: Vec::new(),
             test_running: false,
+            phone: Default::default(),
+            cfg_seen: cfg.clone(),
             cfg_snapshot: cfg,
             deps: Some(deps),
             app_handle: handle,
@@ -487,6 +502,8 @@ impl CompanionState {
                 },
             ],
             test_running: false,
+            phone: Default::default(),
+            cfg_seen: cfg.clone(),
             cfg_snapshot: cfg,
         }
     }
@@ -566,7 +583,7 @@ impl CompanionState {
         }
         self.setup_page = None;
         self.tab = if settings { ActiveTab::Models } else { ActiveTab::Timeline };
-        self.settings_page = 0;
+        self.settings_page = PAGE_MODEL;
     }
 
     fn connect_provider(&mut self, kind: ProviderKind, installed: bool, logout: bool) {
@@ -782,7 +799,7 @@ impl CompanionState {
     fn toggle_voice(&mut self) {
         if !self.voice_ui.ready {
             self.tab = ActiveTab::Models;
-            self.settings_page = 1;
+            self.settings_page = PAGE_VOICE;
             return;
         }
         if let Some(ref deps) = self.deps {
@@ -910,14 +927,41 @@ impl CompanionState {
                 .providers
                 .for_account(account)
                 .invalidate_readiness(&self.cfg_snapshot.provider);
-            *deps.config.write() = self.cfg_snapshot.clone();
+            let shared = Arc::clone(&deps.config);
+            let mut live = shared.write();
+            self.merge_into(&mut live);
+            if save_to_disk {
+                self.toast = Some(live.save().map_or_else(|e| format!("Save error: {e}"), |()| "Saved settings".into()));
+            }
+            drop(live);
             crate::notch::wake();
         }
-        if save_to_disk {
-            match self.cfg_snapshot.save() {
-                Ok(_) => self.toast = Some("Saved settings".into()),
-                Err(e) => self.toast = Some(format!("Save error: {}", e)),
-            }
+    }
+
+    fn merge_into(&mut self, live: &mut AppConfig) {
+        self.adopt_config(live.clone());
+        *live = self.cfg_snapshot.clone();
+        self.cfg_seen = live.clone();
+    }
+
+    fn sync_config(&mut self) {
+        if let Some(deps) = &self.deps {
+            let live = deps.config.read().clone();
+            self.adopt_config(live);
+        }
+    }
+
+    /// Takes over what a phone, the notch or a voice command changed, and keeps what this window changed.
+    fn adopt_config(&mut self, live: AppConfig) {
+        let merged = merge_changes(&live, &self.cfg_seen, &self.cfg_snapshot);
+        let old = std::mem::replace(&mut self.cfg_snapshot, merged);
+        self.cfg_seen = live;
+        if self.model_edit.text.trim() == old.model && old.model != self.cfg_snapshot.model {
+            self.model_edit = TextEdit::new(&self.cfg_snapshot.model);
+        }
+        if old.voice.stt_model_path != self.cfg_snapshot.voice.stt_model_path && self.installing.is_none() {
+            self.speech_model = SpeechModel::from_path(&self.cfg_snapshot.voice.stt_model_path);
+            self.speech_installed = self.speech_model.installed_path().is_some();
         }
     }
 
@@ -980,6 +1024,27 @@ impl CompanionState {
             });
         });
     }
+}
+
+/// `live` with everything that differs between `seen` and `window`.
+fn merge_changes(live: &AppConfig, seen: &AppConfig, window: &AppConfig) -> AppConfig {
+    fn apply(live: &mut Value, seen: &Value, window: &Value) {
+        let (Value::Object(live), Value::Object(seen), Value::Object(window)) = (&mut *live, seen, window) else {
+            *live = window.clone();
+            return;
+        };
+        live.retain(|key, _| window.contains_key(key) || !seen.contains_key(key));
+        for (key, value) in window.iter().filter(|(key, value)| seen.get(*key) != Some(*value)) {
+            match (live.get_mut(key), seen.get(key)) {
+                (Some(live), Some(seen)) => apply(live, seen, value),
+                _ => { live.insert(key.clone(), value.clone()); }
+            }
+        }
+    }
+    let json = |config| serde_json::to_value(config).unwrap_or_default();
+    let mut merged = json(live);
+    apply(&mut merged, &json(seen), &json(window));
+    serde_json::from_value(merged).unwrap_or_else(|_| window.clone())
 }
 
 fn inter_style(size: f32, weight: f32) -> TextStyle {
@@ -1296,8 +1361,9 @@ fn speech_model_banner(s: &CompanionState, k: &Kit) -> Option<El> {
     )
 }
 
-pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
+pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
     let k = zinc_kit();
+    phone_tab::note_shown(s);
 
     let inner = if let Some(page) = s.setup_page {
         welcome(s, page, &k)
@@ -1305,6 +1371,9 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
         let mut main_col = col().grow(1.0).shrink().min_w(0.0).h_full().fill(bg_void());
         if let Some(banner) = speech_model_banner(s, &k) {
             main_col = main_col.child(banner);
+        }
+        if s.tab == ActiveTab::Timeline && let Some(tip) = phone_tab::tip(s, &k) {
+            main_col = main_col.child(tip);
         }
         main_col = main_col.child(match s.tab {
             ActiveTab::Timeline => col()
@@ -1314,7 +1383,7 @@ pub fn view(s: &CompanionState, _cx: &mut Cx<CompanionState>) -> El {
                 .min_h(0.0)
                 .child(build_timeline_pane(s, &k))
                 .child(build_top_composer(s, &k)),
-            ActiveTab::Models => build_models_pane(s, &k),
+            ActiveTab::Models => build_models_pane(s, &k, cx),
             ActiveTab::Tests => build_timeline_pane(s, &k),
         });
         row()
@@ -1540,7 +1609,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit) -> El {
                 Button::new("Update ready")
                     .on_press(|s: &mut CompanionState| {
                         s.tab = ActiveTab::Models;
-                        s.settings_page = 4;
+                        s.settings_page = PAGE_UPDATES;
                     })
                     .build(k)
                     .key("show-updates"),
@@ -1978,7 +2047,7 @@ fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: &str
             .on_press(move |s: &mut CompanionState| {
                 let id = s.cfg_snapshot.account_id(&pk);
                 s.choose_account(pk.clone(), id);
-                s.settings_page = 0;
+                s.settings_page = PAGE_MODEL;
             })
             .build(k)
             .key(format!("{prefix}-{}", p.id));
@@ -2066,7 +2135,7 @@ fn voice_setup(s: &CompanionState, k: &Kit) -> El {
         )))
 }
 
-fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
+fn build_models_pane(s: &CompanionState, k: &Kit, cx: &Cx<CompanionState>) -> El {
     let active_provider = s.providers.iter().find(|p| p.kind == s.cfg_snapshot.provider);
     let provider_models: Vec<ModelInfo> = active_provider
         .map(|p| p.models.clone())
@@ -2683,18 +2752,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                 },
                 k,
             ))
-            .child(toggle_row(
-                "Phone page",
-                "Talk to BUA Dive from your phone over Tailscale. Only your own Tailscale login can open it.",
-                s.cfg_snapshot.phone_page,
-                "sw-phone-page",
-                |s: &mut CompanionState| {
-                    s.cfg_snapshot.phone_page = !s.cfg_snapshot.phone_page;
-                    s.commit_config(true);
-                },
-                k,
-            ))
-            .child(toggle_row(
+            .children(cfg!(windows).then(|| toggle_row(
                 "Start with Windows",
                 "Launch quietly in the background (notch + tray) when you sign in to Windows.",
                 s.cfg_snapshot.launch_at_startup,
@@ -2717,7 +2775,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                     }
                 },
                 k,
-            ))
+            )))
             .child(toggle_row("Live typing", "Start after three words while typing", s.live_word_steer,
                 "sw-3word", |s| s.live_word_steer = !s.live_word_steer, k))
             .child(toggle_row(
@@ -2917,7 +2975,8 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
                                         }),
                                 )
                                 .font(inter_style(11.5, 400.0).lh(15.0))
-                                .color(text_dim()),
+                                .color(text_dim())
+                                .wrap(),
                             ),
                     )
                     .child(
@@ -2948,6 +3007,12 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
             ),
     );
 
+    #[cfg(target_os = "macos")]
+    let pages = [(PAGE_MODEL, "Model"), (PAGE_VOICE, "Voice"), (PAGE_CONTROLS, "Controls"), (PAGE_PHONE, "Phone"),
+        (PAGE_PROVIDERS, "Providers"), (PAGE_UPDATES, "Updates")];
+    #[cfg(not(target_os = "macos"))]
+    let pages = [(PAGE_MODEL, "Model"), (PAGE_VOICE, "Voice"), (PAGE_CONTROLS, "Controls"),
+        (PAGE_PROVIDERS, "Providers"), (PAGE_UPDATES, "Updates")];
     col()
         .grow(1.0)
         .shrink()
@@ -2956,18 +3021,20 @@ fn build_models_pane(s: &CompanionState, k: &Kit) -> El {
         .px(24.0)
         .py(20.0)
         .gap(16.0)
+        .key("settings")
         .scroll(ScrollSpec::default())
         .child(header)
-        .child(SegmentedControl::new(&["Model", "Voice", "Controls", "Providers", "Updates"], Some(s.settings_page))
-            .key("settings-section").fit().on_pick(|s: &mut CompanionState, page, _| s.settings_page = page).build(k))
+        .child(SegmentedControl::new(&pages.map(|page| page.1), pages.iter().position(|page| page.0 == s.settings_page))
+            .key("settings-section").fit().on_pick(move |s: &mut CompanionState, at, _| s.settings_page = pages[at].0).build(k))
         .child(match s.settings_page {
-            1 => col().w_full().gap(16.).child(voice_card).child(voice_setup(s,k))
+            PAGE_VOICE => col().w_full().gap(16.).child(voice_card).child(voice_setup(s,k))
                 .child(Button::new("Review setup").variant(ButtonVariant::GhostMuted)
                     .on_press(|s: &mut CompanionState| {s.intro_seconds = 3.; s.setup_page = Some(0);})
                     .build(k).key("review-setup")),
-            2 => toggles_card,
-            3 => roster_card,
-            4 => {
+            PAGE_CONTROLS => toggles_card,
+            PAGE_PHONE => phone_tab::pane(s, k, cx),
+            PAGE_PROVIDERS => roster_card,
+            PAGE_UPDATES => {
                 let ready = crate::updates::ready();
                 let busy = s.live_status.running || s.voice_ui.listening || s.test_running || s.connecting.is_some() || s.installing.is_some();
                 section_card(concat!("BUA Dive  ·  ", env!("CARGO_PKG_VERSION")), col().gap(14.)
@@ -3261,7 +3328,8 @@ fn toggle_row(
                 .child(
                     text(subtitle.to_string())
                         .font(inter_style(11.5, 400.0).lh(15.0))
-                        .color(text_dim()),
+                        .color(text_dim())
+                        .wrap(),
                 ),
         )
         .child(
@@ -3577,6 +3645,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
     let spec = AppSpec::<CompanionState> {
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
+        min_size: Some((780.0, 520.0)),
         ..AppSpec::new(
             "BUA Dive",
             (1140.0, 720.0),
@@ -3689,7 +3758,8 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                 let mut was_active = false;
                 let mut was_running = false;
                 let mut voice_state = None;
-                let mut notch_hidden = pulse_deps.config.read().hide_notch;
+                let mut phones = phone_tab::Watch::new(pulse_handle.clone(), Arc::clone(&pulse_deps));
+                let mut settings = serde_json::to_string(&*pulse_deps.config.read()).ok();
                 loop {
                     tokio::time::sleep(Duration::from_millis(120)).await;
                     if pulse_deps.quit_signal.load(Ordering::SeqCst) {
@@ -3709,11 +3779,14 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     let next = (pulse_voice.ready, pulse_voice.last_error.clone());
                     let voice_changed = voice_state.as_ref() != Some(&next);
                     voice_state = Some(next);
-                    // Voice can change this setting. Without this, the next save here would undo it.
-                    let hidden = pulse_deps.config.read().hide_notch;
-                    if std::mem::replace(&mut notch_hidden, hidden) != hidden {
-                        pulse_handle.update(move |s, _| s.cfg_snapshot.hide_notch = hidden);
+                    let live = pulse_deps.config.read().clone();
+                    let now = serde_json::to_string(&live).ok();
+                    let changed = std::mem::replace(&mut settings, now) != settings;
+                    if changed {
+                        crate::reachable::apply(&live);
+                        pulse_handle.update(|s, _| s.sync_config());
                     }
+                    phones.tick(&live, changed);
                     if running || listening || was_active || open_req || voice_changed {
                         let pulse_deps_status = pulse_deps.harness.status();
                         pulse_handle.update(move |s, _| {
@@ -3736,6 +3809,9 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
 
     let mut state = CompanionState::preview_demo();
     state.tab = tab;
+    let (screen, size) = screen.split_once('@').unwrap_or((screen, "1180x740x1.5"));
+    let size: Vec<f32> = size.split('x').map(str::parse).collect::<Result<_, _>>()?;
+    let &[w_pt, h_pt, scale] = size.as_slice() else { anyhow::bail!("Give the size as WIDTHxHEIGHTxSCALE") };
     match screen {
         "welcome" => state.setup_page = Some(0),
         "setup" => {state.setup_page = Some(1); state.voice_ui.ready = false; state.voice_ui.listening = false;}
@@ -3745,37 +3821,35 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
             for p in &mut state.providers {p.installed = false; p.signed_in = None;}
         }
         "home" => state.runs.clear(),
+        phone if phone.starts_with("phone") => phone_tab::preview(&mut state, phone.trim_start_matches("phone").trim_start_matches('-')),
         "details" => state.details = true,
-        "providers" => { state.tab = ActiveTab::Models; state.settings_page = 3; }
+        "providers" => { state.tab = ActiveTab::Models; state.settings_page = PAGE_PROVIDERS; }
         "add-provider" => {
             state.tab = ActiveTab::Models;
-            state.settings_page = 3;
+            state.settings_page = PAGE_PROVIDERS;
             state.adding_account = Some(ProviderKind::Codex);
             state.account_name = TextEdit::new("Work");
         }
         "accounts" => {
             state.tab = ActiveTab::Models;
-            state.settings_page = 3;
+            state.settings_page = PAGE_PROVIDERS;
             state.cfg_snapshot.add_account(ProviderKind::Codex, "Work", "gpt-6-luna")?;
             if let Some(p) = state.providers.iter_mut().find(|p| p.kind == ProviderKind::Codex) {
                 p.signed_in = Some(false);
             }
         }
-        "updates" => { state.tab = ActiveTab::Models; state.settings_page = 4; }
-        "controls" => { state.tab = ActiveTab::Models; state.settings_page = 2; }
+        "updates" => { state.tab = ActiveTab::Models; state.settings_page = PAGE_UPDATES; }
+        "controls" => { state.tab = ActiveTab::Models; state.settings_page = PAGE_CONTROLS; }
         "byok" => {
             state.tab = ActiveTab::Models;
-            state.settings_page = 0;
+            state.settings_page = PAGE_MODEL;
             state.cfg_snapshot.provider = ProviderKind::OpenAiByok;
             state.cfg_snapshot.model = "gpt-5.4-mini".into();
             state.model_edit = TextEdit::new("gpt-5.4-mini");
         }
-        "voice" => { state.tab = ActiveTab::Models; state.settings_page = 1; }
+        "voice" => { state.tab = ActiveTab::Models; state.settings_page = PAGE_VOICE; }
         _ => {}
     }
-    let w_pt = 1180.0f32;
-    let h_pt = 740.0f32;
-    let scale = 1.5f32;
     let mut rt = rune::Runtime::new(state, view, (w_pt, h_pt), rune::Env::new(true, scale));
     for font_bytes in rune_theme_opencode::FONTS {
         rt.add_font(font_bytes.to_vec());
@@ -3802,7 +3876,10 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
             (px_w, px_h),
             core.clear_color(),
         )
-        .srgb_blend(core.srgb_blend());
+        .srgb_blend(core.srgb_blend())
+        .fade_stops(core.fade_stops());
+        let scrolled = core.spatial_nodes();
+        let scene = if scrolled.is_empty() { scene } else { scene.spatial_nodes(scrolled) };
         painter
             .paint(&scene, &mut Target::with_stride(&mut bgra, px_w, px_h, stride))
             .map_err(|e| anyhow::anyhow!("Rune CpuPainter failed: {:?}", e))?;
@@ -3878,5 +3955,50 @@ mod tests {
         let mut response = CloseResponse::Defer;
         rt.update(|s, tx| response = handle_close_request(s, tx));
         assert_eq!(response, CloseResponse::Close);
+    }
+
+    #[test]
+    fn a_change_from_the_phone_survives_the_next_change_in_the_window() {
+        let mut live = AppConfig::default();
+        let mut s = CompanionState::preview_demo();
+        s.cfg_seen = live.clone();
+        s.cfg_snapshot = live.clone();
+
+        // The phone switches the speech model, a voice command hides the notch.
+        live.voice.stt_model_path = "/models/whisper-new.gguf".into();
+        live.hide_notch = true;
+        live.default_models.insert(ProviderKind::Codex, ("gpt-new".into(), ReasoningEffort::High));
+        // The window knows nothing of it and changes a neighbour of each.
+        s.cfg_snapshot.voice.claude_dictation = true;
+        s.cfg_snapshot.close_to_tray = false;
+        s.cfg_snapshot.phone_wifi_network = Some("home".into());
+        s.merge_into(&mut live);
+
+        for config in [&live, &s.cfg_snapshot, &s.cfg_seen] {
+            assert_eq!(config.voice.stt_model_path, "/models/whisper-new.gguf");
+            assert!(config.hide_notch && config.default_models.contains_key(&ProviderKind::Codex));
+            assert!(config.voice.claude_dictation && !config.close_to_tray);
+            assert_eq!(config.phone_wifi_network.as_deref(), Some("home"));
+        }
+        assert_eq!(s.speech_model, SpeechModel::from_path("/models/whisper-new.gguf"));
+
+        // The window's own change wins over an older value, also when it clears a setting.
+        s.cfg_snapshot.phone_wifi_network = None;
+        s.cfg_snapshot.default_models.clear();
+        s.merge_into(&mut live);
+        assert!(live.phone_wifi_network.is_none() && live.default_models.is_empty());
+    }
+
+    #[test]
+    fn a_new_model_reaches_an_untouched_field_but_not_one_being_edited() {
+        let mut live = AppConfig::default();
+        let mut s = CompanionState::preview_demo();
+        live.model = "first".into();
+        s.adopt_config(live.clone());
+        assert_eq!(s.model_edit.text, "first");
+        s.model_edit = TextEdit::new("typing");
+        live.model = "second".into();
+        s.adopt_config(live);
+        assert_eq!(s.model_edit.text, "typing");
     }
 }
