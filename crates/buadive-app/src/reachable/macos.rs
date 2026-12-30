@@ -74,7 +74,7 @@ fn keep_awake(wanted: Receiver<bool>, every: Duration, battery: impl Fn() -> Opt
 
 /// What the program printed. Empty when it could not run.
 fn output(program: &str, args: &[&str]) -> String {
-    Command::new(program).args(args).output()
+    Command::new(program).args(args).env("TAILSCALE_BE_CLI", "true").output()
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default()
 }
 
