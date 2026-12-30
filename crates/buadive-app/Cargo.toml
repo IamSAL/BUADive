@@ -36,7 +36,7 @@ ring = "0.17"
 semver = "1"
 sha2 = "0.10"
 futures-util = "0.3"
-include_dir = "0.7"
+include_dir = { version = "0.7", features = ["glob"] }
 qrcodegen = "1.8"
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

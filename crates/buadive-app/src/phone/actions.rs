@@ -240,7 +240,7 @@ pub(super) fn state(phone: &Phone) -> Value {
         "monitors": mac::monitors(),
         "screen_sharing": mac::screen_sharing(),
         "android_app": *ANDROID_APP,
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": super::assets::version(),
     })
 }
 

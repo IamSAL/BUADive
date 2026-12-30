@@ -1,6 +1,7 @@
 //! The web interface built into Dive, and the Android app that ships beside it.
 use super::{Answer, Reply, pair::hex};
 use include_dir::{Dir, include_dir};
+use std::sync::LazyLock;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
@@ -25,6 +26,21 @@ pub(super) fn serve(path: &str, if_none_match: Option<&str>) -> Option<Answer> {
         Reply { status: "200 OK", kind: kind(name), body }
     };
     Some(Answer { reply, headers })
+}
+
+/// Changes with every change to the interface, so an open page knows to reload.
+pub(super) fn version() -> &'static str {
+    static VERSION: LazyLock<String> = LazyLock::new(|| {
+        let mut files: Vec<_> = WEB.find("**/*").into_iter().flatten().filter_map(|e| e.as_file()).collect();
+        files.sort_by_key(|f| f.path());
+        let mut all = Sha256::new();
+        for file in files {
+            all.update(file.path().to_string_lossy().as_bytes());
+            all.update(file.contents());
+        }
+        format!("{}-{}", env!("CARGO_PKG_VERSION"), hex(&all.finalize()[..4]))
+    });
+    &VERSION
 }
 
 fn read(name: &str) -> Option<Vec<u8>> {
