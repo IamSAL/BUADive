@@ -2,7 +2,9 @@
 use crate::resampler::Resampler16k;
 use anyhow::{Context, Result};
 use coreaudio::audio_unit::audio_format::LinearPcmFlags;
-use coreaudio::audio_unit::macos_helpers::{get_default_device_id, get_device_id_from_name};
+use coreaudio::audio_unit::macos_helpers::{
+    get_audio_device_ids, get_audio_device_supports_scope, get_default_device_id, get_device_name,
+};
 use coreaudio::audio_unit::render_callback::{self, data};
 use coreaudio::audio_unit::{AudioUnit, Element, IOType, SampleFormat, Scope, StreamFormat};
 use objc2::runtime::AnyObject;
@@ -79,11 +81,19 @@ impl Drop for Listening<'_> {
     }
 }
 
+/// A USB headset can appear as two devices with the same name, and only one of them has the microphone.
+fn input_device_id(name: &str) -> Option<u32> {
+    get_audio_device_ids().ok()?.into_iter().find(|&id| {
+        get_device_name(id).is_ok_and(|n| n == name)
+            && get_audio_device_supports_scope(id, Scope::Input).unwrap_or(false)
+    })
+}
+
 fn open(microphone: &str, mut on_audio: impl FnMut(&[f32]) + Send + 'static) -> Result<AudioUnit> {
     let mut unit = AudioUnit::new(IOType::VoiceProcessingIO).context("voice processing is unavailable")?;
     unit.uninitialize()?;
     unit.set_property(ENABLE_IO, Scope::Input, Element::Input, Some(&1u32))?;
-    let device = get_device_id_from_name(microphone).context("microphone not found")?;
+    let device = input_device_id(microphone).context("microphone not found")?;
     unit.set_property(CURRENT_DEVICE, Scope::Global, Element::Input, Some(&device))?;
     // Automatic gain turns faint leftovers of a video into words.
     unit.set_property(AUTOMATIC_GAIN, Scope::Global, Element::Output, Some(&0u32))?;
@@ -130,5 +140,13 @@ pub fn show_microphone_modes() {
     const MICROPHONE_MODES: isize = 2;
     unsafe {
         let _: () = msg_send![class!(AVCaptureDevice), showSystemUserInterface: MICROPHONE_MODES];
+    }
+}
+
+#[test]
+fn every_listed_microphone_opens_a_device_that_records() {
+    for name in crate::list_input_devices() {
+        let id = input_device_id(&name).unwrap();
+        assert!(get_audio_device_supports_scope(id, Scope::Input).unwrap(), "{name} resolved to output device {id}");
     }
 }
