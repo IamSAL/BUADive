@@ -81,12 +81,13 @@ impl Drop for Listening<'_> {
     }
 }
 
-/// A USB headset can appear as two devices with the same name, and only one of them has the microphone.
+/// A USB headset can appear as two devices with the same name. While voice processing is set up, the
+/// one for sound output also gets an input, so prefer the one that has no output.
 fn input_device_id(name: &str) -> Option<u32> {
-    get_audio_device_ids().ok()?.into_iter().find(|&id| {
-        get_device_name(id).is_ok_and(|n| n == name)
-            && get_audio_device_supports_scope(id, Scope::Input).unwrap_or(false)
-    })
+    let supports = |id, scope| get_audio_device_supports_scope(id, scope).unwrap_or(false);
+    get_audio_device_ids().ok()?.into_iter()
+        .filter(|&id| get_device_name(id).is_ok_and(|n| n == name) && supports(id, Scope::Input))
+        .min_by_key(|&id| supports(id, Scope::Output))
 }
 
 fn open(microphone: &str, mut on_audio: impl FnMut(&[f32]) + Send + 'static) -> Result<AudioUnit> {
@@ -144,9 +145,11 @@ pub fn show_microphone_modes() {
 }
 
 #[test]
-fn every_listed_microphone_opens_a_device_that_records() {
-    for name in crate::list_input_devices() {
-        let id = input_device_id(&name).unwrap();
-        assert!(get_audio_device_supports_scope(id, Scope::Input).unwrap(), "{name} resolved to output device {id}");
-    }
+fn microphones_are_found_before_and_during_voice_processing() {
+    let names = crate::list_input_devices();
+    let find = || names.iter().map(|name| input_device_id(name).unwrap()).collect::<Vec<_>>();
+    let before = find();
+    assert!(before.iter().all(|&id| get_audio_device_supports_scope(id, Scope::Input).unwrap()));
+    let _unit = AudioUnit::new(IOType::VoiceProcessingIO);
+    assert_eq!(find(), before);
 }

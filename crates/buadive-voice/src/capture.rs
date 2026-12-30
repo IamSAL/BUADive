@@ -307,11 +307,9 @@ fn run_with_config(
     #[cfg(target_os = "macos")]
     let mut quiet_mic = None;
     #[cfg(target_os = "macos")]
-    let mut silent_mic = None;
-    #[cfg(target_os = "macos")]
     if engine.is_some() && crate::echo::microphone_allowed() {
         if let Ok(name) = select_input_device(selected_device.as_deref()).and_then(|d| Ok(d.name()?)) {
-            prepare_quiet_mic(&mut quiet_mic, silent_mic.as_deref(), &name);
+            prepare_quiet_mic(&mut quiet_mic, &name);
         }
     }
 
@@ -404,8 +402,6 @@ fn run_with_config(
                 speech_guard,
                 #[cfg(target_os = "macos")]
                 &mut quiet_mic,
-                #[cfg(target_os = "macos")]
-                &mut silent_mic,
             );
 
             stt.reset();
@@ -420,11 +416,6 @@ fn run_with_config(
                     break;
                 }
                 Ok(ListenExit::SwitchDevice) => {
-                    // The next microphone can't open while voice processing still holds the device.
-                    #[cfg(target_os = "macos")]
-                    {
-                        quiet_mic = None;
-                    }
                     // Immediately re-enter the loop with the newly selected microphone!
                     continue;
                 }
@@ -517,11 +508,7 @@ fn run_with_config(
 
 /// Sets up the microphone that leaves out the Mac's own sound. Without it the plain one is used.
 #[cfg(target_os = "macos")]
-fn prepare_quiet_mic(mic: &mut Option<crate::echo::QuietMic>, silent: Option<&str>, name: &str) {
-    if silent == Some(name) {
-        *mic = None;
-        return;
-    }
+fn prepare_quiet_mic(mic: &mut Option<crate::echo::QuietMic>, name: &str) {
     if mic.as_ref().is_none_or(|m| !m.fits(name)) {
         *mic = None;
         *mic = crate::echo::QuietMic::new(name)
@@ -649,13 +636,12 @@ fn run_continuous_listening(
     speaker_verifier: &SpeakerVerifier,
     speech_guard: &SpeechFeedbackGuard,
     #[cfg(target_os = "macos")] quiet_mic: &mut Option<crate::echo::QuietMic>,
-    #[cfg(target_os = "macos")] silent_mic: &mut Option<String>,
 ) -> Result<ListenExit> {
     let device = select_input_device(selected_device.as_deref())?;
     let dev_name = device.name().unwrap_or_else(|_| "Default Mic".into());
     #[cfg(target_os = "macos")]
     let quiet = {
-        prepare_quiet_mic(quiet_mic, silent_mic.as_deref(), &dev_name);
+        prepare_quiet_mic(quiet_mic, &dev_name);
         quiet_mic.as_mut().map(|mic| mic.listen()).transpose()?
     };
     #[cfg(target_os = "macos")]
@@ -666,7 +652,7 @@ fn run_continuous_listening(
     #[cfg(target_os = "macos")]
     let pcm_rx = quiet.as_ref().map(|mic| mic.audio()).or(pcm_rx);
     let pcm_rx = pcm_rx.ok_or_else(|| anyhow!("no microphone started"))?;
-    ui.write().mic_name = dev_name.clone();
+    ui.write().mic_name = dev_name;
 
     let mut acc: Vec<f32> = Vec::with_capacity(4096);
     // Ephemeral timestamped ring buffer (~1.5s) replays only unconsumed frames across barge-in boundaries
@@ -730,14 +716,6 @@ fn run_continuous_listening(
             Ok(c) => {
                 missed = 0;
                 c
-            }
-            // With some USB headsets macOS stops voice processing right after it starts, every time.
-            #[cfg(target_os = "macos")]
-            Err(mpsc::RecvTimeoutError::Timeout) if quiet.is_some() && missed >= 42 => {
-                tracing::warn!("Voice processing sends no sound from {dev_name}. Using the plain microphone.");
-                *silent_mic = Some(dev_name);
-                exit_reason = ListenExit::SwitchDevice;
-                break;
             }
             // Sound arrives even in a silent room, so a long gap means the microphone is gone.
             Err(mpsc::RecvTimeoutError::Timeout) if cfg!(target_os = "macos") && missed >= 100 => {
