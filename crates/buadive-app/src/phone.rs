@@ -12,8 +12,8 @@ use buadive_voice::{VoiceEngine, classify_speech_signal, next_session};
 use parking_lot::RwLock;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -22,6 +22,8 @@ const PAGE: &str = include_str!("phone/page.html");
 /// Two minutes of 16 kHz 16-bit speech.
 const MAX_BODY: usize = 2 * 60 * 16_000 * 2;
 const MAX_HEAD: usize = 32 * 1024;
+/// Tells the page two equal answers apart.
+static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 #[derive(Clone)]
 pub struct Phone {
@@ -56,6 +58,7 @@ impl Reply {
 
 /// Serves the page while its setting is on.
 pub async fn run(phone: Phone) {
+    LazyLock::force(&STARTED);
     loop {
         if phone.config.read().phone_page && let Err(e) = serve(&phone).await {
             tracing::warn!("The phone page stopped: {e:#}");
@@ -101,7 +104,7 @@ async fn answer(mut stream: TcpStream, phone: Phone, owner: &str) -> Result<()> 
         "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n\
          Cross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: default-src 'none'; \
-         style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' blob:; connect-src 'self'\r\n\r\n",
+         style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'\r\n\r\n",
         reply.status, reply.kind, reply.body.len());
     stream.write_all(head.as_bytes()).await?;
     stream.write_all(&reply.body).await?;
@@ -213,6 +216,7 @@ fn state(phone: &Phone) -> Value {
         "activity": if s.running && s.activity == Activity::Idle { "Working" } else { activity },
         "detail": s.network_prompt.or_else(|| [s.tool_text, s.thinking_text].into_iter().find(|t| s.running && !t.is_empty())),
         "reply": if s.output_text.is_empty() { s.status_text } else { s.output_text },
+        "replied": s.output_updated_at.map(|at| at.saturating_duration_since(*STARTED).as_millis() as u64),
         "model": SpeechModel::from_path(&voice.stt_model_path).label(),
         "claude": voice.claude_dictation,
         "locked": screen_locked(),

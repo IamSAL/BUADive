@@ -5,8 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#08090c">
 <title>BUA Dive</title>
+<link rel="icon" href="data:,">
 <style>
   :root { color-scheme: dark; --bg:#08090c; --card:#12141a; --line:#232732; --text:#f2f4f8; --dim:#98a1b3; --blue:#3f7bff; --red:#ff5a52; --amber:#ffc35c; }
+  [hidden] { display:none !important; }
   * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
   body { margin:0; height:100dvh; display:flex; flex-direction:column; gap:12px; background:var(--bg); color:var(--text);
          font:16px/1.45 system-ui,sans-serif; padding:max(12px,env(safe-area-inset-top)) 14px max(14px,env(safe-area-inset-bottom)); overflow:hidden; }
@@ -79,7 +81,7 @@ async function start() {
     if (!mic || !mic.active) mic = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false, noiseSuppression: true, autoGainControl: true } });
   } catch { wanted = false; idle(); return say('Allow the microphone for this page in your browser settings.', 'it bad'); }
   // The finger may be up again after the permission question.
-  if (!wanted) return idle();
+  if (!wanted) { idle(); return say('Ready. Hold the button while you talk.', 'it'); }
   const parts = []; recorder = new MediaRecorder(mic);
   recorder.ondataavailable = e => parts.push(e.data);
   recorder.onstop = () => send(new Blob(parts, { type: recorder.mimeType }));
@@ -120,7 +122,8 @@ async function poll() {
       : s.asking ? 'Dive is asking for approval on your Mac: ' + s.asking : '';
     $('notice').textContent = note; $('notice').className = note ? 'on' : '';
     if (s.asking && s.asking !== asking) navigator.vibrate?.([40, 60, 40]); asking = s.asking;
-    if (lastReply === null) lastReply = s.reply; else if (!s.running && s.reply && s.reply !== lastReply) { lastReply = s.reply; say(s.reply, 'it'); }
+    const reply = s.replied + s.reply;
+    if (lastReply === null) lastReply = reply; else if (!s.running && s.reply && reply !== lastReply) { lastReply = reply; say(s.reply, 'it'); }
     wait = s.running ? 700 : 1500;
   } catch (e) { body.className = 'off'; $('activity').textContent = 'Not connected'; $('detail').textContent = e instanceof TypeError ? 'Check Tailscale and that Dive is running.' : e.message; }
   setTimeout(poll, wait);
