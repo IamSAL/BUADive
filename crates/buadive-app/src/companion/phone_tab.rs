@@ -78,12 +78,14 @@ pub(super) struct Watch {
 #[derive(Default)]
 struct Follow {
     last: Status,
+    told: Option<Instant>,
     code_until: Option<Instant>,
 }
 
 impl Follow {
     /// The new status, and whether a phone started asking. Reading keeps codes alive, so a hidden tab
-    /// only reads until the code it last showed has run out: that phone may still ask.
+    /// only reads until the code it last showed has run out: that phone may still ask. The window clears
+    /// parts of what it shows by itself, so an open tab hears an unchanged status again every second.
     fn read(&mut self, shown: bool, now: Instant, status: impl FnOnce() -> Status) -> Option<(Status, bool)> {
         if !shown && self.last.asking.is_none() && self.code_until.is_none_or(|until| now >= until) {
             return None;
@@ -93,10 +95,12 @@ impl Follow {
             if shown { self.code_until = Some(now + code.left); }
             code.left = Duration::from_secs(code.left.as_secs());
         }
-        if status == self.last { return None; }
+        let stale = shown && self.told.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1));
+        if status == self.last && !stale { return None; }
         let id = |status: &Status| status.asking.as_ref().map(|asking| asking.id.clone());
         let asks = id(&status).is_some_and(|new| id(&self.last) != Some(new));
         self.last = status.clone();
+        self.told = Some(now);
         Some((status, asks))
     }
 }
@@ -805,6 +809,26 @@ mod tests {
         assert_eq!(follow.read(false, at(302), || asking("b")).map(|(_, asks)| asks), Some(true));
         assert_eq!(follow.read(false, at(303), Status::default).map(|(_, asks)| asks), Some(false));
         assert!(follow.read(false, at(304), || panic!("the code has run out")).is_none());
+    }
+
+    #[test]
+    fn a_problem_the_window_cleared_comes_back_while_it_lasts() {
+        let start = Instant::now();
+        let missing = || Status { problem: Some(Problem::NoTailscale), ..Status::default() };
+        let mut follow = Follow::default();
+        let mut rt = window("missing", (1140.0, 900.0));
+        assert!(follow.read(true, start, missing).is_some());
+        assert!(follow.read(true, start + Duration::from_millis(120), missing).is_none());
+
+        // Off and on again before the server looks at the settings changes nothing for it.
+        click(&mut rt, "sw-phone-page");
+        click(&mut rt, "sw-phone-page");
+        assert!(shows(&rt, "Getting a code"));
+        let (status, asks) = follow.read(true, start + Duration::from_secs(2), missing).expect("the window hears it again");
+        rt.update(|s, _| s.show_phone_status(status, asks));
+        settle(&mut rt);
+        assert!(!asks && shows(&rt, "Tailscale isn't on this Mac"));
+        assert!(follow.read(false, start + Duration::from_secs(9), || panic!("nobody is looking")).is_none());
     }
 
     #[test]

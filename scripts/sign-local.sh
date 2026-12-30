@@ -13,8 +13,10 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
+# With the keychain still locked, codesign would ask for its password in a dialog.
+password=$(cat "$signing/password")
 # On standard input the password stays out of the process list.
-printf 'unlock-keychain -p %s "%s"\n' "$(cat "$signing/password")" "$keychain" | security -i
+printf 'unlock-keychain -p "%s" "%s"\n' "$password" "$keychain" | security -i
 others | xargs sh -c 'security list-keychains -d user -s "$@" "$0"' "$keychain"
 identity=$(security find-identity -p codesigning "$keychain" | awk '/BUA Dive Local Signing/ { print $2; exit }')
 [ -n "$identity" ] || { echo "No signing certificate in $keychain" >&2; exit 1; }
