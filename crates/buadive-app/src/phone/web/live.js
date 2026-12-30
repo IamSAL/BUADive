@@ -5,6 +5,9 @@ const SHARING_OFF = 4001;
 const ANSWER_WITHIN = 20_000;
 /// macOS throws away input for about two seconds after a sign-in.
 const DEAF_FOR = 2600;
+/// How long the Mac stays watched while the page is hidden.
+const UNSEEN_FOR = 30_000;
+const WAKING = 5000;
 
 const HOLD = 450, MOVED = 10, PINCHED = 24, SCROLL_STEP = 24;
 const DOUBLE_CLICK = 500, SAME_SPOT = 30;
@@ -14,8 +17,9 @@ const clamp = (v, low, high) => Math.max(low, Math.min(high, v));
 const between = ([a, b]) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, apart: Math.hypot(a.x - b.x, a.y - b.y) });
 
 export class LiveScreen {
-  constructor(view, { onstatus, onsent }) {
+  constructor(view, { onstatus, onsent, onzoom }) {
     this.onstatus = onstatus;
+    this.onzoom = onzoom;
     this.host = document.createElement('div');
     this.host.className = 'vnc';
     this.host.tabIndex = -1;
@@ -32,6 +36,7 @@ export class LiveScreen {
     this.size = { w: 0, h: 0 };
     this.at = { x: 0, y: 0, scale: 1 };
     this.fit = 1;
+    this.near = false;
     this.mouse = { x: 0, y: 0 };
     this.box = { w: 0, h: 0 };
     this.region = { x: 0, y: 0, w: 0, h: 0 };
@@ -51,12 +56,15 @@ export class LiveScreen {
 
     this.watch = new ResizeObserver(() => this.resized());
     this.watch.observe(this.host);
+    this.turned = () => document.hidden ? this.unseen() : this.seen();
+    document.addEventListener('visibilitychange', this.turned);
   }
 
   // ---- the connection ----
 
   connect() {
     this.drop();
+    this.left = null;
     const socket = new WebSocket(`${location.protocol === 'http:' ? 'ws' : 'wss'}://${location.host}/api/vnc`);
     const rfb = this.rfb = new RFB(this.stage, socket, { credentials: { ...this.login } });
     this.asked = !!this.login;
@@ -100,6 +108,8 @@ export class LiveScreen {
       const idle = this.state === 'signin';
       this.drop();
       if (e.code === SHARING_OFF) this.status('sharing-off');
+      // Phones break connections while the page is away and only say so once it is back.
+      else if (!idle && this.login && Date.now() - this.woke < WAKING) { this.woke = 0; this.connect(); }
       // The form can stay open longer than the Mac waits. Signing in then connects again.
       else if (!idle) this.status('lost');
     });
@@ -126,7 +136,31 @@ export class LiveScreen {
     this.keys.destroy();
     this.drop();
     this.watch.disconnect();
+    clearTimeout(this.rest);
+    document.removeEventListener('visibilitychange', this.turned);
     this.host.remove();
+  }
+
+  unseen() {
+    this.letGo();
+    this.left = Date.now();
+    this.rest = setTimeout(() => this.leave(), UNSEEN_FOR);
+  }
+
+  leave() {
+    this.left = null;
+    const open = this.state === 'live' || this.state === 'connecting';
+    this.drop();
+    if (open) this.status('lost');
+  }
+
+  /// A page that slept ran no timer, and its connection can look open and be dead.
+  seen() {
+    clearTimeout(this.rest);
+    this.woke = Date.now();
+    if (!this.left || Date.now() - this.left < UNSEEN_FOR) return;
+    const open = this.state === 'live' || this.state === 'connecting';
+    if (open) this.connect(); else this.leave();
   }
 
   refused() {
@@ -213,13 +247,13 @@ export class LiveScreen {
     return { x: (one.x - left) * across, y: (one.y - top) * down, w: one.w * across, h: one.h * down };
   }
 
-  laidOut() {
+  laidOut(place = () => this.place(this.fit)) {
     const { x, y, w, h } = this.region = this.chosen();
     this.stage.style.clipPath = `inset(${y}px ${this.size.w - x - w}px ${this.size.h - y - h}px ${x}px)`;
     this.box = { w: this.host.clientWidth, h: this.host.clientHeight };
     if (!w || !this.box.w || !this.box.h) return;
     this.fit = Math.min(this.box.w / w, this.box.h / h);
-    this.place(this.fit);
+    place();
   }
 
   /// Turning the phone or opening its keyboard keeps a zoomed picture where it was.
@@ -230,8 +264,7 @@ export class LiveScreen {
     const { scale } = this.at;
     const anchor = this.shown(this.mouse) ? this.mouse : this.middle();
     const spot = { x: (this.at.x + anchor.x * scale) / old.w, y: (this.at.y + anchor.y * scale) / old.h };
-    this.laidOut();
-    this.place(Math.max(scale, this.fit), anchor, { x: spot.x * this.box.w, y: spot.y * this.box.h });
+    this.laidOut(() => this.place(Math.max(scale, this.fit), anchor, { x: spot.x * this.box.w, y: spot.y * this.box.h }));
   }
 
   zoomed() { return this.at.scale > this.fit * 1.01; }
@@ -263,6 +296,7 @@ export class LiveScreen {
     };
     this.stage.style.transform = `translate(${this.at.x}px, ${this.at.y}px) scale(${scale})`;
     this.showPointer();
+    if (this.near !== this.zoomed()) this.onzoom(this.near = this.zoomed());
   }
 
   onMac(p) { return { x: (p.x - this.at.x) / this.at.scale, y: (p.y - this.at.y) / this.at.scale }; }
