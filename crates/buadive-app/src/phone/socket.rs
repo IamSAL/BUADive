@@ -1,15 +1,17 @@
-//! The WebSockets: what Dive is doing, Screen Sharing, and Dive's own fast control.
+//! The WebSockets: what Dive is doing, Screen Sharing, live talk, and Dive's own fast control.
 #[cfg(target_os = "macos")]
 use super::control;
 use super::pair::Visitor;
-use super::{Answer, App, Reply, Request, Site};
+use super::{Answer, App, Reply, Request, Site, live};
 use anyhow::{Context, Result};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use parking_lot::Mutex;
 use serde_json::json;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -22,14 +24,35 @@ const PING: Duration = Duration::from_secs(20);
 const SILENCE: Duration = Duration::from_secs(60);
 const SEND: Duration = Duration::from_secs(20);
 const SHARING_OFF: u16 = 4001;
+pub(super) const REPLACED: u16 = 4002;
+pub(super) const LOCKED: u16 = 4004;
 const MAX_MESSAGE: usize = 1024 * 1024;
 
 pub(super) fn wanted(request: &Request) -> bool {
-    request.method == "GET" && (matches!(request.path.as_str(), "/api/events" | "/api/vnc") || is_control(request))
+    request.method == "GET" && (matches!(request.path.as_str(), "/api/events" | "/api/vnc" | "/api/live") || is_control(request))
 }
 
 fn is_control(request: &Request) -> bool {
     cfg!(target_os = "macos") && request.path == "/api/control"
+}
+
+/// The one session of a kind each phone may have.
+#[derive(Default)]
+pub(super) struct Phones(Mutex<HashMap<String, oneshot::Sender<()>>>);
+
+impl Phones {
+    /// Ends the phone's session before this one. The answer comes when a later one ends this.
+    pub fn take(&self, phone: &str) -> oneshot::Receiver<()> {
+        let (end, ended) = oneshot::channel();
+        let mut phones = self.0.lock();
+        phones.retain(|_, end| !end.is_closed());
+        phones.insert(phone.to_owned(), end);
+        ended
+    }
+}
+
+pub(super) fn close(code: u16, reason: &'static str) -> Option<CloseFrame> {
+    Some(CloseFrame { code: code.into(), reason: reason.into() })
 }
 
 /// Upgrades the connection and stays until either side leaves. An `Err` still has to be sent.
@@ -54,6 +77,14 @@ pub(super) async fn open<A: App, S: AsyncRead + AsyncWrite + Unpin + Send>(
         let allowed = site.access.may_control(visitor);
         let end = tokio::select! {
             end = control::serve(&mut to_phone, &mut from_phone, &visitor.id, allowed, site.app.mac(), &site.turns) => end,
+            () = site.access.gone(visitor) => None,
+        };
+        let _ = timeout(Duration::from_secs(1), to_phone.send(Message::Close(end))).await;
+        return Ok(());
+    }
+    if request.path == "/api/live" {
+        let end = tokio::select! {
+            end = live::serve(&mut to_phone, &mut from_phone, &visitor.id, site.app.ears(), &site.talking) => end,
             () = site.access.gone(visitor) => None,
         };
         let _ = timeout(Duration::from_secs(1), to_phone.send(Message::Close(end))).await;
@@ -105,7 +136,7 @@ pub(super) async fn send(to: &mut (impl Sink<Message, Error = Error> + Unpin), m
 }
 
 /// `None` once the phone left or fell silent.
-async fn next(from: &mut (impl Stream<Item = Result<Message, Error>> + Unpin)) -> Option<Message> {
+pub(super) async fn next(from: &mut (impl Stream<Item = Result<Message, Error>> + Unpin)) -> Option<Message> {
     timeout(SILENCE, from.next()).await.ok()??.ok().filter(|m| !m.is_close())
 }
 

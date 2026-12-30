@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Seek, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::Duration;
 use tokio::sync::Notify;
 
@@ -36,6 +37,8 @@ struct Message {
     /// `None` until a recording is written down.
     you: Option<String>,
     sound: Option<File>,
+    /// Brings the words of `sound` when someone is writing it down already.
+    known: Option<mpsc::Receiver<String>>,
     failed: Option<String>,
     /// How often New had been asked for.
     page: u64,
@@ -52,6 +55,7 @@ impl Message {
     fn fail(&mut self, reason: impl Into<String>) {
         self.failed = Some(reason.into());
         self.sound = None;
+        self.known = None;
     }
 }
 
@@ -72,10 +76,10 @@ pub struct Queue {
 }
 
 impl Line {
-    fn push(&mut self, id: &str, you: Option<&str>, sound: Option<File>) {
+    fn push(&mut self, id: &str, you: Option<&str>, sound: Option<File>, known: Option<mpsc::Receiver<String>>) {
         self.remember(id);
         self.messages.push_back(Message {
-            id: id.into(), you: you.map(Into::into), sound, failed: None, page: self.page, stops: None, started: None,
+            id: id.into(), you: you.map(Into::into), sound, known, failed: None, page: self.page, stops: None, started: None,
         });
     }
 
@@ -156,14 +160,15 @@ impl Queue {
         line.settle(desk);
         line.room()?;
         let first = !desk.running && !desk.asking && line.messages.iter().all(|m| m.failed.is_some());
-        line.push(id, Some(text), None);
+        line.push(id, Some(text), None, None);
         line.settle(desk);
         self.changed.notify_one();
         Ok(if first { "running" } else { "waiting" })
     }
 
-    /// Answers whether someone has to start writing recordings down, with [`Self::hear`].
-    pub fn voice(&self, desk: &Desk, id: &str, pcm: &[u8]) -> Result<bool, Reply> {
+    /// Answers whether someone has to start writing recordings down, with [`Self::hear`]. If `known` is
+    /// dropped without words, this recording is written down like the others.
+    pub fn voice(&self, desk: &Desk, id: &str, pcm: &[u8], known: Option<mpsc::Receiver<String>>) -> Result<bool, Reply> {
         check(id)?;
         let mut line = self.line.lock();
         if line.knows(id) { return Ok(false); }
@@ -175,25 +180,28 @@ impl Queue {
             tracing::warn!("Could not keep a recording: {e:#}");
             Reply::error("503 Service Unavailable", "Your Mac couldn't keep this recording. Its disk may be full.")
         })?;
-        line.push(id, None, Some(sound));
+        line.push(id, None, Some(sound), known);
         line.settle(desk);
         Ok(!std::mem::replace(&mut line.hearing, true))
     }
 
+    pub fn knows(&self, id: &str) -> bool { self.line.lock().knows(id) }
+    pub fn is_hearing(&self) -> bool { self.line.lock().hearing }
+
     /// Writes recordings down one after the other until none is left. `write` may take its time.
     pub async fn hear<W>(&self, phone: &Phone, write: W)
     where W: Fn(File) -> Result<String, String> + Clone + Send + 'static {
-        while let Some((id, sound)) = self.next_sound() {
+        while let Some((id, sound, known)) = self.next_sound() {
             let write = write.clone();
-            let words = tokio::task::spawn_blocking(move || write(sound)).await;
+            let words = tokio::task::spawn_blocking(move || known.and_then(|k| k.recv().ok()).map_or_else(|| write(sound), Ok)).await;
             self.heard(&phone.desk(), &id, words.unwrap_or_else(|_| Err("The speech model didn't answer. Try again.".into())));
             tokio::time::sleep(PAUSE).await;
         }
     }
 
-    fn next_sound(&self) -> Option<(String, File)> {
+    fn next_sound(&self) -> Option<(String, File, Option<mpsc::Receiver<String>>)> {
         let mut line = self.line.lock();
-        let next = line.messages.iter_mut().find_map(|m| Some((m.id.clone(), m.sound.take()?)));
+        let next = line.messages.iter_mut().find_map(|m| Some((m.id.clone(), m.sound.take()?, m.known.take())));
         line.hearing = next.is_some();
         next
     }
@@ -318,7 +326,7 @@ impl Phone {
         }
     }
 
-    pub(super) fn desk(&self) -> Desk<'_> {
+    pub(in crate::phone) fn desk(&self) -> Desk<'_> {
         Desk {
             hub: &self.hub,
             traces: &self.harness.traces,
@@ -408,10 +416,10 @@ mod tests {
         }
         /// The text is also the id.
         fn text(&self, text: &str) -> &'static str { self.queue.text(&self.desk(), text, text).ok().unwrap() }
-        fn voice(&self, id: &str) { self.queue.voice(&self.desk(), id, id.as_bytes()).ok().unwrap(); }
+        fn voice(&self, id: &str) { self.queue.voice(&self.desk(), id, id.as_bytes(), None).ok().unwrap(); }
         /// Writes down the oldest recording, whose id has to be this.
         fn heard(&self, id: &str, words: Result<&str, &str>) {
-            let (next, mut sound) = self.queue.next_sound().unwrap();
+            let (next, mut sound, _) = self.queue.next_sound().unwrap();
             assert_eq!((next.as_str(), std::io::read_to_string(&mut sound).unwrap().as_str()), (id, id));
             self.queue.heard(&self.desk(), id, words.map(Into::into).map_err(Into::into));
         }
@@ -482,7 +490,7 @@ mod tests {
         (dive.asking, dive.locked) = (false, true);
         assert_eq!(dive.next(), None);
         assert_eq!(dive.queue.text(&dive.desk(), "b", "Open Chrome").err().map(|r| r.status), Some("423 Locked"));
-        assert_eq!(dive.queue.voice(&dive.desk(), "c", b"").err().map(|r| r.status), Some("423 Locked"));
+        assert_eq!(dive.queue.voice(&dive.desk(), "c", b"", None).err().map(|r| r.status), Some("423 Locked"));
         assert_eq!(dive.now("Open mail"), Some("423 Locked"));
         assert_eq!(dive.waiting(), list(&[("Open mail", "waiting")]));
         dive.locked = false;
@@ -537,7 +545,7 @@ mod tests {
         let dive = Fake::new();
         dive.voice("v1");
         dive.text("Open mail");
-        let (id, _sound) = dive.queue.next_sound().unwrap();
+        let (id, ..) = dive.queue.next_sound().unwrap();
         assert_eq!(dive.queue.stop(&dive.desk()), 2);
         dive.queue.heard(&dive.desk(), &id, Ok("Open Chrome".into()));
         assert_eq!((dive.waiting(), dive.next()), (vec![], None));
@@ -639,7 +647,7 @@ mod tests {
         let mut dive = Fake::new();
         dive.running = true;
         for n in 0..MOST { if n % 2 == 0 { dive.voice(&n.to_string()) } else { dive.text(&n.to_string()); } }
-        assert_eq!(dive.queue.voice(&dive.desk(), "more", b"").err().map(|r| r.status), Some("429 Too Many Requests"));
+        assert_eq!(dive.queue.voice(&dive.desk(), "more", b"", None).err().map(|r| r.status), Some("429 Too Many Requests"));
         assert_eq!(dive.queue.text(&dive.desk(), "more", "more").err().map(|r| r.status), Some("429 Too Many Requests"));
         dive.queue.text(&dive.desk(), "s", "Stop").ok().expect("Stop always gets through");
         assert_eq!(dive.text("more"), "waiting");

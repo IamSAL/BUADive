@@ -2,25 +2,20 @@
 //!
 //! One loop does everything, so a picture, an answer and a key press never wait for a lock. What
 //! goes to the phone has a sender of its own: a slow line must not hold up what the phone says.
-use super::socket::send;
+use super::socket::{LOCKED, Phones, REPLACED, close, send};
 use anyhow::{Context, Result};
 use buadive_cursor::remote::{Ask, Button, Camera, Desk, Display, Flow, Hands, Shot, Tell, View};
 use futures_util::{Sink, Stream, StreamExt};
-use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::{Error, Message};
 
-pub(super) const REPLACED: u16 = 4002;
 pub(super) const NOT_ALLOWED: u16 = 4003;
-pub(super) const LOCKED: u16 = 4004;
 pub(super) const NO_RECORDING: u16 = 4005;
 pub(super) const NO_ACCESS: u16 = 4006;
 /// The WebSocket code for a server that failed.
@@ -85,21 +80,6 @@ impl Mac for ThisMac {
     }
 }
 
-/// The one session each phone may have.
-#[derive(Default)]
-pub(super) struct Turns(Mutex<HashMap<String, oneshot::Sender<()>>>);
-
-impl Turns {
-    /// Ends the phone's session before this one. The answer comes when a later one ends this.
-    fn take(&self, phone: &str) -> oneshot::Receiver<()> {
-        let (end, ended) = oneshot::channel();
-        let mut turns = self.0.lock();
-        turns.retain(|_, end| !end.is_closed());
-        turns.insert(phone.to_owned(), end);
-        ended
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 enum Said {
@@ -130,7 +110,7 @@ impl From<Side> for Button {
 /// Stays until the phone leaves. The answer is what to close with.
 pub(super) async fn serve(
     to_phone: &mut (impl Sink<Message, Error = Error> + Unpin), from_phone: &mut (impl Stream<Item = Result<Message, Error>> + Unpin),
-    phone: &str, allowed: bool, mac: Arc<dyn Mac>, turns: &Turns,
+    phone: &str, allowed: bool, mac: Arc<dyn Mac>, turns: &Phones,
 ) -> Option<CloseFrame> {
     if !allowed { return close(NOT_ALLOWED, "This phone hasn't signed in to the Mac yet"); }
     if let Some(refused) = refusal(&*mac) { return Some(refused); }
@@ -145,10 +125,6 @@ pub(super) async fn serve(
         _ = write => None,
         _ = replaced => close(REPLACED, "Control was opened again on this phone"),
     }
-}
-
-fn close(code: u16, reason: &'static str) -> Option<CloseFrame> {
-    Some(CloseFrame { code: code.into(), reason: reason.into() })
 }
 
 fn refusal(mac: &dyn Mac) -> Option<CloseFrame> {

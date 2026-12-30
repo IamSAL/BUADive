@@ -4,13 +4,13 @@ use anyhow::Context;
 use buadive_agent::harness::{Activity, LiveStatus};
 use buadive_core::{SpeechModel, VoiceConfig};
 use buadive_voice::ContextSpeechCorrector;
-use queue::QUEUE;
+pub(super) use queue::QUEUE;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::Read;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, mpsc};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -121,14 +121,30 @@ async fn text(request: &Request, phone: &Phone) -> Result<Reply, Reply> {
 
 async fn voice(request: &Request, phone: &Phone) -> Result<Reply, Reply> {
     let id = request.query.split('&').find_map(|part| part.strip_prefix("id=")).unwrap_or_default();
-    if QUEUE.voice(&phone.desk(), id, &request.body)? {
+    keep_voice(phone, id, &request.body, None)?;
+    Ok(Reply::json("202 Accepted", json!({ "state": "hearing" })))
+}
+
+/// Puts a recording in the queue. `known` may bring its words, see [`Queue::voice`](queue::Queue::voice).
+pub(super) fn keep_voice(phone: &Phone, id: &str, pcm: &[u8], known: Option<mpsc::Receiver<String>>) -> Result<(), Reply> {
+    if QUEUE.voice(&phone.desk(), id, pcm, known)? {
         let phone = phone.clone();
         tokio::spawn(async move {
             let ears = phone.clone();
             QUEUE.hear(&phone, move |sound| write_down(&ears, sound)).await;
         });
     }
-    Ok(Reply::json("202 Accepted", json!({ "state": "hearing" })))
+    Ok(())
+}
+
+/// The words so far of someone who is still talking, one at a time. `None` when the speech model is needed
+/// for something else.
+pub(super) fn preview(phone: &Phone, pcm: &[u8]) -> Option<String> {
+    static ONE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _one = ONE.try_lock()?;
+    let words = phone.voice.transcribe_if_free(samples(pcm)).recv_timeout(Duration::from_secs(300)).ok()?.ok()?;
+    let voice = phone.config.read().voice.clone();
+    Some(correct(phone.voice.corrector(), &voice, words))
 }
 
 fn write_down(phone: &Phone, mut sound: File) -> Result<String, String> {
@@ -520,7 +536,7 @@ mod tests {
 
     /// A recording of these words. They are read back by a fake speech model that takes a moment.
     fn record(phone: &Phone, words: &str) {
-        if QUEUE.voice(&phone.desk(), &buadive_core::Uuid::new_v4().to_string(), words.as_bytes()).ok().unwrap() {
+        if QUEUE.voice(&phone.desk(), &buadive_core::Uuid::new_v4().to_string(), words.as_bytes(), None).ok().unwrap() {
             let phone = phone.clone();
             tokio::spawn(async move {
                 QUEUE.hear(&phone, |mut sound: File| {
@@ -532,6 +548,42 @@ mod tests {
                 }).await;
             });
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "writes to the home folder: point HOME at a temporary buadive-test- folder first"]
+    async fn live_talk_goes_through_the_same_queue_as_recordings() {
+        use crate::phone::live::Ears;
+        let _alone = alone().await;
+        let phone = phone();
+        phone.harness.live_status.write().running = true;
+        let (tell, known) = mpsc::channel();
+        phone.take("a", &[0; 3200], Some(known)).ok().unwrap();
+        // Nobody else brings its words. The speech model is off in tests, so it says so.
+        phone.take("b", &[0; 3200], Some(mpsc::channel().1)).ok().unwrap();
+        assert_eq!(call(&phone, "POST", "/api/voice?id=a", "sound").await.status, "202 Accepted");
+        phone.take("b", &[0; 3200], None).ok().unwrap();
+        assert_eq!((phone.knows("a"), phone.knows("c"), phone.busy()), (true, false, true));
+        assert_eq!(phone.preview(&[0; 3200]), None);
+        let state = super::state(&phone);
+        assert_eq!(state["queue"].as_array().unwrap().iter().map(|m| m["state"].as_str().unwrap()).collect::<Vec<_>>(), ["hearing", "hearing"]);
+        tell.send(" Open mail ".into()).unwrap();
+        let state = until(&phone, "both are done", |s| s["queue"][1]["state"] == "failed").await;
+        assert_eq!((&state["queue"][0]["you"], &state["queue"][0]["state"]), (&json!("Open mail"), &json!("waiting")));
+        assert!(state["queue"][1]["reason"].as_str().unwrap().contains("speech model isn't ready"), "{state}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!phone.busy());
+
+        // A Stop ends the task and what was said before it, also when its words were known.
+        let (tell, known) = mpsc::channel();
+        tell.send("Stop.".into()).unwrap();
+        phone.take("stop", &[0; 3200], Some(known)).ok().unwrap();
+        until(&phone, "Stop is heard", |_| phone.hub.is_cancelled()).await;
+        assert!(super::state(&phone)["queue"].as_array().unwrap().iter().all(|m| m["state"] == "failed"));
+        LOCKED.store(true, Ordering::SeqCst);
+        assert!(phone.locked());
+        assert_eq!(phone.take("d", &[0; 3200], None).err().unwrap().status, "423 Locked");
+        LOCKED.store(false, Ordering::SeqCst);
     }
 
     async fn until(phone: &Phone, what: &str, seen: impl Fn(&Value) -> bool) -> Value {

@@ -39,6 +39,7 @@ enum VoiceCmd {
     StopListening,
     SetDevice(Option<String>),
     Transcribe(Vec<f32>, mpsc::Sender<Result<String>>),
+    TranscribeIfFree(Vec<f32>, mpsc::Sender<Result<String>>),
     Shutdown,
 }
 
@@ -186,6 +187,13 @@ impl VoiceEngine {
     pub fn transcribe(&self, samples_16k: Vec<f32>) -> mpsc::Receiver<Result<String>> {
         let (tx, rx) = mpsc::channel();
         let _ = self.tx.send(VoiceCmd::Transcribe(samples_16k, tx));
+        rx
+    }
+
+    /// Like [`Self::transcribe`], but gives up without an answer while someone talks at the microphone.
+    pub fn transcribe_if_free(&self, samples_16k: Vec<f32>) -> mpsc::Receiver<Result<String>> {
+        let (tx, rx) = mpsc::channel();
+        let _ = self.tx.send(VoiceCmd::TranscribeIfFree(samples_16k, tx));
         rx
     }
 
@@ -469,7 +477,7 @@ fn run_with_config(
                     let retry = Instant::now() + Duration::from_secs(2);
                     while listening_flag.load(Ordering::SeqCst) {
                         match cmd_rx.recv_timeout(retry.saturating_duration_since(Instant::now())) {
-                            Ok(VoiceCmd::Transcribe(samples, reply)) => { let _ = reply.send(stt.transcribe(&samples)); }
+                            Ok(VoiceCmd::Transcribe(samples, reply) | VoiceCmd::TranscribeIfFree(samples, reply)) => { let _ = reply.send(stt.transcribe(&samples)); }
                             Ok(VoiceCmd::Reload(cfg)) => return Some(cfg),
                             Ok(VoiceCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => return None,
                             Ok(VoiceCmd::SetDevice(dev)) => { selected_device = dev; break; }
@@ -525,7 +533,7 @@ fn run_with_config(
                     listening_flag.store(false, Ordering::SeqCst);
                 }
             }
-            Ok(VoiceCmd::Transcribe(samples, reply)) => {
+            Ok(VoiceCmd::Transcribe(samples, reply) | VoiceCmd::TranscribeIfFree(samples, reply)) => {
                 if engine.is_none() && unloaded_for_idle && cfg.enabled {
                     engine = TranscribeEngine::load(
                         Path::new(&cfg.transcribe_dll_path),
@@ -750,7 +758,8 @@ fn run_continuous_listening(
                     switch_now = true;
                 }
                 VoiceCmd::StartListening => {}
-                VoiceCmd::Transcribe(samples, reply) => {
+                VoiceCmd::TranscribeIfFree(..) if stream_active => {}
+                VoiceCmd::Transcribe(samples, reply) | VoiceCmd::TranscribeIfFree(samples, reply) => {
                     let _ = reply.send(stt.transcribe(&samples));
                 }
             }

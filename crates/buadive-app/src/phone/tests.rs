@@ -21,6 +21,7 @@ struct Fake {
     says: Arc<Mutex<String>>,
     #[cfg(target_os = "macos")]
     mac: fast::FakeMac,
+    ears: talk::FakeEars,
 }
 
 impl App for Fake {
@@ -44,6 +45,10 @@ impl App for Fake {
     #[cfg(target_os = "macos")]
     fn mac(&self) -> Arc<dyn control::Mac> {
         Arc::new(self.mac.clone())
+    }
+
+    fn ears(&self) -> Arc<dyn super::live::Ears> {
+        Arc::new(self.ears.clone())
     }
 }
 
@@ -448,7 +453,7 @@ async fn only_the_owner_gets_in_and_only_the_page_can_send() {
         let raw = format!("{path} HTTP/1.1\r\n{headers}Cookie: dive={cookie}\r\n\r\n");
         assert_eq!(send(mac.connect().await, raw.as_bytes()).await.status, status, "{raw}");
     }
-    for path in ["/api/state", "/api/events", "/api/vnc", "/api/control", "/api/phone", "/app.apk", "/api/nothing", "/favicon.ico"] {
+    for path in ["/api/state", "/api/events", "/api/vnc", "/api/control", "/api/live", "/api/phone", "/app.apk", "/api/nothing", "/favicon.ico"] {
         let raw = format!("GET {path} HTTP/1.1\r\n{host}{login}{socket}{own}\r\n");
         assert_eq!(send(mac.connect().await, raw.as_bytes()).await.status, 401, "{path}");
     }
@@ -1257,5 +1262,384 @@ mod fast {
             if let Some(Told::Closed(code)) = phone.hear(6000).await { break code; }
         };
         assert_eq!((code, fake.starts() - before), (1011, 5));
+    }
+}
+
+mod talk {
+    use super::*;
+    use buadive_voice::{SimpleVad, TranscribeEngine, VadEngine};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+
+    struct Taken { id: String, pcm: Vec<u8>, known: Option<mpsc::Receiver<String>> }
+
+    /// Stands in for the queue and the speech model.
+    #[derive(Default)]
+    pub struct Facts {
+        locked: AtomicBool,
+        busy: AtomicBool,
+        full: AtomicBool,
+        /// The speech model finds no words.
+        silent: AtomicBool,
+        /// How long the speech model takes, in milliseconds.
+        slow: AtomicUsize,
+        asked: Mutex<Vec<Vec<u8>>>,
+        at_once: AtomicUsize,
+        taken: Mutex<Vec<Taken>>,
+        /// The real ones instead, from this folder.
+        pack: Mutex<Option<PathBuf>>,
+        model: Mutex<Option<TranscribeEngine>>,
+    }
+
+    #[derive(Clone, Default)]
+    pub struct FakeEars(Arc<Facts>);
+
+    impl std::ops::Deref for FakeEars {
+        type Target = Facts;
+        fn deref(&self) -> &Facts { &self.0 }
+    }
+
+    impl live::Ears for FakeEars {
+        fn locked(&self) -> bool { self.locked.load(Ordering::SeqCst) }
+        fn detector(&self) -> VadEngine {
+            match &*self.pack.lock() {
+                Some(pack) => VadEngine::load_or_fallback(&pack.join("silero_vad.onnx"), 1000, 32),
+                None => VadEngine::Fallback(SimpleVad::new(1000, 32)),
+            }
+        }
+        fn busy(&self) -> bool { self.busy.load(Ordering::SeqCst) }
+        fn preview(&self, pcm: &[u8]) -> Option<String> {
+            assert_eq!(self.at_once.fetch_add(1, Ordering::SeqCst), 0, "one at a time");
+            self.asked.lock().push(pcm.to_vec());
+            std::thread::sleep(Duration::from_millis(self.slow.load(Ordering::SeqCst) as u64));
+            let words = match &mut *self.model.lock() {
+                Some(model) => model.transcribe(&floats(pcm)).ok(),
+                None if self.silent.load(Ordering::SeqCst) => Some(String::new()),
+                None => Some(format!(" {} bytes ", pcm.len())),
+            };
+            self.at_once.fetch_sub(1, Ordering::SeqCst);
+            words
+        }
+        fn knows(&self, id: &str) -> bool { self.taken.lock().iter().any(|t| t.id == id) }
+        fn take(&self, id: &str, pcm: &[u8], known: Option<mpsc::Receiver<String>>) -> Result<(), Reply> {
+            if self.full.load(Ordering::SeqCst) { return Err(Reply::error("429 Too Many Requests", "Enough")); }
+            self.taken.lock().push(Taken { id: id.into(), pcm: pcm.into(), known });
+            Ok(())
+        }
+    }
+
+    fn floats(pcm: &[u8]) -> Vec<f32> {
+        pcm.chunks_exact(2).map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.).collect()
+    }
+
+    /// Sound of this loudness. 1 is quiet.
+    fn sound(seconds: f64, loud: i16) -> Vec<i16> {
+        (0..(seconds * 16_000.) as i32).map(|n| if n % 13 < 6 { loud } else { -loud }).collect()
+    }
+
+    struct Line { socket: WebSocketStream<TcpStream>, sent: usize }
+
+    impl Line {
+        async fn open(mac: &Mac, cookie: &str) -> Self {
+            Self { socket: mac.socket("/api/live", cookie).await, sent: 0 }
+        }
+
+        async fn raw(&mut self, number: usize, sound: &[u8]) {
+            let _ = self.socket.send(Message::binary([&(number as u32).to_be_bytes(), sound].concat())).await;
+        }
+
+        async fn sound(&mut self, sound: &[i16]) {
+            for part in sound.chunks(1600) {
+                self.raw(self.sent, &part.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>()).await;
+                self.sent += part.len();
+            }
+        }
+
+        async fn take(&mut self, id: &str, from: u64, to: u64) -> Value {
+            self.socket.send(Message::text(json!({ "t": "take", "id": id, "from": from, "to": to }).to_string())).await.unwrap();
+            loop {
+                let told = self.hear(2000).await.expect("no answer");
+                if told["id"] == id { return told; }
+            }
+        }
+
+        /// What the Mac says next. A number is what it closed with.
+        async fn hear(&mut self, wait: u64) -> Option<Value> {
+            timeout(Duration::from_millis(wait), async {
+                loop {
+                    match self.socket.next().await {
+                        Some(Ok(Message::Text(text))) => return serde_json::from_str(&text).unwrap(),
+                        Some(Ok(Message::Close(why))) => return json!(why.map_or(0, |w| w.code.into())),
+                        Some(Ok(_)) => {}
+                        other => panic!("{other:?}"),
+                    }
+                }
+            }).await.ok()
+        }
+
+        async fn next(&mut self, kind: &str) -> Value {
+            loop {
+                let told = self.hear(3000).await.unwrap_or_else(|| panic!("no {kind}"));
+                if told["t"] == kind { return told; }
+                assert!(!told.is_number(), "closed with {told}");
+            }
+        }
+
+        async fn end(&mut self) -> u64 {
+            loop {
+                if let Some(code) = self.hear(1500).await.expect("still open").as_u64() { return code; }
+            }
+        }
+    }
+
+    async fn ready() -> (Mac, String, FakeEars) {
+        let mac = Mac::new(PhoneMode::Tailscale);
+        let cookie = mac.pair("OnePlus").await;
+        let ears = mac.app.ears.clone();
+        (mac, cookie, ears)
+    }
+
+    #[tokio::test]
+    async fn a_sentence_becomes_a_message_without_being_written_down_twice() {
+        let (mac, cookie, ears) = ready().await;
+        let mut phone = Line::open(&mac, &cookie).await;
+        phone.sound(&sound(1., 1)).await;
+        phone.sound(&sound(2., 3000)).await;
+        let words = phone.next("words").await;
+        assert_eq!((&words["from"], words["text"].as_str().unwrap().ends_with(" bytes")), (&json!(0), true));
+        phone.sound(&sound(0.5, 1)).await;
+        assert_eq!(phone.next("words").await["from"], 0);
+        phone.sound(&sound(0.5, 1)).await;
+        let at = phone.next("pause").await["at"].as_u64().unwrap();
+        assert!((48_000 + 5120..48_000 + 5632).contains(&at), "{at}");
+
+        assert_eq!(phone.take("a", 0, at).await, json!({ "t": "taken", "id": "a" }));
+        assert_eq!(phone.take("a", 0, at).await, json!({ "t": "taken", "id": "a" }), "its sound is gone, but it is known");
+        let first = ears.taken.lock().remove(0);
+        assert!((38_000 * 2..43_008 * 2).contains(&first.pcm.len()), "a second of quiet is left out: {}", first.pcm.len());
+        assert_eq!(first.known.unwrap().recv().unwrap().trim(), format!("{} bytes", first.pcm.len()));
+        assert_eq!(ears.asked.lock().iter().filter(|pcm| **pcm == first.pcm).count(), 1);
+        assert_eq!(phone.hear(300).await, None);
+
+        // Finished by hand in the middle of a word: nobody has heard exactly this yet.
+        phone.sound(&sound(1.5, 3000)).await;
+        assert_eq!(phone.next("words").await["from"], at);
+        let end = phone.sent as u64;
+        assert_eq!(phone.take("b", at, end - 100).await["t"], "taken");
+        assert!(ears.taken.lock()[0].known.is_none());
+        for (from, to) in [(0, at), (at, end - 100), (end - 100, end + 1), (end, end), (end, 5)] {
+            let refused = phone.take("c", from, to).await;
+            assert_eq!((&refused["t"], &refused["status"]), (&json!("refused"), &json!(410)), "{from} {to}");
+        }
+        ears.full.store(true, Ordering::SeqCst);
+        assert_eq!(phone.take("d", end - 100, end).await, json!({ "t": "refused", "id": "d", "status": 429, "error": "Enough" }));
+        ears.full.store(false, Ordering::SeqCst);
+        assert_eq!(phone.take("d", end - 100, end).await["t"], "taken", "a refused one may be sent again");
+    }
+
+    #[tokio::test]
+    async fn words_on_their_way_go_along_with_the_message() {
+        let (mac, cookie, ears) = ready().await;
+        ears.slow.store(700, Ordering::SeqCst);
+        let mut phone = Line::open(&mac, &cookie).await;
+        phone.sound(&sound(0.5, 3000)).await;
+        phone.sound(&sound(0.9, 1)).await;
+        let at = phone.next("pause").await["at"].as_u64().unwrap();
+        assert_eq!(phone.take("a", 0, at + 1).await["t"], "taken");
+        let taken = ears.taken.lock().remove(0);
+        assert_eq!(ears.at_once.load(Ordering::SeqCst), 1, "still at it");
+        drop(phone);
+        let words = tokio::task::spawn_blocking(move || taken.known.unwrap().recv()).await.unwrap();
+        assert_eq!(words.unwrap().trim(), format!("{} bytes", taken.pcm.len() - 2), "one sample more is no other sentence, also when the phone leaves");
+    }
+
+    #[tokio::test]
+    async fn a_noise_the_speech_model_finds_no_words_in_is_no_sentence() {
+        let (mac, cookie, ears) = ready().await;
+        ears.silent.store(true, Ordering::SeqCst);
+        let mut phone = Line::open(&mac, &cookie).await;
+        phone.sound(&sound(0.5, 3000)).await;
+        phone.sound(&sound(0.5, 1)).await;
+        assert_eq!(phone.hear(300).await, None);
+        phone.sound(&sound(1., 1)).await;
+        assert_eq!(phone.hear(300).await, None);
+        ears.silent.store(false, Ordering::SeqCst);
+        phone.sound(&sound(0.5, 3000)).await;
+        phone.sound(&sound(1., 1)).await;
+        let at = phone.next("pause").await["at"].as_u64().unwrap();
+        assert_eq!(phone.take("a", 0, at).await["t"], "taken");
+        assert!(ears.taken.lock()[0].pcm.len() < 2 * 16_000 * 2, "only the words");
+    }
+
+    #[tokio::test]
+    async fn previews_wait_for_real_messages_and_for_a_slow_model() {
+        let (mac, cookie, ears) = ready().await;
+        ears.busy.store(true, Ordering::SeqCst);
+        let mut phone = Line::open(&mac, &cookie).await;
+        phone.sound(&sound(2., 3000)).await;
+        assert_eq!(phone.hear(500).await, None);
+        assert_eq!(ears.asked.lock().len(), 0);
+        ears.busy.store(false, Ordering::SeqCst);
+        ears.slow.store(500, Ordering::SeqCst);
+        for _ in 0..25 {
+            phone.sound(&sound(0.1, 3000)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let asked = ears.asked.lock().len();
+        assert!((2..=3).contains(&asked), "{asked} in 2.5 s, each half a second and then a rest");
+    }
+
+    #[tokio::test]
+    async fn live_ends_with_the_lock_the_phone_and_a_newer_one() {
+        let (mac, cookie, ears) = ready().await;
+        ears.locked.store(true, Ordering::SeqCst);
+        assert_eq!(Line::open(&mac, &cookie).await.end().await, 4004);
+        ears.locked.store(false, Ordering::SeqCst);
+        let mut phone = Line::open(&mac, &cookie).await;
+        phone.sound(&sound(1., 3000)).await;
+        ears.locked.store(true, Ordering::SeqCst);
+        assert_eq!(phone.end().await, 4004);
+        ears.locked.store(false, Ordering::SeqCst);
+
+        let second = mac.pair("Second").await;
+        let mut other = Line::open(&mac, &second).await;
+        let mut old = Line::open(&mac, &cookie).await;
+        old.sound(&sound(0.2, 1)).await;
+        let mut new = Line::open(&mac, &cookie).await;
+        assert_eq!(old.end().await, 4002);
+        for phone in [&mut other, &mut new] {
+            phone.sound(&sound(0.5, 3000)).await;
+            phone.sound(&sound(1., 1)).await;
+            phone.next("pause").await;
+        }
+        let id = mac.access.status().devices.iter().find(|d| d.name == "OnePlus").unwrap().id.clone();
+        let at = Instant::now();
+        mac.access.remove(&id);
+        new.end().await;
+        assert!(at.elapsed() < Duration::from_secs(1));
+        assert!(other.take("a", 0, 100).await["t"] == "taken", "the other phone stays");
+    }
+
+    #[tokio::test]
+    async fn a_phone_that_breaks_the_rules_is_let_go() {
+        let (mac, cookie, _) = ready().await;
+        for (what, number, sound) in [("half a sample", 0, &[1, 2, 3][..]), ("a gap", 1601, &[0, 0]), ("a repeat", 0, &[0, 0])] {
+            let mut phone = Line::open(&mac, &cookie).await;
+            phone.sound(&sound_of_quiet()).await;
+            phone.raw(number, sound).await;
+            assert_eq!(phone.end().await, 1008, "{what}");
+        }
+        for bad in [Message::binary(vec![0, 0]), Message::text("nonsense"), Message::text("{\"t\":\"take\",\"id\":\"a\",\"from\":-1,\"to\":2}")] {
+            let mut phone = Line::open(&mac, &cookie).await;
+            phone.socket.send(bad.clone()).await.unwrap();
+            assert_eq!(phone.end().await, 1008, "{bad}");
+        }
+        let mut phone = Line::open(&mac, &cookie).await;
+        let at = Instant::now();
+        phone.sound(&sound(119., 1)).await;
+        assert_eq!(phone.hear(300).await, None, "a phone may catch up");
+        phone.sound(&sound(10., 1)).await;
+        assert_eq!(phone.end().await, 1008);
+        assert!(at.elapsed() < Duration::from_secs(8), "{:?}", at.elapsed());
+    }
+
+    fn sound_of_quiet() -> Vec<i16> { sound(0.1, 1) }
+
+    fn pack() -> PathBuf { std::env::var_os("BUADIVE_VOICE_PACK").expect("set BUADIVE_VOICE_PACK to a folder with the voice pack").into() }
+
+    /// Spoken into a file, never aloud, without the quiet around it.
+    fn say(dir: &std::path::Path, voice: &str, text: &str) -> Vec<i16> {
+        let (aiff, wav) = (dir.join("said.aiff"), dir.join("said.wav"));
+        assert!(std::process::Command::new("/usr/bin/say").args(["-v", voice, "-o"]).arg(&aiff).arg(text).status().unwrap().success());
+        assert!(std::process::Command::new("/usr/bin/afconvert").args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"]).arg(&aiff).arg(&wav).status().unwrap().success());
+        let file = std::fs::read(&wav).unwrap();
+        let data = file.windows(4).position(|w| w == b"data").unwrap() + 8;
+        let all: Vec<i16> = file[data..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        let loud = |s: &i16| s.unsigned_abs() > 200;
+        all[all.iter().position(loud).unwrap()..=all.iter().rposition(loud).unwrap()].to_vec()
+    }
+
+    /// The pauses the Mac tells about while this is spoken at normal speed, and how long after the last word.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs BUADIVE_VOICE_PACK, a folder with the voice pack"]
+    async fn real_speech_is_cut_at_its_pauses_only() {
+        let (mac, _, ears) = ready().await;
+        *ears.pack.lock() = Some(pack());
+        let mut lines = JoinSet::new();
+        let mac = Arc::new(mac);
+        for voice in ["Samantha", "Daniel"] {
+            for noise in [0., 0.03, 0.1] {
+                let cookie = mac.pair(&format!("{voice} {noise}")).await;
+                let (mut all, mut words) = (sound(1., 1), Vec::new());
+                for (text, gap) in [("Open the mail app", 0.3), ("and find the message from Anna", 1.), ("Reply that Thursday works", 0.6),
+                    ("and add it to my calendar", 2.), ("Stop.", 1.), ("Then play some quiet music", 2.)] {
+                    all.extend(say(&mac.dir, voice, text));
+                    words.push((all.len(), gap));
+                    all.extend(sound(gap, 1));
+                }
+                // Reproducible hiss, as loud as this part of the speech.
+                let loud = (all.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>() / all.len() as f64).sqrt();
+                let mut dice = 1u32;
+                for s in &mut all {
+                    dice = dice.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    *s = s.saturating_add(((f64::from(dice) / f64::from(u32::MAX) - 0.5) * 3.4 * loud * noise) as i16);
+                }
+                let mac = Arc::clone(&mac);
+                lines.spawn(async move {
+                    let mut phone = Line::open(&mac, &cookie).await;
+                    let started = Instant::now();
+                    let mut cuts = Vec::new();
+                    for (n, part) in all.chunks(1600).enumerate() {
+                        let due = Duration::from_millis(100 * (n as u64 + 1));
+                        while let Some(told) = phone.hear(due.saturating_sub(started.elapsed()).as_millis() as u64).await {
+                            if told["t"] == "pause" { cuts.push((told["at"].as_u64().unwrap() as usize, started.elapsed())); }
+                        }
+                        phone.sound(part).await;
+                    }
+                    let ends: Vec<_> = words.iter().filter(|(_, gap)| *gap >= 1.).map(|(at, _)| *at).collect();
+                    println!("{voice}, noise {noise}: cut {:?} after the last word, told {:?} after it",
+                        cuts.iter().zip(&ends).map(|((at, _), end)| format!("{:.2}", (*at as f64 - *end as f64) / 16_000.)).collect::<Vec<_>>(),
+                        cuts.iter().zip(&ends).map(|((_, when), end)| format!("{:.2}", when.as_secs_f64() - *end as f64 / 16_000.)).collect::<Vec<_>>());
+                    assert_eq!(cuts.len(), ends.len(), "{cuts:?} {ends:?}");
+                    for ((at, when), end) in cuts.iter().zip(&ends) {
+                        assert!((*end..end + 12_000).contains(at), "{at} {end}");
+                        assert!(when.as_secs_f64() - (*end as f64 / 16_000.) < 1.2);
+                    }
+                });
+            }
+        }
+        while let Some(done) = lines.join_next().await { done.unwrap(); }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs BUADIVE_VOICE_PACK, a folder with the voice pack and Moonshine"]
+    async fn a_real_sentence_is_understood_while_it_is_said() {
+        let (mac, cookie, ears) = ready().await;
+        let pack = pack();
+        let model = TranscribeEngine::load(&pack.join(buadive_core::paths::TRANSCRIBE_LIB), &pack.join(buadive_core::SpeechModel::Moonshine.file_name()), 4, false).unwrap();
+        (*ears.model.lock(), *ears.pack.lock()) = (Some(model), Some(pack));
+        let said = say(&mac.dir, "Samantha", "Open the calendar and move the meeting with Anna to Thursday afternoon.");
+        let mut phone = Line::open(&mac, &cookie).await;
+        let started = Instant::now();
+        let mut at = None;
+        for (n, part) in [sound(0.5, 1), said.clone(), sound(2., 1)].concat().chunks(1600).enumerate() {
+            let due = Duration::from_millis(100 * (n as u64 + 1));
+            while let Some(told) = phone.hear(due.saturating_sub(started.elapsed()).as_millis() as u64).await {
+                println!("{:.2} s: {told}", started.elapsed().as_secs_f64());
+                if told["t"] == "pause" { at = told["at"].as_u64(); break; }
+            }
+            if at.is_some() { break; }
+            phone.sound(part).await;
+        }
+        assert_eq!(phone.take("a", 0, at.unwrap()).await["t"], "taken");
+        let taken = ears.taken.lock().remove(0);
+        let known = taken.known.map(|known| known.recv().unwrap());
+        println!("the last word ended at {:.2} s, the final words were there at {:.2} s: {known:?}", 0.5 + said.len() as f64 / 16_000., started.elapsed().as_secs_f64());
+        let asked = Instant::now();
+        let words = ears.model.lock().as_mut().unwrap().transcribe(&floats(&taken.pcm)).unwrap();
+        println!("writing it down alone takes {:.2} s", asked.elapsed().as_secs_f64());
+        assert_eq!(known, Some(words.clone()));
+        let words = words.to_lowercase();
+        for word in ["calendar", "meeting", "thursday", "afternoon"] { assert!(words.contains(word), "{words}"); }
     }
 }

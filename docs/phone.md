@@ -96,14 +96,14 @@ From the phone, JSON:
 - `{"t":"key","k":name,"down":bool}` with the names on the key rows (`"⌘"`, `"⌥"`, `"⌃"`, `"⇧"`, `"Esc"`, `"Tab"`, `"Space"`, `"Return"`, `"←"`, `"F5"`, …) or one character for its key on a US layout; `{"t":"text","s"}` types any text.
 - Everything held is let go when the socket closes, rests, or is silent for five seconds.
 
-- `/api/live`: a phone's hands-free talk while it goes on, described below. Closes with 4004 while the Mac is locked.
+- `/api/live`: a phone's hands-free talk while it goes on, described below. Closes with 4004 while the Mac is locked, 4002 when a newer session of the same phone took over, and 1008 for anything but this format or for more sound than two minutes plus the time since it opened.
 
 ### `/api/live`
 
 Live talk is cut into sentences, and each one becomes an ordinary voice message with its own `id`: it goes through the same queue, waits its turn, and Stop, Remove and failures work the same. The phone keeps every sentence until the Mac has it, so losing this socket loses nothing: the phone then finds the pauses itself and sends each sentence with `POST /api/voice`.
 
 - From the phone, binary: `u32` big-endian number of the first sample since the socket opened, then 16 kHz mono i16 little-endian PCM, about ten times a second.
-- From the phone, JSON: `{"t":"take","id","from","to"}` makes the samples from `from` up to `to` a voice message. It is answered with `{"t":"taken","id"}`, or `{"t":"refused","id","status","error"}` as `POST /api/voice` would. `id` works across both ways of sending, so a retry is safe. Messages the phone still had to send from before go first.
+- From the phone, JSON: `{"t":"take","id","from","to"}` makes the samples from `from` up to `to` a voice message. It is answered with `{"t":"taken","id"}`, or `{"t":"refused","id","status","error"}` as `POST /api/voice` would, or with status 410 when the Mac no longer has all of that sound, so the phone sends its own. Quiet before the first word is left out. `id` works across both ways of sending, so a retry is safe. Messages the phone still had to send from before go first.
 - From the Mac, JSON: `{"t":"pause","at":sample}` when a sentence seems finished, `{"t":"words","from":sample,"text"}` with what was understood since `from`, replacing earlier words for it. Words are a preview: they give way to real messages and to the Mac's own microphone, may come late or not at all, and are never run.
 - The Mac keeps at most the last two minutes of sound, forgets what was taken, and stores nothing.
 

@@ -25,6 +25,7 @@ mod actions;
 mod assets;
 #[cfg(target_os = "macos")]
 mod control;
+mod live;
 mod net;
 mod pair;
 pub mod setup;
@@ -64,6 +65,7 @@ trait App: Clone + Send + Sync + 'static {
     fn respond(&self, request: Request) -> impl Future<Output = Option<Reply>> + Send;
     #[cfg(target_os = "macos")]
     fn mac(&self) -> Arc<dyn control::Mac>;
+    fn ears(&self) -> Arc<dyn live::Ears>;
 }
 
 impl App for Phone {
@@ -78,6 +80,10 @@ impl App for Phone {
     #[cfg(target_os = "macos")]
     fn mac(&self) -> Arc<dyn control::Mac> {
         Arc::new(control::ThisMac)
+    }
+
+    fn ears(&self) -> Arc<dyn live::Ears> {
+        Arc::new(self.clone())
     }
 }
 
@@ -195,7 +201,8 @@ struct Site<A> {
     pin: Option<String>,
     screen_sharing: SocketAddr,
     #[cfg(target_os = "macos")]
-    turns: control::Turns,
+    turns: socket::Phones,
+    talking: socket::Phones,
 }
 
 async fn listen<A: App>(app: &A, access: &Arc<Access>, machine: &Machine, route: &Route) -> Result<JoinSet<()>> {
@@ -207,7 +214,8 @@ async fn listen<A: App>(app: &A, access: &Arc<Access>, machine: &Machine, route:
     let site = Site {
         app: app.clone(), access: Arc::clone(access), route: route.clone(), pin, screen_sharing: machine.screen_sharing,
         #[cfg(target_os = "macos")]
-        turns: control::Turns::default(),
+        turns: Default::default(),
+        talking: Default::default(),
     };
     let mut task = JoinSet::new();
     task.spawn(accept(listener, tls, Arc::new(site)));
