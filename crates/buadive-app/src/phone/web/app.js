@@ -499,7 +499,7 @@ const handlers = {
 };
 async function answer(id, allow, b) {
   const both = b.parentElement.querySelectorAll('button'); both.forEach(x => x.disabled = true);
-  try { await post('/api/approval', { id: s.state.approval?.id ?? id, allow }); if (String(s.state.approval?.id) === id) { s.state = { ...s.state, approval: null }; update(); $('.talk')?.focus({ preventScroll: true }); } }
+  try { await post('/api/approval', { id, allow }); if (String(s.state.approval?.id) === id) { s.state = { ...s.state, approval: null }; update(); $('.talk')?.focus({ preventScroll: true }); } }
   catch (e) { both.forEach(x => x.disabled = false); toast(e.status === 409 ? 'That was already answered.' : e.message); if (e.status === 409) link.kick(); }
 }
 app.addEventListener('click', e => {

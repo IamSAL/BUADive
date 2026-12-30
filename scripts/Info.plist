@@ -13,6 +13,7 @@
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSLocalNetworkUsageDescription</key><string>BUA Dive looks for your router to recognize your own Wi-Fi when you use it from a phone.</string>
     <key>NSMicrophoneUsageDescription</key><string>BUA Dive listens for your spoken commands. Speech is transcribed on this Mac.</string>
 </dict>
 </plist>

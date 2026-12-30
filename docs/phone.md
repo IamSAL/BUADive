@@ -35,8 +35,8 @@ Wrong codes are rate limited with 429. Codes and tokens come from the system's r
 |---|---|---|
 | `GET /api/state` | | `State` |
 | `GET /api/screen.jpg` | | JPEG, or 503 with a reason |
-| `POST /api/text` | `{"id","text"}` | `{"heard"}`, 423 while the Mac is locked |
-| `POST /api/voice?id=…` | 16 kHz mono i16 little-endian PCM, at most two minutes | `{"heard"}`, 422 `{"reason":"silence"}`, 423, 503 |
+| `POST /api/text` | `{"id","text"}` | `{"heard"}`, 423 while the Mac is locked, 413 over 64 KB |
+| `POST /api/voice?id=…` | 16 kHz mono i16 little-endian PCM, at most two minutes | `{"heard"}`, 422 `{"reason":"silence"}`, 423, 503, 409 when Stop came first |
 | `POST /api/stop` | | `{}` |
 | `POST /api/new` | | `{}`; the next command starts a fresh thread |
 | `GET /api/threads` | | `{"threads":[{"id","title","count","at","open","running"}]}` newest first |
@@ -73,4 +73,4 @@ Thread { id: string|null, turns: [{id, you, dive: string|null, ok: bool|null, at
 
 ## Bridge offered by the Android app
 
-`window.DiveApp`, absent elsewhere: `version()`, `notifications()` → `"on"|"off"|"blocked"`, `askNotifications()`, `background()` → bool, `askBackground()`, `openSettings()`, `setAlerts(approvals: bool, finished: bool)`, `alerts()` → JSON `{"approvals","finished"}`, `keepAwake(on: bool)`, `scan()`, `forget()`. After any permission question the app calls `window.diveAppChanged?.()`.
+`window.DiveApp`, absent elsewhere: `version()`, `notifications()` → `"on"|"off"|"blocked"`, `askNotifications()`, `background()` → bool, `askBackground()`, `openSettings()`, `setAlerts(approvals: bool, finished: bool)`, `alerts()` → JSON `{"approvals","finished"}`, `keepAwake(on: bool)`, `scan()`, `forget()`, and three that replace browser features a WebView lacks: `clipboard()` → the phone's copied text, `speak(text)`, `stopSpeaking()`. After any permission question the app calls `window.diveAppChanged?.()`.

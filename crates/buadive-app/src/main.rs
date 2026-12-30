@@ -554,15 +554,18 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         start_in_background,
     });
 
+    let hub = deps.hub.clone();
     companion::run_rune_companion(deps);
 
+    // Closes an open approval question, which would keep the process alive.
+    hub.request_cancel();
     notch::release_shortcut();
     instance.release();
     voice.shutdown();
     rt.block_on(providers.shutdown_all());
-    let result = updates::finish();
-    if let Err(e) = &result { package::report_error(e); }
-    result
+    // Already reported. A failed exit would make macOS reopen the app the user just quit.
+    if let Err(e) = updates::finish() { package::report_error(&e); }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

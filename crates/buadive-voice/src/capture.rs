@@ -240,7 +240,10 @@ fn run_voice_worker(
         ) else {
             break;
         };
-        cfg = next;
+        // Picking another model, perhaps from a phone, must not turn a muted microphone on.
+        let muted = ui.read().ready && !listening_flag.load(Ordering::SeqCst);
+        ui.write().last_error = None;
+        cfg = VoiceConfig { always_listening: next.always_listening && !muted, ..next };
     }
 }
 
