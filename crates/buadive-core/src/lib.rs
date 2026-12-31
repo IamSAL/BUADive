@@ -31,6 +31,9 @@ pub use trace::{
 
 pub use uuid::Uuid;
 
+/// What the user calls the computer Dive runs on.
+pub const DEVICE: &str = if cfg!(target_os = "macos") { "Mac" } else { "PC" };
+
 /// The English phrase the local matchers know for a Russian, Arabic or Indonesian one.
 pub fn to_english(raw: &str) -> Option<String> {
     russian::interpret(raw)
