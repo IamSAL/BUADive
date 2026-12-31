@@ -370,6 +370,19 @@ async fn read_body(stream: &mut (impl AsyncRead + Unpin), request: &Request, mut
     Ok(body)
 }
 
+async fn android_app() -> Answer {
+    let Some(file) = assets::android_app() else {
+        return Reply::error("404 Not Found", "This version of Dive comes without the Android app.").into();
+    };
+    match tokio::fs::read(file).await {
+        Ok(body) => Answer {
+            reply: Reply { status: "200 OK", kind: "application/vnd.android.package-archive", body },
+            headers: "Content-Disposition: attachment; filename=\"BUA-Dive.apk\"\r\nCache-Control: no-store\r\n".into(),
+        },
+        Err(e) => Reply::error("503 Service Unavailable", format!("The Android app can't be read: {e}")).into(),
+    }
+}
+
 impl<A: App> Site<A> {
     /// Who is asking, or `None` for what anyone who reaches the listener may see.
     fn admit(&self, request: &Request) -> Result<Option<Visitor>, Answer> {
@@ -391,6 +404,7 @@ impl<A: App> Site<A> {
         }
         let public = match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/" | "/manifest.webmanifest" | "/sw.js") | ("POST", "/api/pair") => true,
+            ("GET", "/app.apk") => self.access.may_download(&request.query),
             ("GET", path) => path.starts_with("/assets/") || path.starts_with("/api/pair/"),
             _ => false,
         };
@@ -410,6 +424,7 @@ impl<A: App> Site<A> {
             return match (request.method.as_str(), request.path.strip_prefix("/api/pair")) {
                 ("POST", _) => self.access.pair(&request.body, from),
                 (_, Some(id)) => self.access.poll(id.trim_start_matches('/')),
+                _ if request.path == "/app.apk" => android_app().await,
                 _ => assets::serve(&request.path, request.headers.get("if-none-match").map(String::as_str)).unwrap_or_else(missing),
             };
         };
@@ -430,16 +445,8 @@ impl<A: App> Site<A> {
                 self.access.disconnect(&visitor);
                 Answer { reply: Reply::json("200 OK", json!({})), headers: pair::cookie("", 0) }
             }
-            ("GET", "/app.apk") => match assets::android_app() {
-                Some(file) => match tokio::fs::read(file).await {
-                    Ok(body) => Answer {
-                        reply: Reply { status: "200 OK", kind: "application/vnd.android.package-archive", body },
-                        headers: "Content-Disposition: attachment; filename=\"BUA-Dive.apk\"\r\nCache-Control: no-store\r\n".into(),
-                    },
-                    Err(e) => Reply::error("503 Service Unavailable", format!("The Android app can't be read: {e}")).into(),
-                },
-                None => Reply::error("404 Not Found", "This version of Dive comes without the Android app.").into(),
-            },
+            ("GET", "/app.apk") => android_app().await,
+            ("POST", "/api/app") => Reply::json("200 OK", json!({ "url": format!("/app.apk?key={}", self.access.download(&visitor)) })).into(),
             _ => self.app.respond(request, &visitor.id).await.map_or_else(missing, Into::into),
         }
     }

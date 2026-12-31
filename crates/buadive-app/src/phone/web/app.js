@@ -69,7 +69,7 @@ const screens = {
   nopair: () => hero("Couldn't connect", esc(s.pair.error), btn('pair', 'wb', 'Try again')),
   install: () => ios ? `<div class="guide"><h2 tabindex="-1">Connected. Now add Dive to your home screen</h2><p>iPhone needs you to do this part.</p>${steps(['Tap <b>Share</b> in Safari', 'Choose <b>Add to Home Screen</b>', 'Tap <b>Add</b>, then open Dive from there within ten minutes'])}${btn('skip', 'gb', 'Not now')}</div>`
     : s.state?.android_app === false ? hero('Install Dive', 'It opens full screen from your home screen.', btn('webapp', 'wb go', 'Install') + btn('skip', 'quiet', 'Not now'))
-      : hero('Install Dive', 'Get notified when Dive finishes or needs your approval.', `<a class="btn wb go" href="/app.apk" download="BUA-Dive.apk" data-act="apk">Install</a>${btn('webapp', 'quiet', 'Use the web app instead')}`),
+      : hero('Install Dive', 'Get notified when Dive finishes or needs your approval.', `<a class="btn wb go" href="/app.apk" download="BUA-Dive.apk" data-act="apk">Install</a>${btn('skip', 'quiet', 'Continue in the browser')}`),
   apk: () => `${prefs.setup ? head('') : ''}<div class="guide"><h2 tabindex="-1">Downloading Dive</h2><p>It comes from your Mac, not the Play Store, so Android asks you to confirm.</p>${steps(['Open the download when it finishes', 'If asked, allow installs from your browser', 'Tap <b>Install</b>, then come back here'])}<p>Dive opens already connected. You don't need to scan again.</p><div class="two" style="margin-top:20px">${btn('handoff', 'wb', 'Open Dive')}<a class="btn gb" href="/app.apk" download="BUA-Dive.apk">Download again</a></div><p class="note" role="status">${slot('apk')}</p></div>`,
   webapp: () => `<div class="guide"><h2 tabindex="-1">Add Dive to your home screen</h2><p>Your browser needs you to do this part.</p>${steps(["Open the browser's <b>⋮</b> menu", 'Tap <b>Add to Home screen</b>', 'Tap <b>Install</b> or <b>Add</b>'])}${btn('skip', 'gb', 'Done')}</div>`,
   perms: () => slot('perms'),
@@ -84,7 +84,7 @@ const screens = {
   live: () => slot('head') + `<div class="view">${slot('over')}${slot('note')}${slot('said')}</div>` + slot('form') + slot('last') + dock(),
 };
 const CLASS = { loading: 'scr home2', main: 'scr home2', live: 'scr livescr' };
-const DEPTH = { mic: 1, recent: 1, saved: 1, settings: 1, live: 1, thread: 2, model: 2, notif: 2, apk: 2 };
+const DEPTH = { mic: 1, recent: 1, saved: 1, settings: 1, live: 1, thread: 2, model: 2, notif: 2, apk: 2, webapp: 2 };
 /** Screens that can only be left by doing what they say, so Back must not bring them up again. */
 const BARRED = new Set(['loading', 'scan', 'pairing', 'pair', 'denied', 'expired', 'removed', 'nopair']);
 
@@ -137,11 +137,17 @@ function cards() {
 const said = () => s.rec === 'live' ? `<p class="said${talking.words ? '' : ' idle'}">${esc(talking.words || 'Listening')}</p>` : '';
 const reach = () => prefs.mode === 'wifi' ? 'Check that this phone is on the same Wi-Fi as your Mac. Your Mac may also be asleep.' : 'Check that this phone is online and Tailscale is connected. Your Mac may also be asleep.';
 
+/** The Android app: where to get it in a browser, and in the app itself only when the Mac has a newer one. */
+function appCard() {
+  const { android_app, android_version: apk } = s.state ?? {}, card = (title, build, text, buttons) => `<section class="appcard" aria-label="${title}"><div class="who">${ARROW}<div><h2>${title}</h2>${build ? `<small>${build}</small>` : ''}</div></div><p>${text}</p>${buttons}</section>`;
+  if (native) { const have = native.build?.() ?? 0; return apk && have < apk.build ? card('Update Dive for Android', have ? `You have build ${have}` : `You have version ${esc(native.version())}`, `Your Mac has a newer one: version ${esc(apk.version)}, build ${apk.build}.`, btn('update', 'wb', 'Update')) : ''; }
+  return android && android_app ? card('Dive for Android', apk && `Version ${esc(apk.version)}, build ${apk.build}`, 'Get notified when Dive finishes or needs your approval.', `<a class="btn wb" href="/app.apk" download="BUA-Dive.apk" data-act="apk">Install the app</a>${btn('openapp', 'quiet', 'Already installed? Open it')}`) : '';
+}
 /** Which Dive this is, on the Mac and as the Android app, and whether the Mac has a newer app. */
 function versions() {
   const { app: mac, android_version: apk } = s.state ?? {}, line = (name, about, v) => `<div class="li ver"><span>${name}${about ? `<small>${about}</small>` : ''}</span><span class="val">${v}</span></div>`;
   const of = v => `${esc(v.version)}<small>Build ${v.build || 'unknown'}</small>`; let mine = '';
-  if (native) { const build = native.build?.() ?? 0; mine = line('Android app', !apk ? '' : build >= apk.build ? 'Up to date' : `Your Mac has a newer one: ${esc(apk.version)}, build ${apk.build}`, of({ version: native.version(), build })); }
+  if (native) { const build = native.build?.() ?? 0; mine = line('Android app', !apk ? '' : build >= apk.build ? 'Up to date' : 'Not the newest', of({ version: native.version(), build })); }
   else if (android && apk) mine = line('Android app', 'Not in use here. This is the one your Mac offers', of(apk));
   return (mac ? line('BUA Dive on your Mac', native ? '' : 'This page comes from there', of(mac)) : '') + mine;
 }
@@ -190,8 +196,7 @@ const views = {
   },
   settings() {
     const alerts = native && notifying();
-    part('list', `<div class="list">${toggle('text', 'Text box', 'Type commands as well as speaking', prefs.text)}${toggle('aloud', 'Read answers aloud', 'On this phone, never on your Mac', prefs.aloud)}${toggle('awake', 'Keep screen on while Dive works', 'So you see when it finishes', prefs.awake)}${s.state?.control && 'VideoDecoder' in window ? '' : toggle('swap', 'Swap ⌘ and ⌥', 'If they are the wrong way round on the live screen', prefs.swap)}${row('model', 'Speech model', esc(s.state?.speech?.label ?? 'Not connected'))}${native ? row('notif', 'Notifications', native.notifications() !== 'on' ? 'Blocked by Android' : alerts.approvals && alerts.finished ? 'Approvals and finished tasks' : alerts.approvals ? 'Approvals only' : alerts.finished ? 'Finished tasks only' : 'Off')
-      : android && s.state?.android_app ? `<a class="btn li" href="/app.apk" download="BUA-Dive.apk" data-act="apk"><span>Get notifications<small>Installs the Android app</small></span>${I.next}</a>` : ''}${!native && !installed() && (ios || android) ? row('install', 'Add to home screen', 'Opens Dive full screen, like an app') : ''}
+    part('list', `<div class="list">${appCard()}${toggle('text', 'Text box', 'Type commands as well as speaking', prefs.text)}${toggle('aloud', 'Read answers aloud', 'On this phone, never on your Mac', prefs.aloud)}${toggle('awake', 'Keep screen on while Dive works', 'So you see when it finishes', prefs.awake)}${s.state?.control && 'VideoDecoder' in window ? '' : toggle('swap', 'Swap ⌘ and ⌥', 'If they are the wrong way round on the live screen', prefs.swap)}${row('model', 'Speech model', esc(s.state?.speech?.label ?? 'Not connected'))}${native ? row('notif', 'Notifications', native.notifications() !== 'on' ? 'Blocked by Android' : alerts.approvals && alerts.finished ? 'Approvals and finished tasks' : alerts.approvals ? 'Approvals only' : alerts.finished ? 'Finished tasks only' : 'Off') : ''}${!native && !installed() && (ios || android) ? row(ios ? 'install' : 'webapp', 'Add to home screen', 'Opens Dive full screen, like an app') : ''}
       <h2 class="grp">Version</h2>${versions()}
       <h2 class="grp">Connected to</h2><div class="li"><span>${esc(s.phone?.mac || 'Your Mac')}<small>${prefs.mode === 'wifi' ? 'On this Wi-Fi only' : 'Over Tailscale, from any network'}</small></span></div><button type="button" class="li" data-act="bye"><span class="danger">Disconnect this phone</span></button></div>`);
   },
@@ -599,6 +604,16 @@ const handlers = {
   webapp: async () => {
     if (!s.prompt) return go('webapp');
     const p = s.prompt; s.prompt = null; p.prompt(); if ((await p.userChoice).outcome === 'accepted') handlers.skip();
+  },
+  update: async () => {
+    // The app can't install itself. The phone's browser fetches the file, and Android asks from there.
+    try { const { url } = await post('/api/app'), a = document.createElement('a'); a.href = url; app.append(a); a.click(); a.remove(); toast('Open the download in your browser to install it.'); } catch (e) { toast(e.message); }
+  },
+  openapp: async () => {
+    try {
+      const { url } = await post('/api/handoff'), a = document.createElement('a'); a.href = url; app.append(a); a.click(); a.remove();
+      setTimeout(() => { if (!document.hidden && s.screen === 'settings') toast('Nothing opened? Install the app first.'); }, 2500);
+    } catch (e) { toast(e.message); }
   },
   handoff: async () => {
     s.apkNote = '';

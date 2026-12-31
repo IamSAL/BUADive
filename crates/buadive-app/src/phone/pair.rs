@@ -92,6 +92,7 @@ struct Inner {
     code: Option<(String, Until)>,
     asks: Vec<Ask>,
     handoffs: Vec<Handoff>,
+    downloads: Vec<Handoff>,
     wrong: HashMap<IpAddr, (u32, Instant)>,
 }
 
@@ -132,6 +133,7 @@ impl Access {
         s.code = None;
         s.asks.clear();
         s.handoffs.clear();
+        s.downloads.clear();
     }
 
     /// Whether the Phone tab is open.
@@ -181,6 +183,7 @@ impl Access {
         let Some(at) = s.book.phones.iter().position(|p| p.id == id) else { return };
         let phone = s.book.phones.remove(at);
         s.handoffs.retain(|h| h.phone != id);
+        s.downloads.retain(|h| h.phone != id);
         s.book.removed.extend(phone.tokens.into_iter().filter(|t| Some(t) != own));
         let extra = s.book.removed.len().saturating_sub(MAX_REMOVED);
         s.book.removed.drain(..extra);
@@ -316,6 +319,21 @@ impl Access {
         code
     }
 
+    /// A key that lets the phone's browser fetch the Android app, because the app itself can't and the
+    /// browser may never have been connected. It opens nothing else.
+    pub fn download(&self, visitor: &Visitor) -> String {
+        let code = URL_SAFE_NO_PAD.encode(random::<16>());
+        let mut s = self.inner.lock();
+        s.downloads.retain(|h| h.phone != visitor.id);
+        s.downloads.push(Handoff { code: code.clone(), phone: visitor.id.clone(), until: Until::after(HANDOFF_LIFE) });
+        code
+    }
+
+    pub fn may_download(&self, query: &str) -> bool {
+        let Some(key) = query.strip_prefix("key=") else { return false };
+        self.inner.lock().downloads.iter().any(|h| h.code == key && !h.until.passed())
+    }
+
     /// Makes a cookie and stores its hash with `add`. The phone only gets it once it is saved.
     fn admit(&self, s: &mut Inner, add: impl FnOnce(&mut Book, String) -> Result<()>) -> Result<String, Answer> {
         let token = URL_SAFE_NO_PAD.encode(random::<32>());
@@ -340,6 +358,7 @@ impl Access {
         if let Some((_, until)) = &mut s.code { until.0 -= by; }
         for ask in &mut s.asks { ask.until.0 -= by; }
         for handoff in &mut s.handoffs { handoff.until.0 -= by; }
+        for download in &mut s.downloads { download.until.0 -= by; }
         for (_, since) in s.wrong.values_mut() { *since -= by; }
     }
 
@@ -350,6 +369,7 @@ impl Access {
         if let Some((_, until)) = &mut s.code { until.1 -= by; }
         for ask in &mut s.asks { ask.until.1 -= by; }
         for handoff in &mut s.handoffs { handoff.until.1 -= by; }
+        for download in &mut s.downloads { download.until.1 -= by; }
     }
 
     #[cfg(test)]

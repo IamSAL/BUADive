@@ -141,6 +141,7 @@ export class Mock {
       case 'GET /api/phone': return send(200, this.phone);
       case 'POST /api/disconnect': this.paired = false; this.why = 'unpaired'; send(200, {}); return this.cutSockets();
       case 'POST /api/handoff': return send(200, { url: `buadive://open?base=${encodeURIComponent('http://' + q.headers.host)}&code=handoff` });
+      case 'POST /api/app': return send(200, { url: '/app.apk?key=k' });
       case 'GET /app.apk': return this.state.android_app ? send(200, Buffer.from('apk'), 'application/vnd.android.package-archive') : send(404, { error: 'This Dive has no Android app.' });
     }
     if (p.startsWith('/api/threads/')) { const t = this.past.find(x => x.id === p.split('/')[3]) ?? (this.state.thread.id === p.split('/')[3] && this.state.thread); return t ? send(200, { id: t.id, turns: t.turns }) : send(404, { error: 'That conversation is gone.' }); }

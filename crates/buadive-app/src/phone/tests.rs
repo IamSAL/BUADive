@@ -465,6 +465,26 @@ async fn only_the_owner_gets_in_and_only_the_page_can_send() {
 }
 
 #[tokio::test]
+async fn a_key_fetches_the_android_app_and_nothing_else() {
+    let mac = Mac::new(PhoneMode::Tailscale);
+    let cookie = mac.pair("OnePlus").await;
+    assert_eq!(mac.call("POST", "/api/app", "", b"").await.status, 401);
+    let ask = async || mac.call("POST", "/api/app", &cookie, b"").await.json()["url"].as_str().unwrap().to_owned();
+    let get = async |path: &str| mac.call("GET", path, "", b"").await.status;
+    let url = ask().await;
+    // This build has no app to give, which only someone who was let in learns.
+    assert_eq!((get(&url).await, get(&url).await), (404, 404), "a browser may ask twice");
+    let key = url.strip_prefix("/app.apk").unwrap();
+    for path in ["/app.apk", "/app.apk?key=", "/app.apk?key=x", &format!("{url}x"), &format!("/api/state{key}"), &format!("/api/phone{key}")] {
+        assert_eq!(get(path).await, 401, "{path}");
+    }
+    let newer = ask().await;
+    assert_eq!((get(&url).await, get(&newer).await), (401, 404), "only the newest");
+    mac.access.remove(&mac.access.status().devices[0].id);
+    assert_eq!(get(&newer).await, 401, "removed");
+}
+
+#[tokio::test]
 async fn the_interface_is_never_stale() {
     let mac = Mac::new(PhoneMode::Tailscale);
     mac.code().await;

@@ -52,6 +52,7 @@ Wrong codes are rate limited with 429. Codes and tokens come from the system's r
 | `POST /api/lock` | | `{}`; locks the Mac's screen |
 | `GET /api/phone` | | `{"name","mode":"tailscale"\|"wifi","mac","pin"}` |
 | `POST /api/disconnect` | | removes the asking phone |
+| `POST /api/app` | | `{"url":"/app.apk?key=…"}`; for ten minutes that address needs no cookie, so the Android app can leave its own update to the phone's browser |
 | `GET /app.apk` | | the Android app, 404 when this build has none |
 
 `id` in `text` and `voice` is made by the phone. Repeating an `id` never runs or queues it twice, so a retry after a lost connection is safe.
