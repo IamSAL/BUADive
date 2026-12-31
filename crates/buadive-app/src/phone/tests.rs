@@ -733,7 +733,8 @@ async fn uninstalling_takes_every_phones_access_and_only_dives_tailscale_entry()
     let mut mac = Mac::new(PhoneMode::Tailscale);
     mac._task = JoinSet::new();
     let machine = Machine {
-        dir: mac.dir.clone(), tailscale: vec![mac.dir.join("tailscale")], tailscale_port: mac.port, ..Machine::this()
+        dir: mac.dir.clone(), tailscale: ["tailscale", "tailscale.cmd"].map(|name| mac.dir.join(name)).to_vec(),
+        tailscale_port: mac.port, ..Machine::this()
     };
     let other = served(HOST, 3000).to_string();
     std::fs::write(mac.dir.join("serve"), &other).unwrap();

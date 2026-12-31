@@ -34,6 +34,12 @@ try {
     $expected = (Get-FileHash -LiteralPath $source).Hash
     $version = (Get-Item -LiteralPath $source).VersionInfo.FileVersion
     $android = Join-Path (Split-Path $target) 'BUA-Dive.apk'
+    function Confirm-Android {
+        if ($Apk) {
+            if ((Get-FileHash -LiteralPath $android).Hash -ne (Get-FileHash -LiteralPath $Apk).Hash) { throw 'Android app differs' }
+            if (!(Test-Path -LiteralPath ([IO.Path]::ChangeExtension($android, 'version')))) { throw 'Android version missing' }
+        } elseif (Test-Path -LiteralPath $android) { throw 'An Android app this installer does not carry' }
+    }
 
     foreach ($scenario in 'Install', 'Replace') {
         if ($scenario -eq 'Replace') {
@@ -58,15 +64,7 @@ try {
             if ($listed.DisplayVersion -ne $version -or $listed.UninstallString -ne "`"$target`" uninstall") {
                 throw "Wrong entry in the installed apps: $listed"
             }
-            if ($Apk) {
-                if ((Get-FileHash -LiteralPath $android).Hash -ne (Get-FileHash -LiteralPath $Apk).Hash) { throw 'Android app differs' }
-                if (!(Test-Path -LiteralPath ([IO.Path]::ChangeExtension($android, 'version')))) { throw 'Android version missing' }
-            } elseif (Test-Path -LiteralPath $android) { throw 'An Android app this installer does not carry' }
-            if ($scenario -eq 'Replace') {
-                $refused = Start-Process -FilePath $target -ArgumentList 'uninstall', '--quiet' -WindowStyle Hidden -PassThru
-                if (!$refused.WaitForExit(20000)) { $refused.Kill(); throw 'Uninstall blocked while the application runs' }
-                if ($refused.ExitCode -eq 0 -or !(Test-Path -LiteralPath $target)) { throw 'Uninstall did not refuse while the application runs' }
-            }
+            Confirm-Android
             Write-Output "$scenario passed. Verified installed bytes, shortcut, installed apps, Android app and running application."
         } finally {
             if (!$installer.HasExited) { $installer.Kill() }
@@ -77,6 +75,22 @@ try {
                     if ($app -and $app.Path -eq $target) { $app.Kill(); $app.WaitForExit() }
                 }
         }
+    }
+
+    # The updater only swaps the program, so the new one has to do the rest when it starts.
+    Set-Content -LiteralPath $android -Value 'left by an older version'
+    Set-ItemProperty -LiteralPath "HKCU:\$entry" -Name DisplayVersion -Value '0.0.0.0'
+    $updated = Start-Process -FilePath $target -WindowStyle Hidden -PassThru
+    try {
+        for ($i = 0; $i -lt 30 -and (Get-ItemProperty -LiteralPath "HKCU:\$entry").DisplayVersion -ne $version; $i++) { Start-Sleep -Seconds 1 }
+        if ((Get-ItemProperty -LiteralPath "HKCU:\$entry").DisplayVersion -ne $version) { throw 'The updated application did not renew its entry' }
+        Confirm-Android
+        $refused = Start-Process -FilePath $target -ArgumentList 'uninstall', '--quiet' -WindowStyle Hidden -PassThru
+        if (!$refused.WaitForExit(20000)) { $refused.Kill(); throw 'Uninstall blocked while the application runs' }
+        if ($refused.ExitCode -eq 0 -or !(Test-Path -LiteralPath $target)) { throw 'Uninstall did not refuse while the application runs' }
+        Write-Output 'Update passed. The new version renewed the rest, and uninstall refused while it ran.'
+    } finally {
+        if (!$updated.HasExited) { $updated.Kill(); $updated.WaitForExit() }
     }
 
     Set-ItemProperty -LiteralPath $run -Name 'BUA Dive' -Value "`"$target`" gui --background"

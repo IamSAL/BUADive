@@ -173,7 +173,7 @@ pub fn uninstall(rt: &tokio::runtime::Runtime, quiet: bool) -> Result<()> {
 /// Windows keeps the files of running programs, this one included, so another one tries for a minute.
 fn remove_folder(folder: &Path) -> Result<Child> {
     // The path only appears as a variable, because cmd would act on some characters in it.
-    let command = r#"/d /v:on /s /c "for /l %i in (1,1,60) do @if exist "!DIVE!" (rmdir /s /q "!DIVE!" & ping -n 2 127.0.0.1)""#;
+    let command = r#"/d /v:on /s /c "for /l %i in (1,1,60) do @if exist "!DIVE!" (rmdir /s /q "!DIVE!" & %SystemRoot%\System32\ping -n 2 127.0.0.1)""#;
     Command::new("cmd.exe")
         .raw_arg(command)
         .env("DIVE", folder)
