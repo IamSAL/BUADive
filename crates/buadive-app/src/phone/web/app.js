@@ -729,7 +729,8 @@ function measure() {
   app.classList.toggle('big', measure.probe.offsetHeight > 24);
 }
 visualViewport.addEventListener('resize', measure); visualViewport.addEventListener('scroll', measure); addEventListener('resize', measure);
-document.addEventListener('focusin', measure); document.addEventListener('focusout', () => setTimeout(measure, 60));
+// Later, so that a button tapped while the keyboard is open doesn't move away before it gets the click.
+for (const moved of ['focusin', 'focusout']) document.addEventListener(moved, () => setTimeout(measure, 60));
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
