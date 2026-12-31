@@ -234,6 +234,7 @@ pub(super) fn state(phone: &Phone) -> Value {
     // Before the conversation, so a message on its way there is in one of them.
     let queue = QUEUE.state(&phone.desk());
     json!({
+        "system": if cfg!(target_os = "macos") { "mac" } else { "windows" },
         "running": status.running,
         "activity": activity,
         "detail": detail,
@@ -386,7 +387,7 @@ mod tests {
         let _alone = alone().await;
         let phone = phone();
         let state = body(&call(&phone, "GET", "/api/state", "").await);
-        for key in ["running", "activity", "detail", "locked", "thread", "queue", "approval", "speech", "monitors", "screen_sharing", "android_app", "version", "app", "android_version"] {
+        for key in ["system", "running", "activity", "detail", "locked", "thread", "queue", "approval", "speech", "monitors", "screen_sharing", "android_app", "version", "app", "android_version"] {
             assert!(state.as_object().unwrap().contains_key(key), "{key}");
         }
         assert_eq!((&state["activity"], &state["thread"]), (&json!("Ready"), &json!({ "id": null, "turns": [] })));

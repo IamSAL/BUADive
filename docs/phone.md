@@ -45,7 +45,7 @@ Wrong codes are rate limited with 429. Codes and tokens come from the system's r
 | `POST /api/approval` | `{"id","allow"}` | `{}`, 409 when it was already answered |
 | `GET /api/saved`, `POST /api/saved` | `{"items":["…"]}` | `{"items":["…"]}`; at most 100, each at most 500 characters |
 | `GET /api/clipboard` | | `{"text"}`, 404 when the Mac has no copied text, 413 over 1 MB |
-| `POST /api/clipboard` | `{"text"}` | puts it on the Mac's clipboard and presses ⌘V; 423 while locked |
+| `POST /api/clipboard` | `{"text"}` | puts it on the Mac's clipboard and presses ⌘V, or Ctrl+V on Windows; 423 while locked |
 | `GET /api/models` | | `{"models":[{"id","label","about","mb","installed","active"}]}` |
 | `POST /api/model` | `{"id"}` | switches, or starts a download on the Mac and switches when it is done |
 | `POST /api/model/cancel` | | `{}` |
@@ -63,6 +63,7 @@ A phone never waits for Dive. Each message is taken at once and run in the order
 
 ```
 State {
+  system: "mac"|"windows",               // missing means mac
   running: bool, activity: "Ready"|"Starting"|"Reading"|"Thinking"|"Acting"|"Watching"|"Verifying"|"Waiting",
   detail: string|null, locked: bool, thread: Thread,
   queue: [{id, you: string|null, state: "hearing"|"waiting"|"failed", reason: "silence"|"stopped"|string|null}],  // oldest first
