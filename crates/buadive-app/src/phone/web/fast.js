@@ -10,8 +10,9 @@ export const plays = () => 'VideoDecoder' in window;
 
 export class Fast {
   /// `on` has `video(v)` when the Mac describes its picture, `shown(v)` after each one drawn,
-  /// `cursor(at)`, `waiting()` when the line broke and is being made again, and `closed(code)` when
-  /// it will not be: a code from the contract, or "unable" when this phone can't play the video.
+  /// `cursor(at)`, `opened()` on each new line, `waiting()` when the line broke and is being made
+  /// again, and `closed(code)` when it will not be: a code from the contract, or "unable" when this
+  /// phone can't play the video.
   constructor(on) {
     this.on = on;
     this.canvas = document.createElement('canvas');
@@ -30,7 +31,11 @@ export class Fast {
     const ws = this.ws = new WebSocket(`${location.protocol === 'http:' ? 'ws' : 'wss'}://${location.host}/api/control`);
     ws.binaryType = 'arraybuffer';
     this.waits = performance.now();
-    ws.onopen = () => this.say({ t: 'show', ...this.wanted });
+    ws.onopen = () => {
+      if (ws !== this.ws) return;
+      this.say({ t: 'show', ...this.wanted });
+      this.on.opened();
+    };
     ws.onmessage = e => {
       if (ws !== this.ws) return;
       this.heard = performance.now();

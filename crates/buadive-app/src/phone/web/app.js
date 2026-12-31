@@ -152,10 +152,10 @@ const views = {
     pic.ontouchstart = pic.ontouchmove = e => { if (e.touches.length > 1 && e.cancelable) e.preventDefault(); };
     const a = s.state?.approval;
     part('ask', a && !s.off ? `<div class="ask" role="alert" data-i="${esc(a.id)}"><b>Dive needs your approval</b><span tabindex="0">${esc([a.action, a.target].filter(Boolean).join(': ') + (a.detail ? '\n' + a.detail : ''))}</span><div class="two">${btn('allow', 'wb', 'Allow', a.id)}${btn('deny', 'gb', 'Deny', a.id)}</div>${btn('live', 'see', 'See it on your Mac')}</div>` : '');
-    const what = [s.mine, groups().length, s.edit, a?.id, s.rec && s.rec !== 'hold'].join(), after = lineHtml() + cards() + said();
+    const asks = s.ask !== (s.ask = a?.id) && a, what = [s.mine, groups().length, s.edit, a?.id, s.rec && s.rec !== 'hold'].join(), after = lineHtml() + cards() + said();
     for (const x of troubles()) if (!s.seen.has(x.id)) s.seen.set(x.id, Date.now());
     const log = part('log', `<div class="log">${list.length || after ? turnsHtml(list, true) + after : '<div class="turn end"><p>What should Dive do?</p></div>'}</div>`);
-    if ((what !== s.what || low) && app.classList.contains('big')) $('.scr').scrollTop = what !== s.what && a ? 0 : 1e6;
+    if ((asks || (what !== s.what || low) && !a) && app.classList.contains('big')) $('.scr').scrollTop = asks ? 0 : 1e6;
     const box = part('txt', prefs.text ? txt() : ''); box.hidden = !prefs.text || s.edit; if (prefs.text) fill(box);
     if (what !== s.what || gap < (parts.log.html === before ? 3 : 40)) log.scrollTop = 1e6; s.what = what;
     sides();
@@ -212,9 +212,9 @@ const views = {
     $('.view').hidden = form; part('note', notice() ? `<div class="sent now" role="status">${esc(notice())}</div>` : '');
     part('form', form ? `<form class="form" data-form="signin"><p>${l.locked || s.state?.locked ? 'Your Mac is locked. ' : ''}Sign in with the name and password you use on your Mac.${l.locked || s.state?.locked ? ' Then you can unlock it here.' : 'VideoDecoder' in window && !l.plain ? ' This phone only needs it once.' : ''}</p><label>Name<input name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required value="${esc(l.name)}"></label><label>Password<input name="password" type="password" autocomplete="current-password" required ${l.wrong ? 'aria-invalid="true" aria-describedby="bad"' : ''}></label>${l.wrong ? '<p class="bad" id="bad" role="alert">That name or password isn\'t right. Use the ones you unlock your Mac with.</p>' : ''}<button class="wb">Connect</button><small>Dive doesn't save your name or password.</small></form>` : '');
     part('last', form || l.keys ? '' : `<div class="last"><span>${esc(lastLine())}</span></div>`);
-    $('.dock').hidden = form || !!l.keys; part('said', s.rec === 'live' && !l.label ? `<div class="sent said">${esc(talking.words || 'Listening')}</div>` : ''); sides();
+    $('.dock').hidden = form || !!l.keys; part('said', s.rec === 'live' && l.kind === 'live' && !l.weak && !l.label ? `<div class="sent said">${esc(talking.words || 'Listening')}</div>` : ''); sides();
     // Without the dock nobody could see that it still listens.
-    if (form && s.rec === 'live') cut('left');
+    if (form && s.rec) { const live = s.rec === 'live'; cut(live ? 'left' : 'mic'); if (!live && notice()) tell(notice()); }
   },
 };
 const homeHead = state => `<div class="head">${mark_}<h1 class="app-t">BUA Dive</h1>${!state && busy() && !s.off ? `<span class="chip" role="status"><i class="spin"></i>${esc(s.state?.running ? s.state.activity : 'Starting')}</span>` : `<span class="st" role="status">${state ?? (s.off ? 'Offline' : s.state?.locked ? 'Locked' : 'Ready')}</span>`}<span class="gap"></span>${icon('recent', 'recent', 'Recent')}${icon('settings', 'gear', 'Settings')}</div>`;
@@ -251,9 +251,10 @@ const rec = new Recorder(why => cut(why));
 const out = new Outbox((m, sound, abort) => sound ? api('/api/voice?id=' + encodeURIComponent(m.id), { body: sound, abort, wait: 20000 + sound.byteLength / 25 }) : post('/api/text', { id: m.id, text: m.text }, { abort, wait: 20000 }),
   () => { talking.tidy(); settle(); update(); if (out.list.some(m => m.state === 'sent')) setTimeout(() => { settle(); update(); }, 4100); });
 out.paused = true;
-const talking = new Live(rec, { waiting: () => out.ready, onwords: () => update(), onsentence: (m, whole) => { sent(); out.add(m, whole); update(); }, onend: why => over(why) });
+const talking = new Live(rec, { waiting: () => out.ready, onwords: () => update(), onsentence: (m, whole) => { if (!s.edit) sent(); out.add(m, whole); update(); }, onend: why => why === 'quiet' ? cut(why) : over(why) });
 const ENDS = { quiet: 'Live ended after two quiet minutes.', locked: 'Live ended because your Mac is locked.', mic: 'Live ended because something else took the microphone.', left: 'Live has ended.' };
-/** Live can't go on. What was said is sent all the same, or waits on this phone. */
+/** Live can't go on. What was said is sent all the same, or waits on this phone. After two quiet minutes
+ * words can only be left when the page slept in the middle of them, so then `cut` asks. */
 function over(why) { tell(ENDS[why]); release(true); }
 /** Nobody reads what appears while the phone is away. */
 function tell(text) { if (document.hidden) s.told = text; else toast(text); }
@@ -316,12 +317,15 @@ function explained() { for (const x of troubles()) if (x.why === 'silence' && Da
 /** Compares the Mac's news with what this phone knows, so a message is always in one place: here, in the queue, or in the conversation. */
 function follow(old, state) {
   const queue = state.queue ?? [], known = new Set(old.thread.turns.map(t => t.id)), stopped = old.running && !state.running;
-  for (const q of old.queue ?? []) if (q.state !== 'failed' && !s.gone.has(q.id) && !queue.some(x => x.id === q.id) && !(stopped && !q.you)) {
+  // What waited when the task was stopped is dropped with it.
+  if (stopped) s.starting = [];
+  for (const q of old.queue ?? []) if (q.state !== 'failed' && !s.gone.has(q.id) && !queue.some(x => x.id === q.id) && !stopped) {
     const x = { id: q.id, you: q.you, secs: out.find(q.id)?.secs, state: 'starting' }; s.starting.push(x); setTimeout(() => { if (s.starting.includes(x)) { began(x); update(); } }, 3000);
   }
   for (const t of state.thread.turns) if (!known.has(t.id)) {
     const x = s.starting.find(x => x.id === t.id) ?? s.starting.find(x => x.you === t.you) ?? s.starting[0]; if (x) { began(x); continue; }
-    const m = out.list.find(m => m.id === t.id || m.tried && !m.running && m.text === t.you); if (m) m.running = true;
+    // One can come and go in the queue between two news. Then only its place in the order tells which it was.
+    const mine = out.list.filter(m => m.tried && !m.running), m = mine.find(m => m.id === t.id || m.text === t.you) ?? mine.find(m => m.state === 'sent' && !m.text && !m.seen && !queue.some(q => q.id === m.id)); if (m) m.running = true;
   }
 }
 const began = x => s.starting = s.starting.filter(y => y !== x);
@@ -599,7 +603,7 @@ const handlers = {
     // Whatever was said before Stop must not reach the Mac after it.
     quiet(); s.unread = null; const mine = out.ready; out.paused = s.stopping = true;
     try {
-      const { removed = 0 } = await post('/api/stop'), left = mine.filter(m => m.state === 'ready' && out.find(m.id)), n = removed + left.length; left.forEach(m => { s.gone.add(m.id); out.drop(m.id); }); s.starting = [];
+      const { removed = 0 } = await post('/api/stop'), left = mine.filter(m => m.state === 'ready' && out.find(m.id)), n = removed + left.length; left.forEach(m => { s.gone.add(m.id); out.drop(m.id); }); s.starting = []; s.state &&= { ...s.state, queue: (s.state.queue ?? []).filter(q => q.state === 'failed') };
       if (n) toast(`Stopped. ${many(n, 'waiting message')} ${n > 1 ? 'were' : 'was'} removed.`);
     } catch (e) { toast(`Couldn't stop Dive. ${e.message}`); }
     out.paused = s.stopping = false; out.go(); update();
@@ -618,7 +622,7 @@ const handlers = {
   say: () => { if (s.say) { quiet(); s.unread = null; update(); } else read(last()); },
   resend: async id => {
     const list = groups().find(list => list.some(x => x.id === id)) ?? []; quiet(); s.mine++; out.retry(list.filter(x => x.local).map(x => out.find(x.id)));
-    for (const x of list) if (!x.local && canRetry(x)) { if (x.kept && !x.you) await out.again(x.kept); else out.write(x.you); remove(x); } update();
+    for (const x of list) if (!x.local && canRetry(x)) { if (x.kept && !x.you) try { await out.again(x.kept); } catch (e) { toast(e.message); continue; } else out.write(x.you); remove(x); } update();
   },
   drop: id => { for (const x of groups().find(list => list.some(x => x.id === id)) ?? []) remove(x); },
   new: async () => {

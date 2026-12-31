@@ -13,21 +13,30 @@ const db = () => opened ??= new Promise((done, fail) => {
   q.onupgradeneeded = () => { q.result.createObjectStore('recordings', { keyPath: 'id' }); q.result.createObjectStore('parts'); };
   q.onsuccess = () => done(q.result); q.onerror = () => fail(q.error);
 });
-async function store(work) {
+async function store(work, again) {
   // Private windows may refuse storage. The recording then lives only as long as the page.
+  const mine = db();
   try {
-    const t = (await db()).transaction(['recordings', 'parts'], 'readwrite'), got = work(t.objectStore('recordings'), t.objectStore('parts'));
+    const t = (await mine).transaction(['recordings', 'parts'], 'readwrite'), got = work(t.objectStore('recordings'), t.objectStore('parts'));
     await new Promise((done, fail) => { t.oncomplete = done; t.onerror = t.onabort = () => fail(t.error); });
     return got ? got.result : null;
-  } catch (e) { console.warn('Could not store the message', e); }
+  } catch (e) {
+    // iPhone closes the storage of a page in the background, and only a new connection helps.
+    if (opened === mine) opened = null; if (!again) return store(work, true);
+    console.warn('Could not store the message', e);
+  }
 }
+/** Each page holds a lock of its own for as long as it lives, so others can tell what it is still recording. */
+const PAGE = crypto.randomUUID(); navigator.locks?.request(PAGE, () => new Promise(() => {})).catch(() => {});
+/** A page that was just closed or reloaded may hold on for a moment. */
+const recording = page => !!page && !!navigator.locks && navigator.locks.request(page, { signal: AbortSignal.timeout(700) }, () => false).catch(e => e.name === 'TimeoutError');
 const pieces = id => IDBKeyRange.bound([id, 0], [id, Infinity]);
-const about = ({ id, at, since, state, why, error, text, rate, secs, unsure }) => ({ id, at, since, state, why, error, text, rate, secs, unsure });
+const about = ({ id, at, since, state, why, error, text, rate, secs, unsure }) => ({ id, at, since, state, why, error, text, rate, secs, unsure, page: state === 'live' ? PAGE : undefined });
 const samples = parts => parts.reduce((n, p) => n + p.length, 0), length = r => samples(r.parts) / r.rate;
 const piece = (parts, from, to) => { let at = 0; return parts.flatMap(p => { const a = Math.max(0, from - at), b = Math.min(p.length, to - at); at += p.length; return b > a ? [p.slice(a, b)] : []; }); };
 const mark = (m, state = m.state) => { m.state = state; if (!m.gone) return store(all => all.put(about(m))); };
 const forget = m => { m.gone = true; return store((all, parts) => { all.delete(m.id); parts.delete(pieces(m.id)); }); };
-const load = async m => m.parts ?? await store((_, parts) => parts.getAll(pieces(m.id))) ?? [];
+const load = async m => m.parts ?? await store((_, parts) => parts.getAll(pieces(m.id)));
 let latest = 0;
 /** Later messages always sort after earlier ones, whatever the phone's clock does. */
 const now = () => latest = Math.max(Date.now(), latest + 1);
@@ -36,15 +45,17 @@ const now = () => latest = Math.max(Date.now(), latest + 1);
 async function left() {
   const found = [];
   for (const m of await store(all => all.getAll()) ?? []) {
-    if (m.text === undefined && (m.state === 'live' || !m.secs)) { m.parts = await load(m); m.secs = length(m); m.parts = null; }
+    if (m.state === 'live' && await recording(m.page)) continue;
+    if (m.text === undefined && (m.state === 'live' || !m.secs)) { const parts = await load(m); if (!parts) continue; m.secs = length({ parts, rate: m.rate }); }
     if (m.state === 'live') { m.state = 'cut'; m.why = 'left'; mark(m); }
     if (m.state === 'cut' && m.secs < SHORTEST) forget(m); else found.push(m);
   }
   found.sort((a, b) => a.at - b.at); latest = found.at(-1)?.at ?? 0; return found;
 }
+const UNREADY = 'This phone could not prepare it.';
 /** 16 kHz mono i16, or null when it is too short to hold a word. */
 async function pcm(m) {
-  const r = { rate: m.rate, parts: await load(m) }; if (length(r) < SHORTEST) return null;
+  const r = { rate: m.rate, parts: await load(m) }; if (!r.parts) throw new Error('The recording could not be read'); if (length(r) < SHORTEST) return null;
   const sound = new AudioBuffer({ length: r.parts.reduce((n, p) => n + p.length, 0), sampleRate: r.rate }), wave = sound.getChannelData(0);
   let at = 0; for (const p of r.parts) for (const v of p) wave[at++] = v / 32768;
   const off = new OfflineAudioContext(1, Math.min(LIMIT * RATE, Math.ceil(sound.duration * RATE)), RATE), from = off.createBufferSource();
@@ -69,7 +80,7 @@ export class Outbox {
   retry(list) { for (const m of list) { m.since = Date.now(); m.why = m.error = null; mark(m, 'ready'); } this.go(); }
   /** Once more as a new message, for one the Mac took and could not write down. */
   async again(m) {
-    const n = { id: crypto.randomUUID(), at: now(), rate: m.rate, secs: m.secs, parts: await load(m) }; this.drop(m.id);
+    const n = { id: crypto.randomUUID(), at: now(), rate: m.rate, secs: m.secs, parts: await load(m) }; if (!n.parts) throw new ApiError(UNREADY); this.drop(m.id);
     this.add(n, store((_, parts) => n.parts.forEach((p, i) => parts.put(p, [n.id, i]))).then(done => { if (done !== undefined) n.parts = null; }));
   }
   drop(id) { const m = this.find(id); if (!m) return; this.list = this.list.filter(x => x !== m); forget(m); if (this.now?.m === m) this.now.abort.abort(); }
@@ -84,7 +95,7 @@ export class Outbox {
       await m.whole; const old = this.ready.filter(x => Date.now() - x.since > STALE), { take } = m; let sound = null, taken = false;
       // The Mac may have heard it already. Only the first try counts on that.
       if (take && !old.includes(m) && this.list.includes(m) && !this.paused) { m.take = null; mine.sent = m.tried = m.taking = true; try { taken = await take(abort); } finally { m.taking = false; } }
-      if (m.text === undefined && !taken && !old.includes(m)) try { sound = await pcm(m); } catch (e) { console.warn(e); throw new ApiError('This phone could not prepare it.', 400); }
+      if (m.text === undefined && !taken && !old.includes(m)) try { sound = await pcm(m); } catch (e) { console.warn(e); throw new ApiError(UNREADY, 400); }
       if (old.includes(m)) this.fail(old, "Your Mac couldn't be reached for a while.");
       else if (m.text === undefined && !taken && !sound) m.unsure ? this.drop(m.id) : this.fail([m], null, 'silence');
       else if (taken || this.list.includes(m) && !this.paused) {

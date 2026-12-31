@@ -14,8 +14,8 @@ export function turn(you, dive = null, at = Date.now(), ok = true) { return { id
 export class Mock {
   constructor() { this.reset(); this.sockets = new Set(); this.server = http.createServer((q, r) => this.answer(q, r)); this.lines = new Set(); this.server.on('connection', s => { this.lines.add(s); s.on('close', () => this.lines.delete(s)); }); this.server.on('upgrade', (q, socket) => this.upgrade(q, socket)); }
   reset() {
-    /** How long writing down, the step from the queue to the conversation, and a task take. */
-    this.hearing = 60; this.gap = 0; this.lag = 0; this.work = 300; this.taken = new Set(); clearTimeout(this.finishing);
+    /** How long writing down, the step from the queue to the conversation, and a task take. With a `tick` phones only hear the newest state that often, as from the real Mac. */
+    this.hearing = 60; this.gap = 0; this.lag = 0; this.tick = 0; this.work = 300; this.taken = new Set(); clearTimeout(this.finishing); this.slow = null;
     /** Live: whether it is offered, says where pauses are, answers `take` (or with `{ status, error }`), how late it answers, and what it has understood after a number of seconds. */
     this.live = { open: true, pauses: true, answer: true, late: 0, words: null, takes: [], lines: [] };
     this.paired = true; this.why = 'unpaired'; this.faults = {}; this.log = []; this.pairing = { code: 'good', number: '47', state: 'waiting' }; this.down = this.hang = false; this.sockets_down = false; this.auto = true;
@@ -31,7 +31,8 @@ export class Mock {
   close() { this.lines.forEach(s => s.destroy()); return new Promise(done => this.server.close(done)); }
   /** Changes what the Mac says and tells every open page. */
   set(change) { Object.assign(this.state, change); this.tell(); }
-  tell() { const news = JSON.stringify(this.state), send = () => { for (const s of this.sockets) frame(s, news); }; this.lag ? setTimeout(send, this.lag) : send(); }
+  tell() { if (!this.tick) return this.say(); this.ticking ??= setTimeout(() => { this.ticking = null; this.say(); }, this.tick); }
+  say() { const news = JSON.stringify(this.state), send = () => { for (const s of this.sockets) frame(s, news); }; this.lag ? setTimeout(send, this.lag) : send(); }
   ping() { for (const s of this.sockets) frame(s, '{"ping":1}'); }
   cutSockets() { this.cutLive(); for (const s of this.sockets) s.destroy(); this.sockets.clear(); }
   /** The Mac is gone: open lines break and new ones are refused. */
@@ -100,6 +101,8 @@ export class Mock {
     for await (const c of q) parts.push(c); const body = Buffer.concat(parts), json = () => JSON.parse(body.toString() || '{}');
     const send = (status, value, type = 'application/json', more = {}) => { r.writeHead(status, { 'Content-Type': type, 'Content-Security-Policy': CSP, 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff', ...more }); r.end(Buffer.isBuffer(value) ? value : JSON.stringify(value)); return true; };
     const file = f => { try { send(200, fs.readFileSync(path.join(WEB, f)), TYPES[f.split('.').at(-1)]); } catch { send(404, { error: 'Not found.' }); } };
+    /** Files whose sending takes a while, by name. */
+    const late = this.slow?.[p.split('/').at(-1)]; if (late) await new Promise(done => setTimeout(done, late));
     if (p === '/') return file('index.html'); if (p === '/sw.js' || p === '/manifest.webmanifest') return file(p.slice(1)); if (/^\/assets\/[\w./-]+$/.test(p)) return file(p.slice(8));
     this.log.push({ path: p, query: url.search, method: q.method, body, id: url.searchParams.get('id'), json: q.headers['content-type'] === 'application/json' ? json() : null });
     if (q.method === 'POST' && q.headers['x-dive'] !== '1') return send(403, { error: 'Missing X-Dive.' });
