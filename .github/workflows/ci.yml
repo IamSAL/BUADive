@@ -4,11 +4,15 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main]
+    branches: [main, windows-phone-dev]
   workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  # Only takes room in the cache.
+  CARGO_INCREMENTAL: 0
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -18,14 +22,29 @@ jobs:
   test-windows:
     name: Test Windows
     runs-on: windows-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
       - name: Test workspace
         run: cargo test --locked --workspace
       - name: Run Dive Arena replay gates
         run: cargo run --locked -p buadive-app --bin buadive -- arena --trials 20
+      # Needs a real screen, video encoder and power settings, which GitHub's machine may not have.
+      - name: Try the real Windows calls
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 20
+        run: cargo test --locked --workspace windows_real -- --ignored --nocapture --test-threads=1
 
   test-macos:
     name: Test macOS (Apple Silicon)
@@ -34,6 +53,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
       - name: Check whether macOS support is present on this branch
         id: mac
         shell: bash
