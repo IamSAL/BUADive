@@ -1,0 +1,3 @@
+# The phone page is built into Dive as it lies here, and its version is a hash of it.
+* text=auto eol=lf
+*.bat -text

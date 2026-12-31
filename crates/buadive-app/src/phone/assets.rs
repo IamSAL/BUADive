@@ -83,3 +83,16 @@ pub(crate) fn android_app_version() -> Option<(String, u32)> {
     let (version, build) = about.trim().split_once(' ')?;
     Some((version.to_owned(), build.parse().ok()?))
 }
+
+#[test]
+fn every_file_is_served_byte_for_byte_under_its_address() {
+    let files: Vec<_> = WEB.find("**/*").unwrap().filter_map(|e| e.as_file()).collect();
+    assert!(files.iter().any(|f| f.path().components().count() > 2));
+    for file in files {
+        let name = file.path().to_str().unwrap();
+        assert!(!name.contains('\\'), "{name}: the same name on every system, for the version");
+        assert_eq!(serve(&format!("/assets/{name}"), None).unwrap().reply.body, file.contents(), "{name}");
+        let text = ["text/", "application/json", "application/manifest"].iter().any(|k| kind(name).starts_with(k));
+        assert!(!text || !file.contents().contains(&b'\r'), "{name}: git changed its line ends");
+    }
+}
