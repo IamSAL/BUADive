@@ -102,7 +102,7 @@ impl Mac for ThisMac {
     }
 
     fn desk(&self) -> Box<dyn Desk> {
-        Box::new(buadive_cursor::remote::RealDesk)
+        Box::<buadive_cursor::remote::RealDesk>::default()
     }
 
     fn watch(&self, view: &View, rate: u32, tell: Tell) -> Result<Box<dyn Camera>> {
@@ -183,6 +183,8 @@ struct Session {
     /// How many pictures the connection took.
     written: Arc<AtomicU32>,
     hands: Hands<dyn Desk>,
+    /// Whether the program in front gets nothing from the phone, as far as the phone knows.
+    refused: bool,
     moved: Instant,
     heard: Instant,
 
@@ -226,7 +228,7 @@ impl Session {
     fn new(mac: Arc<dyn Mac>, out: UnboundedSender<Message>, written: Arc<AtomicU32>) -> Self {
         let now = Instant::now();
         Self {
-            hands: Hands::new(mac.desk()), mac, out, written, moved: now - SETTLE, heard: now,
+            hands: Hands::new(mac.desk()), mac, out, written, refused: false, moved: now - SETTLE, heard: now,
             show: None, resting: false, displays: Vec::new(), view: None, starting: None, stale: false, camera: None, shots: unbounded_channel().1,
             starts: 0, retry: None,
             flow: Flow::new(now), number: 0, encoding: false, want_key: true, announced: false, forgot: now - FORGET,
@@ -279,6 +281,9 @@ impl Session {
                 _ = repeat.tick(), if self.shown < self.worth && self.repeats < REPEATS => {}
                 _ = check.tick() => {
                     if let Some(refused) = refusal(&*self.mac) { return Some(refused); }
+                    let refused = self.hands.desk.refused();
+                    if refused && !self.refused { self.tell(Message::text(json!({ "t": "refused" }).to_string())); }
+                    self.refused = refused;
                     let changed = self.show.is_some() && !self.resting && self.displays != self.hands.desk.displays();
                     if changed || self.retry.is_some_and(|at| at <= Instant::now()) { self.start(); }
                 }

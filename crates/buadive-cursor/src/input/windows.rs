@@ -41,7 +41,7 @@ pub(super) fn set_cursor_pos(x: i32, y: i32) {
     }
 }
 
-fn send_inputs_raw(inputs: &[INPUT]) -> Result<()> {
+pub(crate) fn send_inputs_raw(inputs: &[INPUT]) -> Result<()> {
     if inputs.is_empty() {
         return Ok(());
     }
@@ -976,7 +976,7 @@ fn is_extended_vk(vk: VIRTUAL_KEY) -> bool {
     )
 }
 
-fn vk_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
+pub(crate) fn vk_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
     let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) as u16 };
     let mut flags = if key_up {
         KEYEVENTF_KEYUP

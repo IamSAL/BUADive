@@ -3,6 +3,9 @@ use super::{Display, corner};
 use crate::input::key_code;
 use std::ops::BitOr;
 
+#[cfg(any(windows, test))]
+pub(super) mod inputs;
+
 pub type Point = (f64, f64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +61,10 @@ pub trait Desk: Send {
     fn post(&mut self, event: Event);
     fn cursor(&self) -> Option<Point>;
     fn displays(&self) -> Vec<Display>;
+    /// The modifiers held are let go next, because the phone left and not because someone meant to.
+    fn leaving(&mut self, _held: Flags) {}
+    /// Whether the system keeps events from the program in front.
+    fn refused(&self) -> bool { false }
 }
 
 /// Longer text in one event is cut off.
@@ -189,6 +196,7 @@ impl<D: Desk + ?Sized> Hands<D> {
         while let Some((button, clicks)) = self.buttons.pop() {
             self.desk.post(Event::Mouse { act: Act::Up, button: Some(button), at, by: (0., 0.), clicks, flags: self.flags() });
         }
+        if !self.keys.is_empty() { self.desk.leaving(self.flags()); }
         while let Some(code) = self.keys.pop() {
             self.desk.post(Event::Key { code, down: false, repeat: false, flags: self.flags() });
         }
@@ -226,12 +234,13 @@ mod tests {
     const SHIFT: Flags = Flags::SHIFT;
 
     #[derive(Default)]
-    struct Paper { said: Vec<Event>, displays: Vec<Display> }
+    struct Paper { said: Vec<Event>, displays: Vec<Display>, left: Vec<Flags> }
 
     impl Desk for Paper {
         fn post(&mut self, event: Event) { self.said.push(event); }
         fn cursor(&self) -> Option<Point> { Some((5., 5.)) }
         fn displays(&self) -> Vec<Display> { self.displays.clone() }
+        fn leaving(&mut self, held: Flags) { self.left.push(held); }
     }
 
     fn display(id: u32, x: f64, y: f64, w: f64, h: f64) -> Display {
@@ -239,7 +248,7 @@ mod tests {
     }
 
     fn hands(displays: &[Display]) -> Hands<Paper> {
-        Hands::new(Box::new(Paper { said: Vec::new(), displays: displays.to_vec() }))
+        Hands::new(Box::new(Paper { displays: displays.to_vec(), ..Paper::default() }))
     }
 
     fn one() -> Hands<Paper> {
@@ -359,6 +368,14 @@ mod tests {
         for (name, code) in [("Space", (49, false)), (" ", (49, false)), ("A", (0, false)), ("?", (44, true)), ("+", (24, true)), ("=", (24, false)), ("~", (50, true)), ("Page Down", (121, false)), ("F5", (96, false))] {
             assert_eq!(key(name), Some(code), "{name}");
         }
+        #[cfg(windows)]
+        for (name, code) in [
+            ("⌘", (0x5B, false)), ("⌥", (0x12, false)), ("⌃", (0x11, false)), ("⇧", (0x10, false)), ("Esc", (0x1B, false)), ("Return", (0x0D, false)),
+            ("⌫", (0x08, false)), ("Forward Delete", (0x2E, false)), ("←", (0x25, false)), ("Page Down", (0x22, false)), ("F5", (0x74, false)),
+            (" ", (0x20, false)), ("A", (0x41, false)), ("?", (0xBF, true)), ("+", (0xBB, true)), ("=", (0xBB, false)), ("~", (0xC0, true)),
+        ] {
+            assert_eq!(key(name), Some(code), "{name}");
+        }
         for name in ["", "é", "!@", "Nope", "F13"] { assert_eq!(key(name), None, "{name}"); }
     }
 
@@ -395,5 +412,6 @@ mod tests {
         assert!(!h.holds());
         h.let_go();
         assert_eq!(said(&mut h), []);
+        assert_eq!(h.desk.left, [SHIFT | CMD], "told once, before the keys");
     }
 }
