@@ -1,6 +1,10 @@
 //! What a phone needs to control this computer: its picture as H.264, and its mouse and keyboard.
 use std::sync::Arc;
 
+#[cfg(any(windows, test))]
+mod annex_b;
+#[cfg(any(windows, test))]
+mod nv12;
 mod flow;
 mod hands;
 mod sps;
