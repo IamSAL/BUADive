@@ -15,6 +15,7 @@ pub(super) fn serve(path: &str, if_none_match: Option<&str>) -> Option<Answer> {
         _ => path.strip_prefix("/assets/")?,
     };
     let body = read(name)?;
+    let body = if cfg!(target_os = "macos") { body } else { for_pc(name, body) };
     let etag = format!("\"{}\"", hex(&Sha256::digest(&body)[..16]));
     // The phone asks every time and only downloads what an update changed.
     let headers = format!("ETag: {etag}\r\nCache-Control: no-cache\r\n");
@@ -26,6 +27,16 @@ pub(super) fn serve(path: &str, if_none_match: Option<&str>) -> Option<Answer> {
         Reply { status: "200 OK", kind: kind(name), body }
     };
     Some(Answer { reply, headers })
+}
+
+/// The page has to say PC before the phone has heard from Dive, as while it is being connected.
+fn for_pc(name: &str, body: Vec<u8>) -> Vec<u8> {
+    let (mac, pc) = match name {
+        "index.html" => ("<html lang=\"en\">", "<html lang=\"en\" data-system=\"windows\">"),
+        "manifest.webmanifest" => ("your Mac", "your PC"),
+        _ => return body,
+    };
+    String::from_utf8_lossy(&body).replacen(mac, pc, 1).into_bytes()
 }
 
 /// Changes with every change to the interface, so an open page knows to reload.
@@ -82,4 +93,17 @@ pub(crate) fn android_app_version() -> Option<(String, u32)> {
     let about = std::fs::read_to_string(android_app()?.with_extension("version")).ok()?;
     let (version, build) = about.trim().split_once(' ')?;
     Some((version.to_owned(), build.parse().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pc_says_what_it_is_in_the_page_itself() {
+        let pc = |name| String::from_utf8(for_pc(name, WEB.get_file(name).unwrap().contents().to_vec())).unwrap();
+        assert!(pc("index.html").contains("<html lang=\"en\" data-system=\"windows\">"));
+        assert!(pc("manifest.webmanifest").contains("on your PC") && !pc("manifest.webmanifest").contains("Mac"));
+        assert_eq!(pc("app.js").as_bytes(), WEB.get_file("app.js").unwrap().contents());
+    }
 }
