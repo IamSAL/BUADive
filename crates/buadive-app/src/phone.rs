@@ -23,7 +23,6 @@ use tokio_rustls::TlsAcceptor;
 
 mod actions;
 pub(crate) mod assets;
-#[cfg(target_os = "macos")]
 mod control;
 mod live;
 mod net;
@@ -64,7 +63,6 @@ trait App: Clone + Send + Sync + 'static {
     fn state(&self) -> Value;
     /// `from` is the phone's id.
     fn respond(&self, request: Request, from: &str) -> impl Future<Output = Option<Reply>> + Send;
-    #[cfg(target_os = "macos")]
     fn mac(&self) -> Arc<dyn control::Mac>;
     fn ears(&self) -> Arc<dyn live::Ears>;
     /// The phone page is off.
@@ -80,7 +78,6 @@ impl App for Phone {
         actions::respond(request, self, from).await
     }
 
-    #[cfg(target_os = "macos")]
     fn mac(&self) -> Arc<dyn control::Mac> {
         Arc::new(control::ThisMac)
     }
@@ -209,8 +206,7 @@ struct Site<A> {
     route: Route,
     /// SHA-256 of Dive's own certificate, on Wi-Fi.
     pin: Option<String>,
-    screen_sharing: SocketAddr,
-    #[cfg(target_os = "macos")]
+    screen_sharing: Option<SocketAddr>,
     turns: socket::Phones,
     talking: socket::Phones,
 }
@@ -223,7 +219,6 @@ async fn listen<A: App>(app: &A, access: &Arc<Access>, machine: &Machine, route:
     let listener = TcpListener::bind(route.bind).await?;
     let site = Site {
         app: app.clone(), access: Arc::clone(access), route: route.clone(), pin, screen_sharing: machine.screen_sharing,
-        #[cfg(target_os = "macos")]
         turns: Default::default(),
         talking: Default::default(),
     };

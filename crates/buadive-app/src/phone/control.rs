@@ -1,9 +1,10 @@
-//! `/api/control`: this Mac's screen as video and the phone's mouse and keyboard, and who may have them.
+//! `/api/control`: this computer's screen as video and the phone's mouse and keyboard, and who may have them.
 //!
 //! One loop does everything, so a picture, an answer and a key press never wait for a lock. What
 //! goes to the phone has a sender of its own: a slow line must not hold up what the phone says.
 use super::socket::{LOCKED, Phones, REPLACED, close, send};
 use anyhow::{Context, Result};
+use buadive_core::DEVICE;
 use buadive_cursor::remote::{Ask, Button, Camera, Desk, Display, Flow, Hands, Shot, Tell, View};
 use futures_util::{Sink, Stream, StreamExt};
 use serde::Deserialize;
@@ -81,24 +82,33 @@ impl Mac for ThisMac {
         buadive_cursor::remote::unused()
     }
 
+    #[cfg(target_os = "macos")]
     fn may_record(&self) -> bool {
         buadive_cursor::screenshot::can_record_screen()
     }
 
+    #[cfg(target_os = "macos")]
     fn may_control(&self) -> bool {
         buadive_uia::ax::trusted()
     }
+
+    /// Windows has no such permissions.
+    #[cfg(windows)]
+    fn may_record(&self) -> bool { true }
+    #[cfg(windows)]
+    fn may_control(&self) -> bool { true }
 
     fn asking(&self) -> Option<Duration> {
         crate::confirm::open_for()
     }
 
     fn desk(&self) -> Box<dyn Desk> {
-        Box::new(buadive_cursor::remote::ThisMac)
+        Box::new(buadive_cursor::remote::RealDesk)
     }
 
     fn watch(&self, view: &View, rate: u32, tell: Tell) -> Result<Box<dyn Camera>> {
         // A sleeping display shows nothing. This counts as someone using the Mac for a moment.
+        #[cfg(target_os = "macos")]
         if let Ok(mut child) = std::process::Command::new("/usr/bin/caffeinate").args(["-u", "-t", "2"]).spawn() {
             std::thread::spawn(move || child.wait());
         }
@@ -139,9 +149,8 @@ impl From<Side> for Button {
 /// Stays until the phone leaves. The answer is what to close with.
 pub(super) async fn serve(
     to_phone: &mut (impl Sink<Message, Error = Error> + Unpin), from_phone: &mut (impl Stream<Item = Result<Message, Error>> + Unpin),
-    phone: &str, allowed: bool, mac: Arc<dyn Mac>, turns: &Phones,
+    phone: &str, mac: Arc<dyn Mac>, turns: &Phones,
 ) -> Option<CloseFrame> {
-    if !allowed { return close(NOT_ALLOWED, "This phone hasn't signed in to the Mac yet"); }
     if let Some(refused) = refusal(&*mac) { return Some(refused); }
     let replaced = turns.take(phone);
     let (out, mut waiting) = unbounded_channel::<Message>();
@@ -161,11 +170,26 @@ pub(super) async fn serve(
     }
 }
 
+/// The reason with [`NOT_ALLOWED`]. Phones sign in to a Mac, and a PC has a switch for each.
+pub(super) fn how_to_allow(sign_in: bool) -> String {
+    if sign_in {
+        format!("This phone hasn't signed in to the {DEVICE} yet")
+    } else {
+        format!("Turn on Control for this phone in Dive on the {DEVICE}, under Settings, Phone")
+    }
+}
+
 fn refusal(mac: &dyn Mac) -> Option<CloseFrame> {
-    if mac.locked() { return close(LOCKED, "The Mac is locked"); }
+    if mac.locked() { return close(LOCKED, format!("The {DEVICE} is locked")); }
     if !mac.may_record() { return close(NO_RECORDING, "Dive may not record the screen"); }
-    if !mac.may_control() { return close(NO_ACCESS, "Dive may not control the Mac"); }
+    if !mac.may_control() { return close(NO_ACCESS, format!("Dive may not control the {DEVICE}")); }
     None
+}
+
+/// Whether this key could allow the question that is open. On a Mac Return is its default button, on a
+/// PC Y answers it.
+fn allows(key: &str, windows: bool) -> bool {
+    key == "Return" || windows && key.eq_ignore_ascii_case("y")
 }
 
 struct Session {
@@ -262,7 +286,7 @@ impl Session {
                         }
                     }
                     // Whoever pressed Stop at the Mac meant it.
-                    Shot::Stopped { by_user: true } => return close(NO_RECORDING, "Recording was stopped on the Mac"),
+                    Shot::Stopped { by_user: true } => return close(NO_RECORDING, format!("Recording was stopped on the {DEVICE}")),
                     Shot::Stopped { by_user: false } => if let Some(end) = self.failed() { return Some(end); },
                 },
                 _ = look.tick() => self.look(),
@@ -349,8 +373,8 @@ impl Session {
             }
             _ if self.resting => false,
             Said::Down { .. } if self.mac.asking().is_some_and(|open| open < NOTICE) => false,
-            // The question has the keyboard, and Return would allow it.
-            Said::Key { k, down: true } if k == "Return" && self.mac.asking().is_some() => false,
+            // The question has the keyboard.
+            Said::Key { k, down: true } if allows(&k, cfg!(windows)) && self.mac.asking().is_some() => false,
             Said::Move { x, y } => self.hands.go((x, y)).is_some(),
             Said::Down { b, x, y, clicks } => self.hands.press(b.into(), (x, y), clicks.unwrap_or(1)).is_some(),
             Said::Up { b, x, y } => self.hands.lift(b.into(), (x, y)).is_some(),
@@ -421,7 +445,7 @@ impl Session {
 
     /// Tries again a few times: a display that wakes up or changes can stop a recording.
     fn failed(&mut self) -> Option<CloseFrame> {
-        if self.starts >= RESTARTS { return close(BROKEN, "The Mac's screen can't be shown"); }
+        if self.starts >= RESTARTS { return close(BROKEN, format!("The {DEVICE}'s screen can't be shown")); }
         self.stop();
         self.retry = Some(Instant::now() + CHECK);
         None
@@ -480,5 +504,24 @@ fn codec(data: &[u8]) -> String {
     match data.get(4..8) {
         Some([_, profile, limits, level]) => format!("avc1.{profile:02x}{limits:02x}{level:02x}"),
         _ => "avc1.42c033".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_that_could_answer_the_question_are_known() {
+        for (key, mac, pc) in [("Return", true, true), ("y", false, true), ("Y", false, true), ("n", false, false), ("Esc", false, false)] {
+            assert_eq!((allows(key, false), allows(key, true)), (mac, pc), "{key}");
+        }
+    }
+
+    #[test]
+    fn reasons_fit_into_a_close_frame() {
+        for reason in [how_to_allow(true), how_to_allow(false)] { assert!(reason.len() <= 123, "{reason}"); }
+        #[cfg(target_os = "macos")]
+        assert_eq!(how_to_allow(true), "This phone hasn't signed in to the Mac yet");
     }
 }

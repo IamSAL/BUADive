@@ -2,7 +2,7 @@
 use super::*;
 use crate::phone::setup::{self, Asking, Device, Problem, Status};
 use crate::reachable::{self, Check};
-use buadive_core::PhoneMode;
+use buadive_core::{DEVICE, PhoneMode};
 use buadive_cursor::apps::AppCatalog;
 use rune::Pixels;
 use rune_kit::{Select, SelectAppearance, SelectState, State};
@@ -37,6 +37,8 @@ fn amber() -> Color { Color::srgb(0xFBBF24) }
 pub(super) struct PhoneTab {
     pub(super) status: Status,
     pub(super) checks: Vec<Check>,
+    /// Each phone gets Control from a switch here, because there is no Screen Sharing to sign in to.
+    control_switches: bool,
     /// Kept here while the daily wake is off, when the settings have no time.
     wake_time: String,
     wake_picker: SelectState,
@@ -51,6 +53,7 @@ impl Default for PhoneTab {
         Self {
             status: Status::default(),
             checks: Vec::new(),
+            control_switches: cfg!(windows),
             wake_time: "08:00".into(),
             wake_picker: SelectState::default(),
             waking: false,
@@ -222,6 +225,19 @@ impl CompanionState {
     fn remove_phone(&mut self, id: &str) {
         self.phone.status.devices.retain(|device| device.id != id);
         if self.deps.is_some() { setup::remove(id); }
+    }
+
+    fn toggle_phone_control(&mut self, id: &str) {
+        let busy = self.deps.as_ref().map_or(self.live_status.running, |deps| deps.harness.live_status.read().running);
+        let Some(device) = self.phone.status.devices.iter_mut().find(|device| device.id == id) else { return };
+        // Any phone may give Dive a task and open this window, so the task itself could be using the switch.
+        if busy && !device.control {
+            self.phone.error = Some("Dive is working on a task. Stop it, then turn on Control.".into());
+            return;
+        }
+        self.phone.error = None;
+        device.control = !device.control;
+        if self.deps.is_some() { setup::set_control(id, device.control); }
     }
 
     fn toggle_open_at_login(&mut self) {
@@ -529,19 +545,36 @@ fn phones(s: &CompanionState, k: &Kit) -> El {
                 .child(text(device.name.clone()).font(inter_style(13.0, 500.0).lh(17.0)).color(text_primary())
                     .wrap_anywhere().max_lines(2))
                 .child(note(used(device, chrono::Utc::now().timestamp_millis()))))
+            .children(s.phone.control_switches.then(|| control_switch(device, k)))
             .child(Button::new("Remove").variant(ButtonVariant::Neutral)
                 .on_press(move |s: &mut CompanionState| s.remove_phone(&id))
                 .build(k).key(format!("phone-remove-{}", device.id)).label(format!("Remove {}", device.name))));
     }
     let checks = Some(&s.phone.checks).filter(|checks| s.cfg_snapshot.phone_page && !checks.is_empty());
     let title = if devices.len() > 2 { format!("Allowed phones  ·  {}", devices.len()) } else { "Allowed phones".into() };
-    section_card(&title, list).children(checks.into_iter().flat_map(|checks| {
+    let about = s.phone.control_switches && !devices.is_empty();
+    let card = section_card(&title, list)
+        .children(about.then(|| note(format!("Control lets a phone use this {DEVICE}'s mouse and keyboard."))));
+    card.children(checks.into_iter().flat_map(|checks| {
         std::iter::once(strong("Before you leave").pt(6.0)).chain(checks.iter().map(|check| if check.ok {
             mark(&ICON_CHECK, &check.text, text_muted(), text_primary())
         } else {
             warning(&check.text)
         }))
     }))
+}
+
+fn control_switch(device: &Device, k: &Kit) -> El {
+    let id = device.id.clone();
+    row().gap(8.0).items_center()
+        .child(note("Control"))
+        .child(Switch::new(device.control)
+            .key(format!("phone-control-{}", device.id))
+            .label(format!("Let {} control this {DEVICE}", device.name))
+            .hide_label()
+            .track_on_color(text_primary())
+            .on_toggle(move |s: &mut CompanionState| s.toggle_phone_control(&id))
+            .build(k))
 }
 
 fn warning(line: &str) -> El {
@@ -634,7 +667,7 @@ pub(super) fn preview(s: &mut CompanionState, state: &str) {
     s.cfg_snapshot.phone_page = true;
     let day = 24 * 60 * 60 * 1000;
     let now = chrono::Utc::now().timestamp_millis();
-    let phone = |id: usize, name: &str, used: Option<i64>| Device { id: id.to_string(), name: name.into(), added: if used.is_some() { 0 } else { now }, last_used: used };
+    let phone = |id: usize, name: &str, used: Option<i64>| Device { id: id.to_string(), name: name.into(), added: if used.is_some() { 0 } else { now }, last_used: used, control: id == 0 };
     let code = |url: &str| Some(setup::Code { url: url.into(), left: Duration::from_secs(272) });
     s.phone.status.code = code("https://my-mac.tail1234.ts.net:8443/#pair=Yb7kQ2mVx9LpRt4sWc8NfA");
     let problem = |s: &mut CompanionState, problem| { s.phone.status.code = None; s.phone.status.problem = Some(problem); };
@@ -718,8 +751,13 @@ mod tests {
     fn nothing_spills_out_at_any_window_size() {
         for state in STATES {
             for size in [(780.0, 520.0), (999.0, 700.0), (1000.0, 700.0), (1140.0, 720.0), (1900.0, 1100.0)] {
-                let spills = window(state, size).overflow_warnings();
-                assert!(spills.is_empty(), "{state} at {size:?}: {spills:?}");
+                for switches in [false, true] {
+                    let mut rt = window(state, size);
+                    rt.update(|s, _| s.phone.control_switches = switches);
+                    settle(&mut rt);
+                    let spills = rt.overflow_warnings();
+                    assert!(spills.is_empty(), "{state} at {size:?}, switches: {switches}: {spills:?}");
+                }
             }
         }
     }
@@ -795,6 +833,31 @@ mod tests {
     }
 
     #[test]
+    fn only_a_pc_has_a_control_switch_for_each_phone() {
+        let mut rt = window("full", (1140.0, 900.0));
+        rt.update(|s, _| s.phone.control_switches = false);
+        settle(&mut rt);
+        assert!(rt.find("phone-remove-0").is_some() && rt.find("phone-control-0").is_none() && !shows(&rt, "Control lets"));
+        rt.update(|s, _| s.phone.control_switches = true);
+        settle(&mut rt);
+        assert!(shows(&rt, "Control lets a phone"));
+        let on = |rt: &rune::Runtime<CompanionState>| rt.state.phone.status.devices.iter().map(|d| d.control).collect::<Vec<_>>();
+        assert_eq!(on(&rt), [true, false, false, false, false]);
+        click(&mut rt, "phone-control-0");
+        click(&mut rt, "phone-control-1");
+        assert_eq!(on(&rt), [false, true, false, false, false]);
+        assert_eq!(CompanionState::preview_demo().phone.control_switches, cfg!(windows));
+
+        rt.update(|s, _| s.live_status.running = true);
+        settle(&mut rt);
+        click(&mut rt, "phone-control-0");
+        assert!(shows(&rt, "Dive is working on a task"));
+        assert_eq!(on(&rt), [false, true, false, false, false], "a phone's task can't turn it on");
+        click(&mut rt, "phone-control-1");
+        assert_eq!(on(&rt), [false; 5], "turning it off always works");
+    }
+
+    #[test]
     fn a_hidden_tab_listens_until_its_code_runs_out() {
         let start = Instant::now();
         let at = |secs| start + Duration::from_secs(secs);
@@ -834,7 +897,7 @@ mod tests {
     #[test]
     fn last_use_reads_as_a_day() {
         let now = 1_750_000_000_000;
-        let phone = |added, last_used| Device { id: String::new(), name: String::new(), added, last_used };
+        let phone = |added, last_used| Device { id: String::new(), name: String::new(), added, last_used, control: false };
         assert_eq!(used(&phone(now, None), now), "Added just now");
         assert_eq!(used(&phone(now, Some(now)), now), "Added just now");
         assert_eq!(used(&phone(0, Some(now - 3 * 86_400_000)), now), "Last used 3 days ago");
