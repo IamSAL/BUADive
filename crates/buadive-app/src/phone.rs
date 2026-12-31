@@ -24,9 +24,13 @@ use tokio_rustls::TlsAcceptor;
 mod actions;
 pub(crate) mod assets;
 mod control;
+#[cfg(any(windows, test))]
+mod firewall;
 mod live;
 mod net;
 mod pair;
+#[cfg(windows)]
+mod pc;
 pub mod setup;
 mod socket;
 #[cfg(test)]
@@ -216,7 +220,7 @@ async fn listen<A: App>(app: &A, access: &Arc<Access>, machine: &Machine, route:
         Via::Tailscale(_) => (None, None),
         Via::Wifi(_) => net::certificate(&machine.dir, route.bind.ip()).map(|(tls, pin)| (Some(tls), Some(pin)))?,
     };
-    let listener = TcpListener::bind(route.bind).await?;
+    let listener = net::listen(route.bind).await?;
     let site = Site {
         app: app.clone(), access: Arc::clone(access), route: route.clone(), pin, screen_sharing: machine.screen_sharing,
         turns: Default::default(),

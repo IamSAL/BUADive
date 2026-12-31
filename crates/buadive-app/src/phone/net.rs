@@ -2,16 +2,21 @@
 use super::pair::{hex, write_private};
 use super::setup::Problem;
 use anyhow::{Context, Result, ensure};
-use buadive_core::{AppConfig, PhoneMode};
+use buadive_core::{AppConfig, DEVICE, PhoneMode};
 use chrono::Datelike;
 use parking_lot::Mutex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+#[cfg(any(windows, test))]
+use std::ffi::OsString;
+#[cfg(not(windows))]
+use std::net::UdpSocket;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
@@ -37,6 +42,9 @@ impl Machine {
     pub fn this() -> Self {
         Self {
             dir: AppConfig::config_path().parent().expect("the settings file has a folder").to_owned(),
+            #[cfg(windows)]
+            tailscale: tailscale_places(std::env::var_os("ProgramFiles"), std::env::var_os("PATH")),
+            #[cfg(not(windows))]
             tailscale: ["/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
                 .map(PathBuf::from).to_vec(),
             tailscale_port: 8788,
@@ -103,6 +111,10 @@ pub(super) async fn route(machine: &Machine, wanted: &Wanted) -> Result<Option<R
             let look = Arc::clone(&machine.network);
             let network = tokio::task::spawn_blocking(move || look()).await.ok().flatten().ok_or(Problem::NoNetwork)?;
             if network.id != *agreed { return Err(Problem::OtherNetwork); }
+            #[cfg(windows)]
+            if let Some(reason) = super::firewall::problem(network.address, machine.wifi_port).await {
+                return Err(Problem::Failed(reason));
+            }
             // Not 0.0.0.0: Dive must not answer on other networks this Mac is on at the same time.
             let bind = SocketAddr::from((network.address, machine.wifi_port));
             Ok(Some(Route { bind, host: bind.to_string(), via: Via::Wifi(network.id) }))
@@ -119,7 +131,7 @@ async fn tailscale(machine: &Machine) -> Result<Route, Problem> {
         return Err(Problem::TailscaleOff);
     }
     if !login.contains('@') {
-        return Err(Problem::Failed("This Mac is in Tailscale without a personal login. Sign in to Tailscale with your own account.".into()));
+        return Err(Problem::Failed(format!("This {DEVICE} is in Tailscale without a personal login. Sign in to Tailscale with your own account.")));
     }
     if status["CertDomains"].as_array().is_none_or(Vec::is_empty) {
         return Err(Problem::Failed("Tailscale can't encrypt web pages yet. In its admin console, open DNS and turn on MagicDNS and HTTPS certificates.".into()));
@@ -152,13 +164,14 @@ async fn publish(machine: &Machine, program: &Path, host: &str) -> Result<(), Pr
         return Err(problem.clone());
     }
     // Whoever holds the port would get every phone's requests, cookie included.
-    if std::net::TcpListener::bind(("127.0.0.1", machine.tailscale_port)).is_err() {
-        return Err(Problem::Failed(format!("Another app uses port {} on this Mac. Quit it, then try again.", machine.tailscale_port)));
+    if taken(machine.tailscale_port) {
+        return Err(Problem::Failed(format!("Another app uses port {} on this {DEVICE}. Quit it, then try again.", machine.tailscale_port)));
     }
     let port = format!("--https={PUBLIC_PORT}");
     let result = run(program, &["serve", "--bg", &port, &target], Duration::from_secs(15)).await.map_err(|e| {
         tracing::warn!("tailscale serve failed: {e:#}");
-        Problem::Failed(format!("Tailscale didn't share Dive. To see why, run this in Terminal: tailscale serve --bg {port} {target}"))
+        Problem::Failed(format!("Tailscale didn't share Dive. To see why, run this in {}: tailscale serve --bg {port} {target}",
+            if cfg!(windows) { "PowerShell" } else { "Terminal" }))
     });
     *machine.published.lock() = result.as_ref().err().map(|problem| (Instant::now(), problem.clone()));
     result.map(drop)
@@ -181,6 +194,26 @@ pub(super) async fn withdraw(machine: &Machine) {
     }
 }
 
+/// Whether another program holds `port`.
+#[cfg(not(windows))]
+fn taken(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_err()
+}
+
+/// Windows lets 127.0.0.1 be bound next to a program that holds every address, but not every address next
+/// to a program that holds any. It never listens, because that would make Windows Firewall ask.
+#[cfg(windows)]
+fn taken(port: u16) -> bool {
+    super::pc::hold(SocketAddr::from(([0, 0, 0, 0], port))).is_err()
+}
+
+pub(super) async fn listen(address: SocketAddr) -> std::io::Result<TcpListener> {
+    #[cfg(windows)]
+    return super::pc::hold(address)?.listen(1024);
+    #[cfg(not(windows))]
+    TcpListener::bind(address).await
+}
+
 async fn read(program: &Path, args: &[&str]) -> Result<Value> {
     let limit = Duration::from_secs(8);
     // Without an answer every phone is disconnected, so a busy Mac gets a second try.
@@ -193,13 +226,28 @@ async fn read(program: &Path, args: &[&str]) -> Result<Value> {
 
 async fn run(program: &Path, args: &[&str], limit: Duration) -> Result<Vec<u8>> {
     // The program inside Tailscale.app opens its window instead when it doesn't think a terminal started it.
-    let output = tokio::process::Command::new(program).args(args).env("TAILSCALE_BE_CLI", "true").stdin(Stdio::null()).kill_on_drop(true).output();
-    let output = tokio::time::timeout(limit, output).await.context("no answer")??;
+    let mut command = tokio::process::Command::new(program);
+    command.args(args).env("TAILSCALE_BE_CLI", "true").stdin(Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let output = tokio::time::timeout(limit, command.output()).await.context("no answer")??;
     ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr).trim());
     Ok(output.stdout)
 }
 
+/// Where the installer puts it, then wherever else the user can run it from.
+#[cfg(any(windows, test))]
+fn tailscale_places(program_files: Option<OsString>, path: Option<OsString>) -> Vec<PathBuf> {
+    program_files.map(|dir| PathBuf::from(dir).join("Tailscale")).into_iter()
+        .chain(path.iter().flat_map(std::env::split_paths))
+        .filter(|dir| dir.is_absolute()).map(|dir| dir.join("tailscale.exe")).collect()
+}
+
+#[cfg(windows)]
+pub(super) use super::pc::network;
+
 /// macOS keeps the Wi-Fi's name from apps, so its router stands for it.
+#[cfg(not(windows))]
 pub(super) fn network() -> Option<Network> {
     let (gateway, interface) = default_gateway(&output("/usr/sbin/netstat", &["-rn", "-f", "inet"])?)?;
     let router = UdpSocket::bind("0.0.0.0:0").ok()?;
@@ -219,6 +267,7 @@ pub(super) fn network() -> Option<Network> {
 }
 
 /// The first one on a real network, so a VPN doesn't count.
+#[cfg(any(not(windows), test))]
 fn default_gateway(routes: &str) -> Option<(Ipv4Addr, String)> {
     routes.lines().find_map(|line| {
         let fields: Vec<&str> = line.split_whitespace().collect();
@@ -228,6 +277,7 @@ fn default_gateway(routes: &str) -> Option<(Ipv4Addr, String)> {
     })
 }
 
+#[cfg(any(not(windows), test))]
 fn hardware_address(entries: &str, interface: &str) -> Option<String> {
     entries.lines().find_map(|line| {
         let (_, rest) = line.split_once(" at ")?;
@@ -236,16 +286,49 @@ fn hardware_address(entries: &str, interface: &str) -> Option<String> {
     })
 }
 
+/// A default route of Windows.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Way {
+    pub gateway: Ipv4Addr,
+    /// Windows' lasting number for the network adapter.
+    pub adapter: u64,
+    /// The adapter's IANA type.
+    pub kind: u32,
+    /// Windows knows a device with a socket or an antenna behind it.
+    pub real: bool,
+    pub up: bool,
+    /// Windows takes the lowest.
+    pub metric: u32,
+}
+
+/// The one Windows prefers on real Ethernet or Wi-Fi. VPNs have another type, or no device.
+#[cfg(any(windows, test))]
+pub(super) fn real_way(ways: &[Way]) -> Option<Way> {
+    const ETHERNET: u32 = 6;
+    const WIFI: u32 = 71;
+    ways.iter().filter(|w| w.up && w.real && matches!(w.kind, ETHERNET | WIFI) && !w.gateway.is_unspecified())
+        .min_by_key(|w| w.metric).copied()
+}
+
+/// `None` while the router hasn't said it.
+#[cfg(any(windows, test))]
+pub(super) fn hardware_name(address: &[u8]) -> Option<String> {
+    address.iter().any(|b| *b != 0).then(|| address.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":"))
+}
+
+#[cfg(not(windows))]
 fn output(program: &str, args: &[&str]) -> Option<String> {
     let output = std::process::Command::new(program).args(args).output().ok()?;
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 pub(super) fn computer_name() -> String {
-    std::env::var("COMPUTERNAME").ok()
-        .or_else(|| output("/usr/sbin/scutil", &["--get", "ComputerName"]))
-        .map(|name| name.trim().to_owned()).filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "Your Mac".into())
+    let name = std::env::var("COMPUTERNAME").ok();
+    #[cfg(not(windows))]
+    let name = name.or_else(|| output("/usr/sbin/scutil", &["--get", "ComputerName"]));
+    name.map(|name| name.trim().to_owned()).filter(|name| !name.is_empty())
+        .unwrap_or_else(|| format!("Your {DEVICE}"))
 }
 
 /// Dive's own certificate for `address`, and the SHA-256 the Android app checks. Each address keeps its
@@ -300,5 +383,46 @@ mod tests {
         assert_eq!(hardware_address(entry, "en1"), None);
         assert_eq!(hardware_address("? (192.168.0.1) at (incomplete) on en0 ifscope [ethernet]\n", "en0"), None);
         assert_eq!(hardware_address("192.168.0.1 (192.168.0.1) -- no entry\n", "en0"), None);
+    }
+
+    #[test]
+    fn a_pc_is_on_the_network_of_its_real_adapter() {
+        let home = Way { gateway: Ipv4Addr::new(192, 168, 0, 1), adapter: 1, kind: 71, real: true, up: true, metric: 45 };
+        let cable = Way { adapter: 2, kind: 6, metric: 25, ..home };
+        let wireguard = Way { adapter: 3, kind: 53, real: false, metric: 0, ..home };
+        let openvpn = Way { kind: 6, ..wireguard };
+        assert_eq!(real_way(&[wireguard, home, openvpn]), Some(home));
+        assert_eq!(real_way(&[home, cable]), Some(cable));
+        assert_eq!(real_way(&[home, Way { up: false, ..cable }]), Some(home));
+        assert_eq!(real_way(&[Way { gateway: Ipv4Addr::UNSPECIFIED, ..cable }]), None);
+        assert_eq!(real_way(&[wireguard, openvpn]), None);
+
+        assert_eq!(hardware_name(&[0xe4, 0, 0xc4, 0x7f, 3, 0x52]).as_deref(), Some("e4:00:c4:7f:03:52"));
+        assert_eq!(hardware_name(&[0; 6]), None);
+        assert_eq!(hardware_name(&[]), None);
+    }
+
+    #[test]
+    fn tailscale_is_looked_for_where_it_installs_and_then_in_the_path() {
+        let root = std::env::temp_dir();
+        let path = std::env::join_paths([PathBuf::from("here"), root.join("tools")]).unwrap();
+        assert_eq!(tailscale_places(Some(root.join("Program Files").into()), Some(path)),
+            [root.join("Program Files").join("Tailscale").join("tailscale.exe"), root.join("tools").join("tailscale.exe")],
+            "a program next to whatever is open is never run");
+        assert!(tailscale_places(None, None).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_port_another_program_holds_is_noticed() {
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
+        let held = listen(address).await.unwrap();
+        let port = held.local_addr().unwrap().port();
+        assert!(taken(port));
+        assert!(listen(held.local_addr().unwrap()).await.is_err());
+        #[cfg(windows)]
+        {
+            let everywhere = super::super::pc::hold(SocketAddr::from(([0, 0, 0, 0], 0))).unwrap();
+            assert!(taken(everywhere.local_addr().unwrap().port()));
+        }
     }
 }
