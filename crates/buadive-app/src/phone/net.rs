@@ -109,6 +109,10 @@ pub(super) async fn route(machine: &Machine, wanted: &Wanted) -> Result<Option<R
             let look = Arc::clone(&machine.network);
             let network = tokio::task::spawn_blocking(move || look()).await.ok().flatten().ok_or(Problem::NoNetwork)?;
             if network.id != *agreed { return Err(Problem::OtherNetwork); }
+            #[cfg(windows)]
+            if let Some(reason) = super::firewall::problem(network.address, machine.wifi_port).await {
+                return Err(Problem::Failed(reason));
+            }
             // Not 0.0.0.0: Dive must not answer on other networks this Mac is on at the same time.
             let bind = SocketAddr::from((network.address, machine.wifi_port));
             Ok(Some(Route { bind, host: bind.to_string(), via: Via::Wifi(network.id) }))

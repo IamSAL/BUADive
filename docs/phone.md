@@ -15,6 +15,7 @@ On Windows:
 
 - Dive takes its ports with `SO_EXCLUSIVEADDRUSE`, so no other program can share them.
 - "The network" is the router's address and hardware address on the default route of a real Ethernet or Wi-Fi adapter. A PC whose cable or Wi-Fi goes through a Hyper-V external switch has only virtual adapters there, so same Wi-Fi mode finds no network; Tailscale mode works.
+- Tailscale mode listens on 127.0.0.1 only and needs nothing from Windows Firewall. In same Wi-Fi mode Windows asks once whether Dive may be reached, when it first listens. Allowing it needs an administrator. Cancel, or any answer of another user, makes a rule that blocks Dive, and Windows never asks again. Dive doesn't change the firewall. It looks at the rules, and when they surely block it the Phone tab says how to allow it.
 
 ## Who may do what
 

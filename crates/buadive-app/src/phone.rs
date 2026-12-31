@@ -25,6 +25,8 @@ mod actions;
 pub(crate) mod assets;
 #[cfg(target_os = "macos")]
 mod control;
+#[cfg(any(windows, test))]
+mod firewall;
 mod live;
 mod net;
 mod pair;
