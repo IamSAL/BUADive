@@ -112,6 +112,20 @@ test('a Mac that has not heard of the sign-in keeps Screen Sharing until it has'
   assert.equal(mac.watching(), 0);
 });
 
+test('news of the sign-in that comes before Screen Sharing is ready opens one line, not two', async () => {
+  await open({ control: false, start: false });
+  let lines = 0;
+  const { serve } = fast;
+  fast.serve = p => { lines++; for (const l of fast.lines) l.pipe.close(4002); serve.call(fast, p); };
+  await call('connect'); await until('signin');
+  await page.evaluate(() => { const { rfb } = live, told = rfb.dispatchEvent; rfb.dispatchEvent = e => { if (e.type === 'connect') live.setControl(true, false); return told.call(rfb, e); }; });
+  await call('signIn', mac.user, mac.password);
+  await when(() => live.video);
+  await sleep(500);
+  assert.equal(lines, 1);
+  assert.equal((await status()).at(-1), 'live');
+});
+
 test('a removed permission to control asks to sign in again', async () => {
   await open();
   fast.refuse = 4003; fast.close(4003);
@@ -478,6 +492,18 @@ test('what is held says so while nothing moves, and is let go on leaving', async
   assert.ok(fast.acks.length >= n + 3, 'the Mac would let go after five silent seconds');
   await call('close');
   assert.deepEqual(await keys(), ['-⇧']);
+});
+
+test('a held modifier is pressed again on a new line', async () => {
+  await open();
+  await page.evaluate(() => window.openKeys());
+  await page.evaluate(() => { const b = document.querySelector('[aria-label=Cmd]'); b.click(); b.click(); });
+  assert.deepEqual(await keys(), ['+⌘']);
+  fast.cut();
+  await seen(async () => (await status()).join().endsWith('live weak,live'), 'back');
+  assert.deepEqual(await keys(), ['+⌘']);
+  await touch.send('Input.insertText', { text: 'a' });
+  assert.deepEqual(await keys(), ['+a', '-a']);
 });
 
 // ---- how it feels ----

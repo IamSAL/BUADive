@@ -94,7 +94,7 @@ From the phone, JSON:
 - `{"t":"ack","n":number}` for each shown picture. The Mac keeps few pictures on the way, drops old ones instead of queueing, and lowers the bitrate when acks fall behind.
 - `{"t":"move","x","y"}`, `{"t":"down"|"up","b":"left"|"right","x","y","clicks":1|2|3}`, `{"t":"scroll","dx","dy"}` in points; positive moves the content right and down, as under a finger. A move with a button down drags.
 - `{"t":"key","k":name,"down":bool}` with the names on the key rows (`"⌘"`, `"⌥"`, `"⌃"`, `"⇧"`, `"Esc"`, `"Tab"`, `"Space"`, `"Return"`, `"←"`, `"F5"`, …) or one character for its key on a US layout; `{"t":"text","s"}` types any text.
-- Everything held is let go when the socket closes, rests, or is silent for five seconds.
+- Everything held is let go when the socket closes, rests, or is silent for five seconds. A phone that connects again presses the keys it still holds once more.
 - While an approval is open on the Mac, Return and text with a line break do nothing, because Return would allow it. Neither does a mouse button in its first one and a half seconds. The phone answers with `POST /api/approval`.
 
 - `/api/live`: a phone's hands-free talk while it goes on, described below. Closes with 4004 while the Mac is locked, 4002 when a newer session of the same phone took over, and 1008 for anything but this format or for more sound than two minutes plus the time since it opened.

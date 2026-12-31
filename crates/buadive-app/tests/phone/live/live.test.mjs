@@ -237,6 +237,9 @@ test('two fingers tap for a right click and drag to scroll', async () => {
   await point('touchEnd');
   const down = (await mouse()).map(e => e[0]);
   assert.ok(down.filter(b => b === 8).length >= 3 && down.every(b => b === 8 || b === 0), down.join());
+  // It runs on for a while.
+  await sleep(1500);
+  await mouse();
   await point('touchStart', p, q);
   await drag([p, q], [{ x: p.x - 100, y: p.y }, { x: q.x - 100, y: q.y }]);
   await point('touchEnd');

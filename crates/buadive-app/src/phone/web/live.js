@@ -111,6 +111,8 @@ export class LiveScreen {
       video: () => { if (this.rfb && this.state === 'connecting') this.unshare(); },
       shown: video => this.shows(video),
       cursor: at => this.nudged(at),
+      // The Mac let go of every key when the line broke, and these are still held here.
+      opened: () => { if (this.video) for (const { keysym } of this.keys.down.values()) this.fast.input({ t: 'key', k: keysym, down: true }); },
       waiting: () => this.waits(),
       closed: code => this.slow(code),
     });
@@ -246,7 +248,8 @@ export class LiveScreen {
       // The Mac has just learned that this phone may control it, and says so a moment later.
       this.control = true;
       if (!this.swift()) return this.ready();
-      this.speed();
+      // That news can also have come first.
+      if (this.fast) this.expect(); else this.speed();
     });
     // The Mac refuses a sign-in without giving the reason that noVNC then waits for.
     socket.addEventListener('message', () => {

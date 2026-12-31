@@ -116,7 +116,7 @@ class Line {
   }
 
   restart() {
-    if (!this.video) return;
+    if (!this.video || this.over) return;
     this.encoder?.close();
     this.encoder = new Encoder(this.video.w, this.video.h, this.rate, this.mac.profile);
     this.busy = false;
@@ -124,7 +124,8 @@ class Line {
     this.after = 3;
   }
 
-  stop() { clearInterval(this.clock); this.encoder?.close(); }
+  /// What the phone said last can still be on its way, and must not start another encoder.
+  stop() { this.over = true; clearInterval(this.clock); this.encoder?.close(); }
   tell(message) { const b = Buffer.from(JSON.stringify(message)); this.carry(1, b); }
 
   /// One thing after another at the line's speed, and then its delay.
