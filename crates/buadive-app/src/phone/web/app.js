@@ -319,6 +319,8 @@ function follow(old, state) {
   const queue = state.queue ?? [], known = new Set(old.thread.turns.map(t => t.id)), stopped = old.running && !state.running;
   // What waited when the task was stopped is dropped with it.
   if (stopped) s.starting = [];
+  // A Stop said in Live can come and go in the queue between two news, and no turn follows it.
+  if (stopped) for (const m of out.list) if (m.state === 'sent' && /^\W*stop\W*$/i.test(m.guess ?? '')) m.running = true;
   for (const q of old.queue ?? []) if (q.state !== 'failed' && !s.gone.has(q.id) && !queue.some(x => x.id === q.id) && !stopped) {
     const x = { id: q.id, you: q.you, secs: out.find(q.id)?.secs, state: 'starting' }; s.starting.push(x); setTimeout(() => { if (s.starting.includes(x)) { began(x); update(); } }, 3000);
   }
@@ -601,9 +603,9 @@ const handlers = {
   mode: to => lock(to),
   stop: async () => {
     // Whatever was said before Stop must not reach the Mac after it.
-    quiet(); s.unread = null; const mine = out.ready; out.paused = s.stopping = true;
+    quiet(); s.unread = null; const mine = out.ready, there = out.list.filter(m => m.state === 'sent' && !s.state?.queue?.some(q => q.id === m.id && q.state === 'failed')); out.paused = s.stopping = true;
     try {
-      const { removed = 0 } = await post('/api/stop'), left = mine.filter(m => m.state === 'ready' && out.find(m.id)), n = removed + left.length; left.forEach(m => { s.gone.add(m.id); out.drop(m.id); }); s.starting = []; s.state &&= { ...s.state, queue: (s.state.queue ?? []).filter(q => q.state === 'failed') };
+      const { removed = 0 } = await post('/api/stop'), left = mine.filter(m => m.state === 'ready' && out.find(m.id)), n = removed + left.length; [...left, ...there].forEach(m => { s.gone.add(m.id); out.drop(m.id); }); s.starting = []; s.state &&= { ...s.state, queue: (s.state.queue ?? []).filter(q => q.state === 'failed') };
       if (n) toast(`Stopped. ${many(n, 'waiting message')} ${n > 1 ? 'were' : 'was'} removed.`);
     } catch (e) { toast(`Couldn't stop Dive. ${e.message}`); }
     out.paused = s.stopping = false; out.go(); update();
