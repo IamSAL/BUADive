@@ -1,7 +1,6 @@
 use super::*;
 
 pub(super) fn build_custom_titlebar(s: &CompanionState, leading: f32, trailing: f32) -> El {
-    #[cfg(not(target_os = "macos"))]
     let win_btn = |key: &'static str, ic: &'static Icon, hover_bg: Color, label: &'static str| {
         row()
             .key(key)
@@ -75,10 +74,6 @@ pub(super) fn build_custom_titlebar(s: &CompanionState, leading: f32, trailing: 
         )
         .child(kill_switch);
 
-    #[cfg(target_os = "macos")]
-    return bar;
-
-    #[cfg(not(target_os = "macos"))]
     bar
         .child(
             win_btn("win-min", &ICON_WIN_MIN, bg_hover(), "Minimize")

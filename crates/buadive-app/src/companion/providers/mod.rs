@@ -10,6 +10,7 @@ mod anthropic;
 mod freebuff;
 mod gemini;
 pub(super) mod openai;
+pub(super) mod trace_engine;
 
 /// Everything that differs between BYOK provider cards.
 struct ByokUi {

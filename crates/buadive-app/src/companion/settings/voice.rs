@@ -80,9 +80,9 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
     })
     .build(k, overlays);
     let voice_card = section_card("Speech recognition", col().w_full().gap(12.)
-            .child(field_label("Cohere Transcribe 2 Nano is the main model. Speech is transcribed locally on this computer."))
-            .child(super::super::welcome::speech_options(s, k, "seg-speech-model", stack))
             .child(legacy_speech)
+            .child(super::super::welcome::speech_options(s, k, "seg-speech-model", stack))
+            .child(field_label("Cohere Transcribe 2 Nano is the main model. Speech is transcribed locally on this computer."))
             .children((s.speech_model == SpeechModel::ParakeetUltra).then(|| {
                 toggle_row(
                     "Romanian speech (Română)",
@@ -99,7 +99,7 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                     k,
                 )
             }))
-            .children((s.speech_model == SpeechModel::Cohere2Nano).then(|| {
+            .children(matches!(s.speech_model, SpeechModel::Cohere2Nano | SpeechModel::Cohere2Q6 | SpeechModel::Cohere2Q8).then(|| {
                 toggle_row(
                     "Vietnamese speech (Tiếng Việt)",
                     "Use Vietnamese for speech recognition. Turn off to detect the language automatically.",
@@ -244,6 +244,15 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
             ));
     #[cfg(all(windows, target_arch = "x86_64"))]
     let controls = controls.child(spoken_replies(s, k, stack));
+    #[cfg(target_os = "macos")]
+    let voice_card = voice_card.child(toggle_row(
+        "Speak actions and replies",
+        "Announces app launches and navigation, and reads replies in your Mac’s system voice.",
+        s.cfg_snapshot.voice.feedback_mode != buadive_core::VoiceFeedbackMode::Silent,
+        "sw-read-replies",
+        |s| s.read_replies(s.cfg_snapshot.voice.feedback_mode == buadive_core::VoiceFeedbackMode::Silent),
+        k,
+    ));
     col().w_full().gap(16.).child(input)
         .child(section_card("Voice and pointer", controls)).child(voice_card)
 }

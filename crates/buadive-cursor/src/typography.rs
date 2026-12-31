@@ -26,6 +26,73 @@ pub fn inter(semibold: bool) -> Option<&'static Font> {
         .as_ref()
 }
 
+/// System fallback font for Simplified Chinese scripts missing from Inter.
+fn chinese_fallback(semibold: bool) -> Option<&'static Font> {
+    static REGULAR: OnceLock<Option<Font>> = OnceLock::new();
+    static SEMIBOLD: OnceLock<Option<Font>> = OnceLock::new();
+    let slot = if semibold { &SEMIBOLD } else { &REGULAR };
+    slot.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        let candidates: &[(&str, u32)] = &[
+            (
+                "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                if semibold { 2 } else { 0 },
+            ),
+            (
+                if semibold {
+                    "/System/Library/Fonts/STHeiti Medium.ttc"
+                } else {
+                    "/System/Library/Fonts/STHeiti Light.ttc"
+                },
+                0,
+            ),
+            ("/System/Library/Fonts/STHeiti Medium.ttc", 0),
+            ("/System/Library/Fonts/Supplemental/Songti.ttc", 0),
+            ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0),
+            ("/Library/Fonts/Arial Unicode.ttf", 0),
+        ];
+        #[cfg(windows)]
+        let candidates: &[(&str, u32)] = &[
+            (
+                if semibold {
+                    r"C:\Windows\Fonts\msyhbd.ttc"
+                } else {
+                    r"C:\Windows\Fonts\msyh.ttc"
+                },
+                0,
+            ),
+            (r"C:\Windows\Fonts\msyh.ttc", 0),
+        ];
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let candidates: &[(&str, u32)] = &[
+            ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
+            ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0),
+            ("/usr/share/fonts/opentype/noto/NotoSansSC-Regular.otf", 0),
+        ];
+
+        for &(path, collection_index) in candidates {
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            let settings = FontSettings {
+                collection_index,
+                ..FontSettings::default()
+            };
+            let Ok(font) = Font::from_bytes(bytes, settings) else {
+                continue;
+            };
+            if font.lookup_glyph_index('中') != 0
+                && font.lookup_glyph_index('设') != 0
+                && font.lookup_glyph_index('置') != 0
+            {
+                return Some(font);
+            }
+        }
+        None
+    })
+    .as_ref()
+}
+
 /// System fallback font for Korean / CJK scripts missing from Inter.
 fn cjk_fallback(semibold: bool) -> Option<&'static Font> {
     static REGULAR: OnceLock<Option<Font>> = OnceLock::new();
@@ -339,6 +406,11 @@ fn face_for<'a>(primary: &'a Font, ch: char) -> (&'a Font, bool) {
             }
         }
     } else {
+        if let Some(fb) = chinese_fallback(semibold) {
+            if fb.lookup_glyph_index(ch) != 0 {
+                return (fb, true);
+            }
+        }
         if let Some(fb) = cjk_fallback(semibold) {
             if fb.lookup_glyph_index(ch) != 0 {
                 return (fb, true);
@@ -491,6 +563,33 @@ mod tests {
             &mut pixmap,
             inter(false).unwrap(),
             "계산기를 열어주세요. Open Calculator.",
+            20.0,
+            12,
+            38,
+            (240, 240, 245),
+        );
+        assert!(pixmap.pixels().iter().any(|p| p.alpha() > 200));
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn renders_simplified_chinese_via_system_fallback() {
+        for bold in [false, true] {
+            let primary = inter(bold).unwrap();
+            for ch in ['中', '设', '置', '隐'] {
+                let (face, used_fb) = face_for(primary, ch);
+                assert!(used_fb, "Chinese '{ch}' should resolve via system fallback font");
+                assert_ne!(face.lookup_glyph_index(ch), 0, "missing glyph for '{ch}'");
+                let (metrics, bitmap) = face.rasterize(ch, 24.0);
+                assert!(metrics.width > 0 && metrics.height > 0);
+                assert!(bitmap.iter().any(|&b| b > 128));
+            }
+        }
+        let mut pixmap = Pixmap::new(500, 60).unwrap();
+        draw_text(
+            &mut pixmap,
+            inter(false).unwrap(),
+            "打开计算器并设置。Open Calculator.",
             20.0,
             12,
             38,

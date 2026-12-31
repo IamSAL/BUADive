@@ -536,7 +536,7 @@ mod tests {
             phone.clone(),
             phone.hub.subscribe(),
             Some(-1),
-            #[cfg(all(windows, target_arch = "x86_64"))]
+            #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
             None,
         ));
         (phone, go)

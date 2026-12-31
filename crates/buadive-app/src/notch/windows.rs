@@ -203,7 +203,7 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
         }
 
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, init_x, top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-        sync_visibility(hwnd, shared.config.read().hide_notch);
+        sync_visibility(hwnd, { let cfg = shared.config.read(); cfg.hide_notch || cfg.speech_only_notch });
         add_tray_icon(hwnd);
         hwnd
     };
@@ -562,7 +562,7 @@ fn keep_notch_always_on_top(hwnd: HWND, force_redraw: bool) {
     let mut needs_redraw = force_redraw;
     let mut hide = false;
     if let Some(st) = state_slot().lock().as_mut() {
-        hide = st.shared.config.read().hide_notch;
+        hide = super::notch_hidden(st);
         needs_redraw |= update_display(st, &display);
     }
     needs_redraw |= sync_visibility(hwnd, hide);

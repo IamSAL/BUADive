@@ -192,14 +192,43 @@ pub(super) fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> E
     };
     let inset = if stack { 16. } else { 32. };
     let duration = run.total_ms.map(|ms| format!("  ·  {:.2} s", ms as f64 / 1000.)).unwrap_or_default();
+    let is_live = s.live_status.running
+        && s.live_status.last_run_id.as_deref() == Some(run.run_id.as_str());
+    let goal = if is_live { &s.live_status.goal } else { &run.goal };
     let description = col().grow(1.).shrink().min_w(0.).gap(9.)
-        .child(text(run.goal.clone()).font(inter_style(24., 590.).lh(30.)).color(text_primary())
-            .truncate().help(run.goal.clone()))
+        .child(text(goal.clone()).font(inter_style(24., 590.).lh(30.)).color(text_primary())
+            .truncate().help(goal.clone()))
         .child(row().w_full().gap(8.).items_center()
             .child(el().size(7., 7.).radius(4.).fill(run_color(run.success)))
             .child(text(state).font(inter_style(13., 500.)).color(run_color(run.success)))
             .child(text(format!("·  {shown_model}{duration}")).truncate().grow(1.).shrink().min_w(0.)
                 .font(inter_style(13., 430.)).color(text_dim())));
+    let paused = (is_live && !s.live_status.paused_tasks.is_empty()).then(|| {
+        let mut paused = col().w_full().max_w(360.).gap(2.);
+        for task in &s.live_status.paused_tasks {
+            let id = task.id;
+            let cancel = IconButton::new(&ICON_WIN_CLOSE)
+                .control_size(ControlSize::Small)
+                .side(26.)
+                .skin(ButtonSkin::for_variant(k, ButtonVariant::GhostMuted).icon(warning_color()))
+                .label(format!("Cancel paused task: {}", task.goal))
+                .help("Cancel paused task")
+                .on_press(move |s: &mut CompanionState| {
+                    if let Some(deps) = &s.deps {
+                        deps.harness.cancel_paused_task(id);
+                        s.live_status = deps.harness.status();
+                    }
+                })
+                .build(k)
+                .key(format!("cancel-paused-{id}"));
+            paused = paused.child(row().w_full().min_w(0.).gap(8.).items_center()
+                .child(text("Paused").font(inter_style(13., 500.)).color(text_muted()))
+                .child(text(task.goal.clone()).font(inter_style(13., 430.)).color(text_primary())
+                    .grow(1.).shrink().min_w(0.).truncate().help(task.goal.clone()))
+                .child(cancel));
+        }
+        paused
+    });
     let actions = row().gap(5.).items_center().flex_wrap()
         .child(Button::new(if s.details {"Summary"} else {"Details"})
             .variant(ButtonVariant::Neutral).on_press(|s: &mut CompanionState| s.details = !s.details).build(k).key("details"))
@@ -213,9 +242,11 @@ pub(super) fn build_timeline_pane(s: &CompanionState, k: &Kit, stack: bool) -> E
             }).build(k).key("copy-json"));
 
     let header = if stack {
-        col().gap(12.).child(description.w_full()).child(actions.w_full())
+        col().gap(12.).child(description.w_full()).children(paused).child(actions.w_full())
     } else {
-        row().gap(16.).items_center().child(description).child(actions)
+        col().gap(7.)
+            .child(row().w_full().gap(16.).items_center().child(description).child(actions))
+            .children(paused)
     }.w_full().px(inset).pt(14.).pb(22.);
 
     let mut feed = col().w_full().px(inset).pb(14.).gap(if s.details { 12. } else { 0. });

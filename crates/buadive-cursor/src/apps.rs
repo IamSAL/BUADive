@@ -100,6 +100,17 @@ impl AppCatalog {
         scored.into_iter().take(limit).map(|(_, a)| a.clone()).collect()
     }
 
+    /// The alias and the best catalog match that `launch_app` would try, without starting anything.
+    pub fn launch_targets(&self, app_query: &str) -> Vec<String> {
+        let q = app_query.trim();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let alias = platform::alias(&q.to_ascii_lowercase()).map(str::to_string);
+        let best = self.search(Some(q), 1).into_iter().next().map(|app| app.launch_target);
+        alias.into_iter().chain(best).collect()
+    }
+
     /// Resolves a user-friendly app name ("spotify", "vs code", "calc", "chrome") and launches it instantly.
     pub fn launch_app(&self, app_query: &str, args: Option<&str>) -> Result<String> {
         let q = app_query.trim();
@@ -158,6 +169,12 @@ impl AppCatalog {
         };
         shell_execute(&normalized, None)?;
         Ok(format!("Opened URL {}", normalized))
+    }
+
+    /// Opens Trace Engine for Connect Trace in Settings. Its link stays out of the `open_url`
+    /// allowlist, so the agent's tools cannot use it.
+    pub fn open_trace_engine() -> Result<()> {
+        shell_execute("traceengine://connect", None)
     }
 
     /// Launches a fresh incognito / private browser window directly to `url` (Chrome `--incognito`,
@@ -358,6 +375,8 @@ mod tests {
         let calc = cat.search(Some(query), 3);
         assert!(!calc.is_empty());
         assert_eq!(calc[0].name, name);
+        #[cfg(windows)]
+        assert!(cat.launch_targets("comman").contains(&"cmd.exe".to_string()));
 
         let desktop = AppCatalog::resolve_known_path("Desktop");
         assert!(desktop.ends_with("Desktop"));

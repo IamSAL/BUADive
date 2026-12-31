@@ -6,7 +6,7 @@ mod art;
 mod confirm;
 mod connect;
 mod install;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
 mod tts;
 mod companion;
 mod instance;
@@ -463,6 +463,13 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         .with_short_pause(buadive_agent::controller::short_navigation_request)
         .with_early_navigation(buadive_agent::controller::early_navigation_request);
     let voice = VoiceEngine::start(cfg.read().voice.clone(), voice_hub);
+    #[cfg(target_os = "macos")]
+    let speaker = tts::Speaker::start(&rt, voice.clone(), cfg.read().voice.always_listening);
+    #[cfg(target_os = "macos")]
+    {
+        let speaker = speaker.clone();
+        executor = executor.with_action_speech(move |action| speaker.announce(action));
+    }
     let confirm_cfg = Arc::clone(&cfg);
     let confirm_voice = voice.clone();
     let confirm_hub = hub.clone();
@@ -510,15 +517,18 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     // Pre-warm active ACP provider + standby configured session in background for 0ms first-turn setup!
     let warm_cfg = cfg.read().clone();
     let reflex_warm = harness.local_reflex.clone();
-    if warm_cfg.local_reflex_enabled && buadive_providers::discover_local_reflex().is_ready() {
-        rt.spawn(async move {
+    rt.spawn(async move {
+        if let Ok(true) = crate::install::migrate_legacy_vision_pack_if_current().await {
+            tracing::info!("Promoted verified Dive-Vision-0.8B v2.5 pack to versioned filenames");
+        }
+        if warm_cfg.local_reflex_enabled && buadive_providers::discover_local_reflex().is_ready() {
             if let Err(e) = reflex_warm.warm_up().await {
                 tracing::debug!("Local Reflex background warm-up skipped: {e:#}");
             } else {
-                tracing::info!("Local Reflex (Dive-Reflex-0.6B) warm and KV-pinned");
+                tracing::info!("Local Reflex (Dive-Vision-0.8B v2.5 / Reflex) warm and KV-pinned");
             }
-        });
-    }
+        }
+    });
     let providers_warm = providers
         .for_account(warm_cfg.account_id(&warm_cfg.provider))
         .with_cli_isolation(warm_cfg.cli_isolation_enabled());
@@ -598,7 +608,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         phone.clone(),
         hub.subscribe(),
         None,
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
         Some(speaker),
     ));
 
@@ -665,7 +675,7 @@ async fn start_tasks(
     phone: phone::Phone,
     mut events: tokio::sync::broadcast::Receiver<SteerEvent>,
     window: Option<isize>,
-    #[cfg(all(windows, target_arch = "x86_64"))] speaker: Option<tts::Speaker>,
+    #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))] speaker: Option<tts::Speaker>,
 ) {
     let runner = &phone.harness;
     let mut active_session: Option<buadive_agent::AgentRunOutcome> = None;
@@ -679,6 +689,11 @@ async fn start_tasks(
         let ev = match next {
             #[cfg(target_os = "linux")]
             Ok(ev) if ev.queued_epoch.is_some_and(|epoch| epoch != runner.hub.cancel_epoch()) => continue,
+            #[cfg(target_os = "macos")]
+            Ok(ev) if ev.signal == SteerSignal::Stop => {
+                if let Some(speaker) = &speaker { speaker.stop(); }
+                continue;
+            }
             Ok(ev) if ev.signal == SteerSignal::PrepareSession => {
                 notch::wake();
                 if !runner.status().running {
@@ -696,8 +711,10 @@ async fn start_tasks(
             _ => continue,
         };
         if runner.status().running || phone.hub.stopped_since(&ev) { continue; }
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
         if let Some(speaker) = &speaker { speaker.stop(); }
+        #[cfg(target_os = "macos")]
+        tracing::trace!(target: "buadive_echo_probe", signal = ?ev.signal, text = %ev.text, "app accepted command");
         #[cfg(target_os = "linux")]
         {
             let enabled = phone.config.read().jev_voice_filter;
@@ -712,10 +729,14 @@ async fn start_tasks(
         let config = phone.config.read().clone();
         match runner.run_with_events(ev, config, window, active_session.as_ref(), &mut events).await {
             Ok(outcome) => {
-                #[cfg(all(windows, target_arch = "x86_64"))]
+                #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
                 if let Some(speaker) = &speaker {
                     let live = runner.status();
-                    if live.output_updated_at.is_some() && !live.output_quiet {
+                    if let Some(published_at) = live.output_updated_at.filter(|_| !live.output_quiet) {
+                        #[cfg(target_os = "macos")]
+                        tracing::trace!(target: "buadive_echo_probe", published_to_queue_ms = published_at.elapsed().as_millis(), "reply queued for read aloud");
+                        #[cfg(windows)]
+                        let _ = published_at;
                         speaker.read(&live.output_text);
                     }
                 }

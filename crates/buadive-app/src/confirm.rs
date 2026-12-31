@@ -96,6 +96,8 @@ fn is_refusal(word: &str) -> bool {
     matches!(
         word,
         "no" | "nope" | "nah" | "deny" | "denied" | "cancel" | "stop" | "abort" | "reject" | "don't"
+            // German, because "Okay, nein" would otherwise count as "okay"
+            | "nein" | "nicht" | "abbrechen"
     )
 }
 
@@ -111,6 +113,9 @@ pub fn classify_voice_approval(transcript: &str) -> Option<ConfirmOutcome> {
         return Some(if approved { ConfirmOutcome::Approved } else { ConfirmOutcome::Denied });
     }
     if let Some(approved) = buadive_core::french::answer(transcript) {
+        return Some(if approved { ConfirmOutcome::Approved } else { ConfirmOutcome::Denied });
+    }
+    if let Some(approved) = buadive_core::chinese::answer(transcript) {
         return Some(if approved { ConfirmOutcome::Approved } else { ConfirmOutcome::Denied });
     }
     let norm: String = transcript
@@ -984,6 +989,19 @@ mod tests {
     }
 
     #[test]
+    fn chinese_refusals_win_and_only_a_clear_yes_approves() {
+        for no in ["不要", "取消", "拒绝", "好的，别发", "不行", "算了", "停下", "不"] {
+            assert_eq!(classify_voice_approval(no), Some(ConfirmOutcome::Denied), "{no}");
+        }
+        for yes in ["允许", "好的", "可以", "同意", "好的，允许", "确认", "没问题"] {
+            assert_eq!(classify_voice_approval(yes), Some(ConfirmOutcome::Approved), "{yes}");
+        }
+        for unclear in ["可以吗？", "好不好", "这是什么", "帮我发一条消息"] {
+            assert_eq!(classify_voice_approval(unclear), None, "{unclear}");
+        }
+    }
+
+    #[test]
     fn voice_yes_no_and_bypass_phrases_classify_accurately() {
         for yes in ["Yes", "yeah go ahead", "allow it", "approve", "send it", "okay"] {
             assert_eq!(classify_voice_approval(yes), Some(ConfirmOutcome::Approved), "{yes}");
@@ -1021,6 +1039,13 @@ mod tests {
         }
         assert_eq!(classify_voice_approval("Ya, lanjutkan"), Some(ConfirmOutcome::Approved));
         assert_eq!(classify_voice_approval("Itu apa ya?"), None);
+    }
+
+    #[test]
+    fn german_refusals_win_over_an_english_yes() {
+        for no in ["Nein", "Okay, nein", "Nein, ok", "Nicht senden, okay", "Abbrechen", "Nein, bypass all"] {
+            assert_eq!(classify_voice_approval(no), Some(ConfirmOutcome::Denied), "{no}");
+        }
     }
 
     #[test]

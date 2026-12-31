@@ -69,6 +69,32 @@ impl CompanionState {
         self.trigger_provider_discovery(false);
     }
 
+    /// Selects the named account, creating it if needed, and fills in its API settings.
+    pub(super) fn use_byok_account(
+        &mut self,
+        kind: ProviderKind,
+        name: &str,
+        model: &str,
+        fill: impl FnOnce(&mut buadive_core::ByokConfig),
+    ) -> anyhow::Result<()> {
+        // Keep what was typed for the account selected until now.
+        self.commit_config(true);
+        let cfg = &mut self.cfg_snapshot;
+        let existing = cfg.accounts.iter()
+            .find(|a| a.kind == kind && a.name.eq_ignore_ascii_case(name))
+            .map(|a| a.id);
+        if existing.is_some() {
+            cfg.select_account(kind.clone(), existing, model);
+        } else {
+            cfg.add_account(kind.clone(), name, model)?;
+        }
+        fill(self.cfg_snapshot.api_mut());
+        self.reload_account();
+        self.reset_session();
+        self.refresh_account(&kind);
+        Ok(())
+    }
+
     fn create_account(&mut self) {
         let Some(kind) = self.adding_account.clone() else {
             return;

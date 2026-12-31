@@ -170,6 +170,9 @@ enum SttModelFamily {
     Qwen3Asr,
     WhisperUrdu,
     WhisperV3,
+    WhisperBengali,
+    WhisperTurkish,
+    IndicFlexBengali,
     Generic,
 }
 
@@ -183,7 +186,7 @@ impl SttModelFamily {
             // Wait 500 ms before the first Cohere 2 partial so clicks/breaths never trigger junk.
             Self::CohereTranscribe2 | Self::ParakeetUltra => 8_000,
             // Below about a second Qwen3 turns Indonesian speech into unrelated words.
-            Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperV3 => 16_000,
+            Self::Qwen3Asr | Self::WhisperUrdu | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperBengali | Self::WhisperV3 => 16_000,
             _ => 0,
         }
     }
@@ -191,15 +194,18 @@ impl SttModelFamily {
     /// Has no usable streaming mode here, so partials come from repeated `transcribe_run()` calls.
     fn is_windowed(self) -> bool {
         matches!(self, Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::ParakeetUltra
-            | Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperV3)
+            | Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperBengali | Self::WhisperV3)
     }
 
     /// Moonshine is English-only and GigaAM detects its two languages itself. Both reject a language tag.
     /// Cohere 2 detects its 14 languages when there is none, and Parakeet Ultra always detects its 25.
     /// Qwen3 accepts one, but with "id" it translates some English speech into Indonesian.
+    /// The Whisper fine-tunes only transcribe their owned language well, so they force it.
     fn language(self, cohere_vietnamese: bool) -> Option<&'static CStr> {
         match self {
             Self::WhisperUrdu => Some(c"ur"),
+            Self::WhisperTurkish => Some(c"tr"),
+            Self::WhisperBengali | Self::IndicFlexBengali => Some(c"bn"),
             Self::CohereTranscribe2 if cohere_vietnamese => Some(c"vi"),
             Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::ParakeetUltra | Self::GigaAm
             | Self::Qwen3Asr => None,
@@ -245,7 +251,7 @@ impl SttModelFamily {
         } else {
             16_000 // 1000ms @ 16kHz
         };
-        if matches!(self, Self::ParakeetUltra | Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperV3) || self.uses_cohere_tail() {
+        if matches!(self, Self::ParakeetUltra | Self::Qwen3Asr | Self::WhisperUrdu | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperBengali | Self::WhisperV3) || self.uses_cohere_tail() {
             base.max((last_decode.as_secs_f64() * 1.5 * 16_000.0) as usize)
         } else {
             base
@@ -284,6 +290,12 @@ fn detect_model_family_and_label(model_path: &Path) -> (SttModelFamily, String) 
         (SttModelFamily::GigaAm, label.to_string())
     } else if lower == "whisper-small-q5_k_m" {
         (SttModelFamily::WhisperUrdu, "Whisper Small (Urdu, Pakistan)".to_string())
+    } else if lower == "indic-transcribe-flex-q8_0" {
+        (SttModelFamily::IndicFlexBengali, "Indic-Transcribe-Flex (Bengali)".to_string())
+    } else if lower == "whisper-medium-q8_0" {
+        (SttModelFamily::WhisperTurkish, "Whisper Medium (Türkçe)".to_string())
+    } else if lower.contains("bengali") {
+        (SttModelFamily::WhisperBengali, "Whisper Medium (Bengali)".to_string())
     } else if lower.contains("qwen3-asr") {
         (SttModelFamily::Qwen3Asr, "Qwen3-ASR".to_string())
     } else if lower.contains("parakeet-ultra") {
@@ -630,7 +642,8 @@ impl TranscribeEngine {
     /// Indonesian or Romanian word into a similar app name.
     pub fn allows_fuzzy_names(&self) -> bool {
         !matches!(self.model_family,
-            SttModelFamily::ParakeetUltra | SttModelFamily::Qwen3Asr | SttModelFamily::WhisperUrdu)
+            SttModelFamily::ParakeetUltra | SttModelFamily::Qwen3Asr | SttModelFamily::WhisperUrdu
+                | SttModelFamily::IndicFlexBengali | SttModelFamily::WhisperTurkish | SttModelFamily::WhisperBengali)
     }
 
     /// Whisper hears the whole sentence at once, so its words can change until the end.
@@ -734,6 +747,7 @@ impl TranscribeEngine {
                 | SttModelFamily::Qwen3Asr
                 | SttModelFamily::WhisperUrdu
                 | SttModelFamily::WhisperV3
+                | SttModelFamily::IndicFlexBengali | SttModelFamily::WhisperTurkish | SttModelFamily::WhisperBengali
                 | SttModelFamily::Generic => {}
             }
 
@@ -995,11 +1009,25 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires a pinned Indic Flex model and the local transcribe runtime"]
+    fn indic_flex_native_decoder_smoke() {
+        let dll = std::env::var_os("BUADIVE_TEST_TRANSCRIBE").unwrap();
+        let model = std::env::var_os("BUADIVE_TEST_INDIC").unwrap();
+        let mut engine = TranscribeEngine::load(Path::new(&dll), Path::new(&model), 4, false).unwrap();
+        assert_eq!(engine.model_family, SttModelFamily::IndicFlexBengali);
+        assert!(engine.uses_windowed_run());
+        engine.run_oneshot(&vec![0.0; 16_000]).unwrap();
+    }
+
+    #[test]
     fn model_family_comes_from_the_file_name() {
         for (file, family, label) in [
             ("cohere-transcribe-2.0-nano-Q4_K_M.gguf", SttModelFamily::CohereTranscribe2, "Cohere Transcribe 2 Nano"),
             ("cohere-transcribe-2.0-Q4_K_M.gguf", SttModelFamily::CohereTranscribe2, "Cohere Transcribe 2"),
             ("gigaam-v4-e2e-rnnt-Q8_0.gguf", SttModelFamily::GigaAm, "GigaAM v4"),
+            ("indic-transcribe-flex-Q8_0.gguf", SttModelFamily::IndicFlexBengali, "Indic-Transcribe-Flex (Bengali)"),
+            ("whisper-medium-Q8_0.gguf", SttModelFamily::WhisperTurkish, "Whisper Medium (Türkçe)"),
+            ("bengali-whisper-medium-Q5_K_M.gguf", SttModelFamily::WhisperBengali, "Whisper Medium (Bengali)"),
             ("Qwen3-ASR-0.6B-Q4_K_M.gguf", SttModelFamily::Qwen3Asr, "Qwen3-ASR"),
             ("parakeet-ultra-Q4_K_M.gguf", SttModelFamily::ParakeetUltra, "Parakeet Ultra"),
             ("parakeet-tdt-0.6b-v3-Q4_K_M.gguf", SttModelFamily::ParakeetNemotron, "Parakeet Streaming"),
@@ -1049,6 +1077,17 @@ mod tests {
     }
 
     #[test]
+    fn bengali_model_transcribes_with_bengali_language_tag() {
+        let path = Path::new("bengali-whisper-medium-Q5_K_M.gguf");
+        let (family, _) = detect_model_family_and_label(path);
+        assert!(family.is_windowed());
+        assert_eq!(family.language(false), Some(c"bn"));
+        assert_eq!(family.language(true), Some(c"bn"));
+        assert_eq!(family.first_decode_len(), 16_000);
+        assert_eq!(family.max_window_len(), 192_000);
+    }
+
+    #[test]
     fn only_parakeet_ultra_leaves_out_the_silence_after_speech() {
         let mut window = MoonshineWindowedStream::default();
         window.append_frame(&[0.1; 16_000], true);
@@ -1068,7 +1107,8 @@ mod tests {
         assert_eq!(SttModelFamily::CohereTranscribe2.language(true), Some(c"vi"));
         for family in [
             SttModelFamily::MoonshineStreaming, SttModelFamily::GigaAm, SttModelFamily::ParakeetUltra,
-            SttModelFamily::Qwen3Asr, SttModelFamily::ParakeetNemotron, SttModelFamily::Generic,
+            SttModelFamily::Qwen3Asr, SttModelFamily::WhisperBengali, SttModelFamily::ParakeetNemotron,
+            SttModelFamily::Generic,
         ] {
             assert_eq!(family.language(true), family.language(false));
         }
@@ -1081,6 +1121,9 @@ mod tests {
             (SttModelFamily::MoonshineStreaming, true, None),
             (SttModelFamily::GigaAm, true, None),
             (SttModelFamily::ParakeetUltra, true, None),
+            (SttModelFamily::IndicFlexBengali, true, Some(c"bn")),
+            (SttModelFamily::WhisperTurkish, true, Some(c"tr")),
+            (SttModelFamily::WhisperBengali, true, Some(c"bn")),
             (SttModelFamily::ParakeetNemotron, false, Some(c"en")),
             (SttModelFamily::Generic, false, Some(c"en")),
         ] {

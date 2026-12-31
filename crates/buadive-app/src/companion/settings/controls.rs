@@ -76,9 +76,34 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 "sw-hide-notch",
                 |s: &mut CompanionState| {
                     s.cfg_snapshot.hide_notch = !s.cfg_snapshot.hide_notch;
+                    s.cfg_snapshot.speech_only_notch = false;
                     s.commit_config(true);
                 },
                 k,
+            ))
+            .child(toggle_row(
+                "Show notch only during speech",
+                "Show while speaking or using hold-to-talk. Esc still stops a task.",
+                s.cfg_snapshot.speech_only_notch,
+                "sw-speech-notch",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.speech_only_notch = !s.cfg_snapshot.speech_only_notch;
+                    s.cfg_snapshot.hide_notch = false;
+                    s.commit_config(true);
+                },
+                k,
+            ))
+            .child(toggle_row(
+                "Desktop reply bubbles",
+                "Show up to four recent replies outside the notch. Esc dismisses them. Full text stays in the timeline.",
+                s.cfg_snapshot.reply_bubbles,
+                "sw-reply-bubbles",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.reply_bubbles = !s.cfg_snapshot.reply_bubbles;
+                    s.cfg_snapshot.answers_on_screen = false;
+                    s.commit_config(true);
+                    crate::notch::wake();
+                }, k,
             ))
             .children(cfg!(unix).then(|| toggle_row(
                 "Answers on screen",
@@ -87,6 +112,7 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 "sw-answers-on-screen",
                 |s: &mut CompanionState| {
                     s.cfg_snapshot.answers_on_screen = !s.cfg_snapshot.answers_on_screen;
+                    s.cfg_snapshot.reply_bubbles = false;
                     s.commit_config(true);
                     crate::notch::wake();
                 },
@@ -130,8 +156,11 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
             ))),
     );
     let tasks = section_card("Task execution", col().w_full().gap(10.)
-            .child(toggle_row("Live typing", "Start after three words while typing", s.live_word_steer,
-                "sw-3word", |s| s.live_word_steer = !s.live_word_steer, k))
+            .child(toggle_row("Live typing", "Start after three words while typing", s.cfg_snapshot.live_word_steer,
+                "sw-3word", |s| {
+                    s.cfg_snapshot.live_word_steer = !s.cfg_snapshot.live_word_steer;
+                    s.commit_config(true);
+                }, k))
             .child(toggle_row(
                 "Show agent cursor",
                 "Follow clicks and gestures on screen. The notch shows what BUA is doing.",
@@ -254,7 +283,7 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
             ),
     );
     let other = section_card("Voice and memory", col().w_full().gap(10.)
-            .children(cfg!(windows).then(|| toggle_row(
+            .children(cfg!(any(windows, target_os = "macos")).then(|| toggle_row(
                 "Hold to talk",
                 "Hold the microphone shortcut to speak. Release to finish without stopping the task.",
                 s.cfg_snapshot.hotkeys.hold_to_talk,
@@ -279,6 +308,48 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 },
                 k,
             )))
+            .child(line().gap(8.)
+                .child(Button::new("Record my voice")
+                    .disabled(s.voice_ui.listening || !s.voice_ui.ready || s.live_status.running)
+                    .on_press(|s: &mut CompanionState| {
+                        if let Some(deps) = &s.deps { deps.voice.enroll_speaker(); }
+                    }).build(k))
+                .child(Button::new("Forget voice")
+                    .disabled(s.voice_ui.enrollment_started.is_some())
+                    .on_press(|s: &mut CompanionState| {
+                        use buadive_voice::SpeakerProfile;
+                        if let Err(err) = SpeakerProfile::delete(&SpeakerProfile::default_path()) {
+                            s.toast = Some(err.to_string());
+                            return;
+                        }
+                        s.cfg_snapshot.voice.speaker_filter_enabled = false;
+                        s.commit_config(true);
+                        if let Some(deps) = &s.deps { deps.voice.reload(s.cfg_snapshot.voice.clone()); }
+                        s.toast = Some("Voice profile removed.".into());
+                    }).build(k)))
+            .child(text(if s.voice_ui.enrollment_started.is_some() {
+                "Speak alone for a few seconds, then pause.".to_owned()
+            } else {
+                s.voice_ui.enrollment_result.clone().unwrap_or_else(||
+                    "Record a short phrase in a quiet room. Only a local voice profile is saved.".into())
+            }).font(inter_style(11.5, 400.).lh(15.)).color(text_dim()).wrap())
+            .child(toggle_row(
+                "Filter other voices",
+                "Experimental. Waits for complete phrases to compare with your voice. Stop always works.",
+                s.cfg_snapshot.voice.speaker_filter_enabled,
+                "sw-speaker-filter",
+                |s: &mut CompanionState| {
+                    use buadive_voice::SpeakerProfile;
+                    let enabled = !s.cfg_snapshot.voice.speaker_filter_enabled;
+                    if enabled && SpeakerProfile::load(&SpeakerProfile::default_path()).is_none() {
+                        s.toast = Some("Record your voice first.".into());
+                        return;
+                    }
+                    s.cfg_snapshot.voice.speaker_filter_enabled = enabled;
+                    s.commit_config(true);
+                    if let Some(deps) = &s.deps { deps.voice.reload(s.cfg_snapshot.voice.clone()); }
+                }, k,
+            ))
             .child(toggle_row(
                 "Context speech correction",
                 "Normalize app & channel names from screen context without changing dictated text.",
@@ -368,7 +439,24 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                                 },
                                 text_primary(),
                             ))
-                            .child(
+                            .child(if cfg!(target_os = "macos") && !s.recording_hotkey {
+                                // A logical key event can already contain a composed character
+                                // when Option is down. Register the physical chord instead.
+                                rune_kit::ShortcutRecorder::new("btn-record-hotkey", &s.mic_recorder,
+                                    |s: &mut CompanionState| &mut s.mic_recorder)
+                                    .label("Record microphone shortcut")
+                                    .width(190.)
+                                    .on_change(|s, next, _| {
+                                        let key = next.ok_or_else(|| rune::ShortcutError::InvalidAccelerator(
+                                            "Choose a microphone shortcut".into()))?;
+                                        s.apply_recorded_hotkey(key.to_string().replace("super+", "Cmd+"));
+                                        if let Some(message) = &s.hotkey_error {
+                                            return Err(rune::ShortcutError::Backend(message.clone()));
+                                        }
+                                        Ok(())
+                                    })
+                                    .build(k)
+                            } else {
                                 Button::new(if s.recording_hotkey { "Cancel" } else { "Record shortcut" })
                                     .variant(if s.recording_hotkey {
                                         ButtonVariant::Contrast
@@ -378,8 +466,8 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                                     .control_size(ControlSize::Regular)
                                     .on_press(|s: &mut CompanionState| s.start_recording_hotkey())
                                     .build(k)
-                                    .key("btn-record-hotkey"),
-                            ),
+                                    .key("btn-record-hotkey")
+                            }),
                     ),
             )
             .child(if cfg!(target_os = "macos") && !s.recording_hotkey {

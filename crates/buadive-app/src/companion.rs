@@ -93,19 +93,16 @@ static ICON_STOP: Icon = Icon {
     view: 16.0,
     body: r#"<rect x="4" y="4" width="8" height="8" rx="1.6" fill="currentColor"/>"#,
 };
-#[cfg(not(target_os = "macos"))]
 static ICON_WIN_MIN: Icon = Icon {
     name: "buadive-win-min",
     view: 16.0,
     body: r#"<path d="M3.5 8.5H12.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#,
 };
-#[cfg(not(target_os = "macos"))]
 static ICON_WIN_MAX: Icon = Icon {
     name: "buadive-win-max",
     view: 16.0,
     body: r#"<rect x="4" y="4" width="8" height="8" rx="1.2" stroke="currentColor" stroke-width="1.2" fill="none"/>"#,
 };
-#[cfg(not(target_os = "macos"))]
 static ICON_WIN_CLOSE: Icon = Icon {
     name: "buadive-win-close",
     view: 16.0,
@@ -244,6 +241,7 @@ pub struct CompanionState {
     custom_test_edit: TextEdit,
     model_edit: TextEdit,
     hotkey_edit: TextEdit,
+    mic_recorder: rune_kit::ShortcutRecorderState,
     openai_key_edit: TextEdit,
     openai_url_edit: TextEdit,
     anthropic_key_edit: TextEdit,
@@ -258,6 +256,7 @@ pub struct CompanionState {
     hotkey_error: Option<String>,
     byok_testing: bool,
     byok_test_status: Option<(bool, String)>,
+    trace_engine: providers::trace_engine::TraceEngineState,
     network_checking: bool,
     network_summary: Option<String>,
     preview_startup: Option<ProviderKind>,
@@ -266,7 +265,6 @@ pub struct CompanionState {
     speech_model: SpeechModel,
     speech_installed: bool,
 
-    live_word_steer: bool,
     text_steerer: IncrementalWordSteerer,
     text_session: u64,
     selected_run_id: Option<String>,
@@ -299,6 +297,8 @@ pub struct CompanionState {
     reflex_error: Option<String>,
     ultra_fast_installing: Option<u8>,
     ultra_fast_error: Option<String>,
+    vision_update_dismissed: bool,
+    preview_vision_update: bool,
     setup_page: Option<usize>,
     intro_seconds: f32,
     toast: Option<String>,
@@ -330,6 +330,7 @@ impl CompanionState {
             custom_test_edit: TextEdit::new("Open Calculator and compute 57 * 8"),
             model_edit: TextEdit::new(&cfg.model),
             hotkey_edit: TextEdit::new(&cfg.hotkeys.toggle_notch),
+            mic_recorder: rune_kit::ShortcutRecorderState::new(cfg.hotkeys.toggle_notch.parse().ok()),
             openai_key_edit: TextEdit::new(&cfg.api().openai_api_key),
             openai_url_edit: TextEdit::new(&cfg.api().openai_base_url),
             anthropic_key_edit: TextEdit::new(&cfg.api().anthropic_api_key),
@@ -343,13 +344,13 @@ impl CompanionState {
             hotkey_error: None,
             byok_testing: false,
             byok_test_status: None,
+            trace_engine: Default::default(),
             network_checking: false,
             network_summary: None,
             preview_startup: None,
             active_lens_label: None,
             speech_model: SpeechModel::from_path(&cfg.voice.stt_model_path),
             speech_installed: SpeechModel::from_path(&cfg.voice.stt_model_path).installed_path().is_some(),
-            live_word_steer: true,
             text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(stride),
             details: false,
@@ -382,6 +383,8 @@ impl CompanionState {
             reflex_error: None,
             ultra_fast_installing: None,
             ultra_fast_error: None,
+            vision_update_dismissed: false,
+            preview_vision_update: false,
             setup_page: (!welcome_marker().is_file()).then_some(0),
             intro_seconds: 0.,
             selected_run_id: None,
@@ -483,6 +486,7 @@ impl CompanionState {
             custom_test_edit: TextEdit::new("Open Calculator and compute 57 * 8"),
             model_edit: TextEdit::new(&cfg.model),
             hotkey_edit: TextEdit::new(&cfg.hotkeys.toggle_notch),
+            mic_recorder: rune_kit::ShortcutRecorderState::new(cfg.hotkeys.toggle_notch.parse().ok()),
             openai_key_edit: TextEdit::new(""),
             openai_url_edit: TextEdit::new(""),
             anthropic_key_edit: TextEdit::new(""),
@@ -496,13 +500,13 @@ impl CompanionState {
             hotkey_error: None,
             byok_testing: false,
             byok_test_status: None,
+            trace_engine: Default::default(),
             network_checking: false,
             network_summary: Some("Online · 24 ms".into()),
             preview_startup: None,
             active_lens_label: None,
             speech_model: SpeechModel::Cohere2Nano,
             speech_installed: true,
-            live_word_steer: true,
             text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(3),
             details: false,
@@ -533,6 +537,8 @@ impl CompanionState {
             reflex_error: None,
             ultra_fast_installing: None,
             ultra_fast_error: None,
+            vision_update_dismissed: false,
+            preview_vision_update: false,
             setup_page: None,
             intro_seconds: 3.,
             selected_run_id: Some(rid.clone()),
@@ -577,7 +583,7 @@ impl CompanionState {
                     account_email: None,
                     executable_path: Some(r"C:\Users\alish\AppData\Local\agy\bin\agy.EXE".into()),
                     protocol: "acp-stdio (warm)".into(),
-                    login_command: "agy acp --login".into(),
+                    login_command: "agy login".into(),
                     supports_effort: true,
                     effort_levels: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
                     supports_vision: true,
@@ -728,7 +734,7 @@ impl CompanionState {
             self.text_session = buadive_voice::next_session();
             return;
         }
-        if !self.live_word_steer { return; }
+        if !self.cfg_snapshot.live_word_steer { return; }
         if let SteerDecision::EmitPartial { full, delta, word_count, .. } =
             self.text_steerer.on_partial(&self.goal_edit.text, true)
         {
@@ -784,7 +790,9 @@ impl CompanionState {
         self.logging_out = logout;
         self.discovery_version += 1;
         self.discovering_providers = false;
-        self.connection_note = if kind == ProviderKind::Pi {
+        self.connection_note = if kind == ProviderKind::OpenCode && !logout {
+            Some("Choose a provider in the OpenCode terminal. For local models, skip sign-in, configure OpenCode and refresh models here.".into())
+        } else if kind == ProviderKind::Pi {
             Some("Use /login or /logout in Pi, then close the terminal.".into())
         } else { None };
         let id = self.cfg_snapshot.account_id(&kind);
@@ -1003,7 +1011,7 @@ impl CompanionState {
                             s.cfg_snapshot.onejev_enabled = true;
                             s.commit_config(true);
                         }
-                        s.toast = Some("Dive Vision 0.8B installed and ready".into());
+                        s.toast = Some("Dive-Vision 0.8B v2.5 installed and ready".into());
                     }
                     Err(e) => {
                         s.ultra_fast_error = Some(format!("{e:#}"));
@@ -1013,13 +1021,21 @@ impl CompanionState {
         });
     }
 
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
     fn read_replies(&mut self, enabled: bool) {
         use buadive_core::VoiceFeedbackMode::{Conversational, Silent};
         let mode = if enabled { Conversational } else { Silent };
         self.cfg_snapshot.voice.feedback_mode = mode;
         if let Some(deps) = &self.deps {
             deps.voice.speech_guard().set_mode(mode);
+            #[cfg(target_os = "macos")]
+            if enabled {
+                crate::tts::warm_action_voice(
+                    &deps.runtime,
+                    &deps.voice,
+                    self.cfg_snapshot.voice.always_listening,
+                );
+            }
         }
         self.commit_config(true);
     }
@@ -1114,7 +1130,14 @@ impl CompanionState {
         let typed = self.hotkey_edit.text.trim()
             .replace('⌘', "Cmd+").replace('⌥', "Alt+")
             .replace('⇧', "Shift+").replace('⌃', "Ctrl+");
-        let chord = typed.split('+').map(str::trim).collect::<Vec<_>>().join("+");
+        let chord = typed.split('+').map(str::trim).filter(|part| !part.is_empty())
+            .map(|part| match part.to_ascii_lowercase().as_str() {
+                "command" | "cmd" => "Cmd",
+                "option" | "opt" | "alt" => "Alt",
+                "control" | "ctrl" => "Ctrl",
+                "shift" => "Shift",
+                _ => part,
+            }).collect::<Vec<_>>().join("+");
         self.apply_recorded_hotkey(chord);
     }
 
@@ -1131,6 +1154,7 @@ impl CompanionState {
         }
         self.cfg_snapshot.hotkeys.toggle_notch = chord.clone();
         self.hotkey_edit = TextEdit::new(&chord);
+        self.mic_recorder = rune_kit::ShortcutRecorderState::new(chord.parse().ok());
         self.commit_config(true);
         if self.toast.as_deref().is_some_and(|message| message.starts_with("Save error:")) {
             return;
@@ -1279,6 +1303,8 @@ impl CompanionState {
     /// Hides the window to the tray when that setting is on. Returns `false` when the window
     /// should close as usual, including when there is no tray icon to bring it back.
     fn hide_to_tray(&self, tray_ready: bool) -> bool {
+        // Both ways to close the window come here, and a hidden window may not rebuild its view.
+        self.trace_engine.cancel();
         let Some(app) = &self.app_handle else { return false };
         if !self.cfg_snapshot.close_to_tray || !tray_ready {
             return false;
@@ -1515,6 +1541,7 @@ fn welcome_marker() -> std::path::PathBuf {
 }
 
 pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
+    s.cancel_hidden_trace_engine();
     let k = companion_kit();
     phone_tab::note_shown(s);
 
@@ -1538,6 +1565,9 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
         }
     }
     if let Some(banner) = welcome::speech_model_banner(s, &k) {
+        content = content.child(banner);
+    }
+    if let Some(banner) = welcome::vision_model_update_banner(s, &k) {
         content = content.child(banner);
     }
     let roomy = cx.window_size().0 >= 780. && cx.window_size().1 >= 520.;
@@ -1753,9 +1783,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
         )
     };
 
-    let titlebar = Titlebar::new(34.0).controls(cfg!(target_os = "macos"));
-    #[cfg(target_os = "macos")]
-    let titlebar = titlebar.traffic_lights(10.0, 10.0);
+    let titlebar = Titlebar::new(34.0).controls(false);
 
     let app = App::new(spec)
         .color_scheme(ColorScheme::Dark)
@@ -1809,6 +1837,12 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                 loop {
                     updates.update(|s, _| s.check_updates());
                     tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
+                }
+            });
+            let vision_mig = ready_handle.clone();
+            ready_deps.runtime.spawn(async move {
+                if let Ok(true) = crate::install::migrate_legacy_vision_pack_if_current().await {
+                    vision_mig.update(|_, _| {});
                 }
             });
             // Reconcile external CLI sign-ins as well as browser callbacks after the login terminal exits.
@@ -1962,6 +1996,26 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
     let mut state = CompanionState::preview_demo();
     state.tab = tab;
     match screen {
+        "paused-tasks" => {
+            let run = state.runs.last_mut().expect("preview run");
+            run.goal = "Open Calculator".into();
+            run.success = None;
+            run.total_ms = None;
+            run.events.clear();
+            run.events.push(buadive_core::TraceEvent::new(
+                0, TraceEventKind::RunStarted, "Run started", "Goal: Open Calculator",
+            ));
+            state.live_status.running = true;
+            state.live_status.goal = run.goal.clone();
+            state.live_status.last_run_id = Some(run.run_id.clone());
+            state.live_status.status_text.clear();
+            state.live_status.thinking_text.clear();
+            state.live_status.tool_text.clear();
+            state.live_status.paused_tasks = vec![
+                buadive_agent::PausedTaskStatus::new("Find a Rust tutorial on YouTube"),
+                buadive_agent::PausedTaskStatus::new("Draft notes in TextEdit"),
+            ];
+        }
         "welcome" => state.setup_page = Some(0),
         "setup" => {state.setup_page = Some(1); state.voice_ui.ready = false; state.voice_ui.listening = false;}
         "ready" => state.setup_page = Some(2),
@@ -2063,12 +2117,16 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
             state.permissions = settings::permissions::Permissions::preview(screen == "permissions");
         }
         "controls" => { state.tab = ActiveTab::Models; state.settings_page = 2; }
-        "byok" => {
+        "byok" | "trace-engine" => {
             state.tab = ActiveTab::Models;
             state.settings_page = 0;
             state.cfg_snapshot.provider = ProviderKind::OpenAiByok;
             state.cfg_snapshot.model = "gpt-5.4-mini".into();
             state.model_edit = TextEdit::new("gpt-5.4-mini");
+            if screen == "trace-engine" {
+                state.live_status.running = false;
+                providers::trace_engine::preview_waiting(&mut state);
+            }
         }
         "voice" | "voice-ready" => {
             state.tab = ActiveTab::Models;
@@ -2217,6 +2275,7 @@ mod tests {
     #[test]
     fn deepinfra_and_opencode_go_are_openai_compatible_presets() {
         for (label, host, path) in [
+            ("1Endpoint", "1endpoint.dev", "/api/v1"),
             ("DeepInfra", "api.deepinfra.com", "/v1/openai"),
             ("OpenCode Go", "opencode.ai", "/inference/go/openai/v1"),
         ] {
@@ -2367,6 +2426,45 @@ mod tests {
     }
 
     #[test]
+    fn paused_tasks_render_with_cancel_buttons_on_the_live_run_only() {
+        for size in [(1140., 720.), (390., 700.)] {
+            let mut state = CompanionState::preview_demo();
+            let run = state.runs.last_mut().unwrap();
+            run.success = None;
+            state.live_status.running = true;
+            state.live_status.last_run_id = Some(run.run_id.clone());
+            state.live_status.paused_tasks = vec![
+                buadive_agent::PausedTaskStatus::new("A long paused task title ".repeat(12)),
+                buadive_agent::PausedTaskStatus::new("An older paused task"),
+            ];
+            let key = format!("cancel-paused-{}", state.live_status.paused_tasks[0].id);
+            let older_key = format!("cancel-paused-{}", state.live_status.paused_tasks[1].id);
+
+            let mut rt = preview_runtime(state, size, 1.);
+            rt.frame(0.);
+            let elements = rt.elements();
+            let bounds = |key: &str| {
+                elements.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect
+            };
+            let [x, y, w, h] = bounds(&key);
+            assert!(x >= 0. && x + w <= size.0);
+            assert!(y + h <= bounds(&older_key)[1]);
+            assert!(bounds(&older_key)[1] < bounds("composer-frame")[1]);
+
+            rt.update(|s, _| s.live_status.last_run_id = Some("another-run".into()));
+            rt.frame(0.);
+            assert!(rt.find(&key).is_none());
+
+            rt.update(|s, _| {
+                s.live_status.last_run_id = s.runs.last().map(|r| r.run_id.clone());
+                s.live_status.running = false;
+            });
+            rt.frame(0.);
+            assert!(rt.find(&key).is_none());
+        }
+    }
+
+    #[test]
     fn sidebar_spans_the_window_and_leaves_the_caption_buttons_clear() {
         let mut rt = preview_runtime(CompanionState::preview_demo(), (1140., 720.), 1.);
         rt.frame(0.);
@@ -2389,10 +2487,9 @@ mod tests {
             }
             assert!(!draggable(120., 62.));
             for key in ["win-close", "win-min", "win-max"] {
-                assert!(rt.find(key).is_none());
+                assert!(rt.find(key).is_some());
             }
         }
-        #[cfg(not(target_os = "macos"))]
         assert!(bounds("win-close")[0] > 1080.);
         rt.click("new-session-btn");
         assert!(rt.find("home").is_some());
@@ -2401,6 +2498,18 @@ mod tests {
         assert!(rt.find("details").is_some());
         rt.click("details");
         assert!(rt.state.details);
+    }
+
+    #[test]
+    fn typing_spaces_keeps_the_draft_local_by_default() {
+        let mut state = CompanionState::preview_demo();
+        state.goal_edit = TextEdit::new("open the document ");
+        state.handle_goal_changed();
+        assert!(!state.text_steerer.has_started());
+        assert_eq!(state.goal_edit.text, "open the document ");
+        state.cfg_snapshot.live_word_steer = true;
+        state.handle_goal_changed();
+        assert!(state.text_steerer.has_started());
     }
 
     #[test]
@@ -2461,7 +2570,8 @@ mod tests {
     #[test]
     fn typed_shortcut_normalizes_mac_symbols_and_spaces() {
         let mut s = CompanionState::preview_demo();
-        for (typed, expected) in [("⌘⇧K", "Cmd+Shift+K"), (" Ctrl + Alt + Space ", "Ctrl+Alt+Space")] {
+        for (typed, expected) in [("Command + Option + K", "Cmd+Alt+K"),
+            ("\u{2318}+\u{21e7}+K", "Cmd+Shift+K"), ("⌘⇧K", "Cmd+Shift+K"), (" Ctrl + Alt + Space ", "Ctrl+Alt+Space")] {
             s.hotkey_edit = TextEdit::new(typed);
             s.apply_typed_hotkey();
             assert_eq!(s.cfg_snapshot.hotkeys.toggle_notch, expected);
@@ -2524,7 +2634,7 @@ mod tests {
         state.tab = ActiveTab::Models;
         state.settings_page = 1;
         state.cfg_snapshot.voice.always_listening = true;
-        let mut rt = preview_runtime(state, (1140., 1000.), 1.);
+        let mut rt = preview_runtime(state, (1140., 1200.), 1.);
         rt.frame(0.);
         rt.click("sw-wake");
         assert!(rt.state.cfg_snapshot.voice.wake_on_hey_dive);
@@ -2548,6 +2658,16 @@ mod tests {
             rt.click("sw-read-replies");
             assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
         }
+        #[cfg(target_os = "macos")]
+        {
+            use buadive_core::VoiceFeedbackMode::{Conversational, Silent};
+            rt.frame(0.3);
+            rt.click("sw-read-replies");
+            assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Conversational);
+            rt.frame(0.3);
+            rt.click("sw-read-replies");
+            assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
+        }
     }
 
     #[test]
@@ -2561,13 +2681,13 @@ mod tests {
         // Primary buttons show exact model names + bracketed languages; Moonshine is retired from primary chips.
         for model in SpeechModel::PRIMARY {
             assert!(
-                rt.find(&format!("speech-{}", model.languages())).is_some(),
+                rt.find(&format!("speech-{}", model.file_name())).is_some(),
                 "missing primary chip for {}",
                 model.display_name()
             );
         }
         assert!(
-            rt.find(&format!("speech-{}", SpeechModel::Moonshine.languages())).is_none(),
+            rt.find(&format!("speech-{}", SpeechModel::Moonshine.file_name())).is_none(),
             "Moonshine must be retired out of primary chips into Legacy models dropdown"
         );
         // Selecting Moonshine via the Legacy models dropdown still works cleanly.
@@ -2577,7 +2697,7 @@ mod tests {
         rt.frame(0.1);
         assert_eq!(rt.state.speech_model, SpeechModel::Moonshine);
         // Clicking Cohere switches right back to main.
-        rt.click(&format!("speech-{}", SpeechModel::Cohere2Nano.languages()));
+        rt.click(&format!("speech-{}", SpeechModel::Cohere2Nano.file_name()));
         assert_eq!(rt.state.speech_model, SpeechModel::Cohere2Nano);
     }
 
@@ -2693,5 +2813,28 @@ mod tests {
         live.model = "second".into();
         s.adopt_config(live);
         assert_eq!(s.model_edit.text, "typing");
+    }
+
+    #[test]
+    fn vision_v2_5_upgrade_banner_and_settings_prompt_show_and_dismiss() {
+        let mut state = CompanionState::preview_demo();
+        state.preview_vision_update = true;
+        let mut rt = preview_runtime(state, (1140., 720.), 1.);
+        rt.frame(0.);
+        assert!(rt.find("vision-update-banner").is_some());
+        assert!(rt.find("banner-update-vision").is_some());
+
+        // Settings -> Model also surfaces the v2.5 upgrade CTA on Ultra-fast card.
+        rt.click("nav-models");
+        rt.update(|s, _| s.cfg_snapshot.ultra_fast_mode = true);
+        rt.frame(0.1);
+        assert!(rt.find("ultra-fast-setup").is_some());
+        assert!(rt.find("btn-install-ultra-fast").is_some());
+
+        // Clicking Later dismisses the top banner for the current session.
+        rt.click("banner-dismiss-vision");
+        rt.frame(0.2);
+        assert!(rt.state.vision_update_dismissed);
+        assert!(rt.find("vision-update-banner").is_none());
     }
 }
