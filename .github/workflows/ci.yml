@@ -47,6 +47,28 @@ jobs:
         timeout-minutes: 20
         run: cargo test --locked --workspace --no-fail-fast windows_real -- --ignored --nocapture --test-threads=1
 
+  # Opens Dive's real window, so what GitHub's machine lacks may fail it. Its installer can be tried on a PC.
+  setup-windows:
+    name: Try the Windows installer
+    if: github.event_name != 'pull_request'
+    continue-on-error: true
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the build number counts all commits
+      - name: Build the installer
+        run: ./scripts/package.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-setup
+          if-no-files-found: error
+          path: target/release/BUA-Dive-Setup.exe
+      - name: Install, update and uninstall
+        run: powershell -File ./scripts/test-setup.ps1 -Setup ./target/release/BUA-Dive-Setup.exe
+
   test-macos:
     name: Test macOS (Apple Silicon)
     runs-on: macos-15
