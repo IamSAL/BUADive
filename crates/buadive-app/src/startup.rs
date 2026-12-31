@@ -1,9 +1,11 @@
-//! Per-user login startup registration (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows).
+//! Per-user login startup registration (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` on Windows,
+//! a LaunchAgent on macOS).
 //! Launches BUA Dive silently into the tray with the Dynamic Notch active (`buadive gui --background`).
 
-use anyhow::Result;
 #[cfg(windows)]
 use anyhow::Context;
+#[cfg(not(target_os = "macos"))]
+use anyhow::Result;
 use std::path::Path;
 #[cfg(windows)]
 use windows::core::PCWSTR;
@@ -29,17 +31,12 @@ pub fn startup_command(exe: &Path) -> String {
     format!("\"{}\" gui --background", exe.display())
 }
 
-/// Enables or disables starting BUA Dive automatically when the current user signs in.
 #[cfg(target_os = "macos")]
-pub fn set_launch_at_startup(_enabled: bool) -> Result<()> {
-    Ok(())
-}
-
+#[path = "startup/macos.rs"]
+mod platform;
 #[cfg(target_os = "macos")]
-#[allow(dead_code)]
-pub fn is_launch_at_startup_enabled() -> bool {
-    false
-}
+#[allow(unused_imports)]
+pub use platform::*;
 
 /// Enables or disables starting BUA Dive automatically when the current Windows user signs in.
 #[cfg(windows)]

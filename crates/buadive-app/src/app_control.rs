@@ -36,11 +36,9 @@ pub fn spawn(
                     voice.stop_listening();
                 }
                 AppCommand::HideNotch | AppCommand::ShowNotch => {
-                    let changed = {
-                        let mut config = config.write();
-                        set_notch(&mut config, command).then(|| config.clone())
-                    };
-                    if let Some(Err(e)) = changed.map(|config| config.save()) {
+                    let mut config = config.write();
+                    let changed = set_notch(&mut config, command);
+                    if changed && let Err(e) = config.save() {
                         tracing::warn!("Could not save the notch setting: {e:#}");
                     }
                 }

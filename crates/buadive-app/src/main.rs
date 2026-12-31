@@ -12,6 +12,8 @@ mod companion;
 mod instance;
 mod mcp;
 mod notch;
+mod phone;
+mod reachable;
 mod startup;
 #[cfg(target_os = "linux")]
 mod voice_route;
@@ -564,10 +566,6 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         }
     });
 
-    // One receiver owns both dispatch and steering. Always stay in ONE single continuous session
-    // across mute/unmute, Stop/Cancel, >90s idle gaps, or model switches so context is NEVER lost
-    // and Recent never splits one session into multiple chats (unless user clicks "New").
-    let mut events = hub.subscribe();
     // Speech Stop must release held keys/buttons even if the task is waiting
     // inside a tool and its event receiver is temporarily busy.
     #[cfg(target_os = "linux")]
@@ -586,68 +584,23 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
             }
         });
     }
-    let runner = harness.clone();
-    let settings = Arc::clone(&cfg);
     let new_session_signal = Arc::new(AtomicBool::new(false));
-    let new_session_bg = Arc::clone(&new_session_signal);
+    let phone = phone::Phone {
+        harness: harness.clone(),
+        voice: voice.clone(),
+        hub: hub.clone(),
+        config: Arc::clone(&cfg),
+        new_session: Arc::clone(&new_session_signal),
+    };
     #[cfg(all(windows, target_arch = "x86_64"))]
     let speaker = tts::Speaker::start(&rt, voice.clone());
-    rt.spawn(async move {
-        let mut active_session: Option<buadive_agent::AgentRunOutcome> = None;
-        loop {
-            let ev = match events.recv().await {
-                #[cfg(target_os = "linux")]
-                Ok(ev) if ev.queued_epoch.is_some_and(|epoch| epoch != runner.hub.cancel_epoch()) => continue,
-                Ok(ev) if ev.signal == SteerSignal::PrepareSession => {
-                    notch::wake();
-                    if !runner.status().running {
-                        let prep_runner = runner.clone();
-                        let prep_cfg = settings.read().clone();
-                        tokio::spawn(async move {
-                            prep_runner.prepare_for_activation(&prep_cfg).await;
-                        });
-                    }
-                    continue;
-                }
-                Ok(ev) if ev.signal == SteerSignal::UtteranceEnd || !ev.text_changed => continue,
-                Ok(ev) if ev.is_user_intent() => ev,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                _ => continue,
-            };
-            if runner.status().running { continue; }
-            #[cfg(all(windows, target_arch = "x86_64"))]
-            speaker.stop();
-            #[cfg(target_os = "linux")]
-            {
-                let enabled = settings.read().jev_voice_filter;
-                if voice_route::skip(&ev, &runner.hub, enabled, buadive_providers::jev::is_aside(&ev.text)).await {
-                    continue;
-                }
-            }
-            if new_session_bg.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                active_session = None;
-            }
-            notch::wake();
-            let config = settings.read().clone();
-            match runner.run_with_events(ev, config, None, active_session.as_ref(), &mut events).await {
-                Ok(outcome) => {
-                    #[cfg(all(windows, target_arch = "x86_64"))]
-                    {
-                        let live = runner.status();
-                        if live.output_updated_at.is_some() && !live.output_quiet {
-                            speaker.read(&live.output_text);
-                        }
-                    }
-                    active_session = Some(outcome);
-                    notch::wake();
-                }
-                Err(e) => {
-                    runner.set_status_text(format!("Error: {e:#}"));
-                    notch::wake();
-                }
-            }
-        }
-    });
+    rt.spawn(start_tasks(
+        phone.clone(),
+        hub.subscribe(),
+        None,
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        Some(speaker),
+    ));
 
     let open_companion = Arc::new(AtomicBool::new(false));
     let quit = Arc::new(AtomicBool::new(false));
@@ -659,6 +612,8 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         open_companion: Arc::clone(&open_companion),
         quit: Arc::clone(&quit),
     });
+    rt.spawn(phone::run(phone));
+    reachable::apply(&cfg.read());
     app_control::spawn(&rt, &hub, voice.clone(), Arc::clone(&cfg), Arc::clone(&open_companion));
     notch::spawn_dynamic_notch(notch_shared)?;
 
@@ -676,9 +631,12 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         start_in_background,
     });
 
+    let hub = deps.hub.clone();
     companion::run_rune_companion(deps);
     tracing::info!("Companion exited cleanly; running shutdown and pending update finish");
 
+    // Closes an open approval question, which would keep the process alive.
+    hub.request_cancel();
     notch::release_shortcut();
     instance.release();
     voice.shutdown();
@@ -691,12 +649,85 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         .await
     });
     rt.shutdown_timeout(Duration::from_secs(1));
-    let result = updates::finish();
-    if let Err(e) = &result {
+    // Already reported. A failed exit would make macOS reopen the app the user just quit.
+    if let Err(e) = updates::finish() {
         tracing::error!("Update finish failed: {e:#}");
-        package::report_error(e);
+        package::report_error(&e);
     }
-    result
+    Ok(())
+}
+
+/// One receiver owns both dispatch and steering. Always stay in ONE single continuous session
+/// across mute/unmute, Stop/Cancel, >90s idle gaps, or model switches so context is NEVER lost
+/// and Recent never splits one session into multiple chats (unless user clicks "New").
+/// Messages from phones are asked for only here, so one never meets the task before it.
+async fn start_tasks(
+    phone: phone::Phone,
+    mut events: tokio::sync::broadcast::Receiver<SteerEvent>,
+    window: Option<isize>,
+    #[cfg(all(windows, target_arch = "x86_64"))] speaker: Option<tts::Speaker>,
+) {
+    let runner = &phone.harness;
+    let mut active_session: Option<buadive_agent::AgentRunOutcome> = None;
+    loop {
+        let next = tokio::select! {
+            // What is said at the Mac goes first.
+            biased;
+            ev = events.recv() => ev,
+            ev = phone.next_message() => Ok(ev),
+        };
+        let ev = match next {
+            #[cfg(target_os = "linux")]
+            Ok(ev) if ev.queued_epoch.is_some_and(|epoch| epoch != runner.hub.cancel_epoch()) => continue,
+            Ok(ev) if ev.signal == SteerSignal::PrepareSession => {
+                notch::wake();
+                if !runner.status().running {
+                    let prep_runner = runner.clone();
+                    let prep_cfg = phone.config.read().clone();
+                    tokio::spawn(async move {
+                        prep_runner.prepare_for_activation(&prep_cfg).await;
+                    });
+                }
+                continue;
+            }
+            Ok(ev) if ev.signal == SteerSignal::UtteranceEnd || !ev.text_changed => continue,
+            Ok(ev) if ev.is_user_intent() => ev,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            _ => continue,
+        };
+        if runner.status().running || phone.hub.stopped_since(&ev) { continue; }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(speaker) = &speaker { speaker.stop(); }
+        #[cfg(target_os = "linux")]
+        {
+            let enabled = phone.config.read().jev_voice_filter;
+            if voice_route::skip(&ev, &runner.hub, enabled, buadive_providers::jev::is_aside(&ev.text)).await {
+                continue;
+            }
+        }
+        if phone.new_session.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            active_session = None;
+        }
+        notch::wake();
+        let config = phone.config.read().clone();
+        match runner.run_with_events(ev, config, window, active_session.as_ref(), &mut events).await {
+            Ok(outcome) => {
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                if let Some(speaker) = &speaker {
+                    let live = runner.status();
+                    if live.output_updated_at.is_some() && !live.output_quiet {
+                        speaker.read(&live.output_text);
+                    }
+                }
+                active_session = Some(outcome);
+                notch::wake();
+            }
+            Err(e) => {
+                runner.set_status_text(format!("Error: {e:#}"));
+                notch::wake();
+            }
+        }
+    }
 }
 
 fn enable_codex_fast(cfg: &mut AppConfig) -> Result<()> {

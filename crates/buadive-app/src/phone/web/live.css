@@ -1,0 +1,51 @@
+.vnc { position:absolute; inset:0; overflow:hidden; outline:none; touch-action:none; user-select:none; -webkit-user-select:none; -webkit-touch-callout:none; }
+.vnc-stage { position:absolute; left:0; top:0; transform-origin:0 0; pointer-events:none; }
+.vnc-stage > div { overflow:hidden !important; background:none !important; }
+.vnc-video { position:absolute; left:0; top:0; width:100%; height:100%; display:block; }
+.vnc-arrow { position:absolute; left:-1.5px; top:-1.5px; width:16px; height:23px; transform-origin:1.5px 1.5px; visibility:hidden; pointer-events:none; will-change:transform; }
+.vnc-arrow svg { display:block; width:100%; height:100%; overflow:visible; fill:#000; stroke:#fff; stroke-width:1.3; stroke-linejoin:round; filter:drop-shadow(0 1px 1.5px #0008); }
+.vnc-arrow::before { content:''; position:absolute; left:1.5px; top:1.5px; width:44px; height:44px; margin:-22px; border-radius:50%; border:3px solid var(--blue,#3f7bff); background:#3f7bff33; opacity:0; transform:scale(.4); transition:opacity .12s,transform .18s cubic-bezier(.16,1,.3,1); }
+.vnc.pressed .vnc-arrow::before { opacity:1; transform:none; }
+.vnc.arrowed .vnc-arrow { visibility:visible; } .vnc.arrowed .vnc-pointer { visibility:hidden; }
+.vnc-pointer { position:absolute; left:0; top:0; transform-origin:0 0; }
+.vnc-input { position:absolute; left:0; top:0; width:1px; height:1px; padding:0; border:0; opacity:0; resize:none; font-size:16px; pointer-events:none; }
+.vnc-ring { position:absolute; width:34px; height:34px; margin:-17px; border-radius:50%; border:3px solid var(--blue,#3f7bff); animation:vnc-ring .5s cubic-bezier(.16,1,.3,1) forwards; pointer-events:none; }
+@keyframes vnc-ring { to { opacity:0; transform:scale(1.6); } }
+
+.keyrows { display:grid; gap:7px; padding:9px 0; flex:none; touch-action:manipulation; user-select:none; -webkit-user-select:none; }
+.keyrows [hidden] { display:none !important; }
+.keyrows button { font:inherit; font-size:15px; color:inherit; min-width:0; padding:0; border:0; border-radius:10px; background:var(--hover,#1e1e22); white-space:nowrap; cursor:pointer; }
+.keyrows button:focus-visible { outline:2px solid var(--blue,#3f7bff); outline-offset:-2px; }
+.keyrows button:active { background:var(--edge,#2c2c32); }
+.kr { display:flex; gap:6px; margin:0 -10px; }
+.kr button { flex:1; height:44px; }
+.kr small { display:block; margin-top:1px; font-size:10px; line-height:12px; opacity:.75; }
+.kr button:has(small) { line-height:19px; }
+.kr [aria-label=Space] { flex:1.7; }
+.kr .once { box-shadow:inset 0 0 0 2px var(--text,#fafafa); }
+.kr .on, .kr .on:active { background:var(--text,#fafafa); color:#080808; font-weight:600; }
+.kr.sc { overflow-x:auto; scrollbar-width:none; margin-right:-16px; padding-right:16px; touch-action:pan-x; }
+.kr.sc::-webkit-scrollbar { display:none; }
+.kr.sc button { flex:none; padding:0 14px; background:none; box-shadow:inset 0 0 0 1px var(--edge,#2c2c32); }
+.kb.more { display:grid; gap:10px; margin:2px -16px -9px; padding:10px 5px; background:#1c1c20; }
+.kb.more div { display:flex; gap:5px; }
+.kb.more button { flex:1; height:43px; border-radius:7px; background:#3a3a41; }
+
+@media (width < 372px) {
+  .keyrows button { font-size:13px; }
+  .kr.ar { gap:4px; }
+}
+@media (height < 720px) {
+  .kr.sc { display:none; }
+  .kb.more { gap:6px; padding:7px 5px; }
+}
+/* Sideways: two rows less, so the picture keeps some height. */
+@media (height < 480px) and (width > 600px) {
+  .keyrows { grid-template-columns:1fr 1.2fr; gap:7px 26px; }
+  .keyrows button { font-size:13px; }
+  .kb.more { grid-column:1/-1; grid-template-columns:repeat(10,1fr); }
+  .kb.more div { display:contents; }
+  .kb.more button { height:40px; }
+  .kb.more [aria-label="Forward Delete"] { grid-column:span 4; }
+}
+@media (prefers-reduced-motion:reduce) { .vnc-arrow::before { transition:none; } .vnc-ring { animation-name:none; animation-duration:.3s; } }

@@ -103,7 +103,8 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 },
                 k,
             ))
-            .child(toggle_row(
+            // On a Mac this is in Phone.
+            .children((!cfg!(target_os = "macos")).then(|| toggle_row(
                 if cfg!(target_os = "linux") { "Start at login" } else { "Start with Windows" },
                 if cfg!(target_os = "linux") { "Launch quietly in the background (notch + tray) when you sign in." } else { "Launch quietly in the background (notch + tray) when you sign in to Windows." },
                 s.cfg_snapshot.launch_at_startup,
@@ -126,7 +127,7 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                     }
                 },
                 k,
-            )),
+            ))),
     );
     let tasks = section_card("Task execution", col().w_full().gap(10.)
             .child(toggle_row("Live typing", "Start after three words while typing", s.live_word_steer,

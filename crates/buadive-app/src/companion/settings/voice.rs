@@ -115,6 +115,20 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                     k,
                 )
             }))
+            .children(cfg!(target_os = "macos").then(|| toggle_row(
+                "Claude Code dictation",
+                "Uses your Claude Code login. While BUA Dive listens, the Mac's default microphone is sent to Anthropic, but not while it waits for “Hey Dive”. The speech model above steps in when it doesn't answer.",
+                s.cfg_snapshot.voice.claude_dictation,
+                "sw-claude-dictation",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.voice.claude_dictation = !s.cfg_snapshot.voice.claude_dictation;
+                    s.commit_config(true);
+                    if let Some(ref deps) = s.deps {
+                        deps.voice.reload(s.cfg_snapshot.voice.clone());
+                    }
+                },
+                k,
+            )))
             .child(toggle_row(
                 "Listen on startup",
                 "The shortcut toggles listening. Stop cancels the task.",

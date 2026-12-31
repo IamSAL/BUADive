@@ -727,21 +727,15 @@ fn is_dependent_continuation(active_text: &str, raw_incoming: &str, normalized_i
     false
 }
 
-pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
-    if !ev.is_user_intent()
-        || !ev.text_changed
-        || ev.signal == buadive_core::SteerSignal::UtteranceEnd
-        || is_stale_revision(active, ev)
-        || is_standalone_acknowledgment(&ev.text)
-    {
-        return None;
-    }
-    if ev.is_final && retires_game(&active.text, &ev.text) {
-        return Some(Change::Replace(ev.clone()));
-    }
-    let raw = clean(&ev.text);
+/// Whether this only takes back what Dive is doing, and asks for nothing new.
+pub fn gives_up(text: &str) -> bool {
+    let ev = SteerEvent::text_final(text, text.split_whitespace().count());
+    let raw = clean(text).replace(',', "");
     let english = buadive_core::to_english(&raw);
-    let mut text = english.as_deref().unwrap_or(&raw);
+    matches!(taken_back(without_lead(english.as_deref().unwrap_or(&raw)), &ev), Some(Change::Stop | Change::Discard))
+}
+
+fn without_lead(mut text: &str) -> &str {
     loop {
         let before = text;
         for lead in [
@@ -779,7 +773,11 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
             break;
         }
     }
-    let text = text.strip_suffix(" please").unwrap_or(text);
+    text.strip_suffix(" please").unwrap_or(text)
+}
+
+/// A change that starts with giving something up.
+fn taken_back(text: &str, ev: &SteerEvent) -> Option<Change> {
     if matches!(
         text,
         "stop"
@@ -908,6 +906,27 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
                 Some(Change::Replace(next))
             }
         };
+    }
+    None
+}
+
+pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
+    if !ev.is_user_intent()
+        || !ev.text_changed
+        || ev.signal == buadive_core::SteerSignal::UtteranceEnd
+        || is_stale_revision(active, ev)
+        || is_standalone_acknowledgment(&ev.text)
+    {
+        return None;
+    }
+    if ev.is_final && retires_game(&active.text, &ev.text) {
+        return Some(Change::Replace(ev.clone()));
+    }
+    let raw = clean(&ev.text);
+    let english = buadive_core::to_english(&raw);
+    let text = without_lead(english.as_deref().unwrap_or(&raw));
+    if let Some(change) = taken_back(text, ev) {
+        return Some(change);
     }
     // Mid-sentence self-reversal during streaming speech, e.g.
     // "Open Notepad and actually scratch that, open Calculator and compute 25 * 4"
@@ -1081,6 +1100,16 @@ mod tests {
         assert_eq!(pending, ["draw a house"]);
         for request in ["why did you close Tetris?", "don't stop playing", "close my email"] {
             assert!(!retires_game(&first.text, request));
+        }
+    }
+
+    #[test]
+    fn giving_up_is_not_asking_for_something_else() {
+        for text in ["Never mind.", "Okay, never mind", "Scratch that", "Forget that", "Don’t do that!", "Cancel the current task", "Cancel everything.", "No, scratch that please"] {
+            assert!(gives_up(text), "{text}");
+        }
+        for text in ["Reply to Anna: never mind", "Scratch that, open Notes", "Cancel that meeting with Anna", "Cancel the previous task", "Open Notes", "Thanks", ""] {
+            assert!(!gives_up(text), "{text}");
         }
     }
 

@@ -22,6 +22,9 @@ pub use platform::{
     relative_move, send_hotkey, type_unicode_text, window_tap,
 };
 
+#[cfg(target_os = "macos")]
+pub(crate) use platform::{key_code, modifier_flag};
+
 static SYNTHETIC_POINTER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SYNTHETIC_ESCAPE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static CONFIRM_DIALOG_HWND: AtomicIsize = AtomicIsize::new(0);

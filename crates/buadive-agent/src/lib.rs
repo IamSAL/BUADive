@@ -37,6 +37,7 @@ pub mod thought_spec;
 pub mod tictactoe;
 pub mod verify;
 
+pub use agenda::gives_up;
 pub use arena::{run_dive_arena, ArenaReport, ArenaScenarioOutcome};
 pub use executor::{ExecutedAction, ToolExecutor};
 pub use harness::{AgentHarness, AgentRunOutcome, LiveStatus, SessionTurn};

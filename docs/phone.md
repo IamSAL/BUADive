@@ -1,0 +1,116 @@
+# Using BUA Dive from a phone
+
+One web interface, served by the Mac app and shown by a phone browser, a home screen web app, or the thin Android app in `android/`.
+
+## Listeners
+
+| Mode | Address | Encryption | Who gets past the listener |
+|---|---|---|---|
+| Tailscale (default) | `127.0.0.1:8788`, published by `tailscale serve --bg --https=8443` | Tailscale's certificate | Requests whose `Tailscale-User-Login` is this Mac's own login |
+| Same Wi-Fi | port 8789 on the Mac's address in that network, only while `phone_mode` is `wifi` and the Mac is on the network the user agreed to | Dive's own certificate | Anyone on the network, so everything except pairing needs a paired phone |
+
+Exactly one mode is active. Dive removes its own `tailscale serve` entry when Tailscale mode is switched off or another program holds the port. Nothing listens while `phone_page` is off.
+
+## Who may do what
+
+- Public: `GET /`, `/assets/*`, `/manifest.webmanifest`, `/sw.js`, `POST /api/pair`, `GET /api/pair/{id}`.
+- Everything else needs the `dive` cookie of a paired phone: `401 {"error","reason":"unpaired"}` otherwise. A phone removed on the Mac gets `"reason":"removed"`.
+- Every `POST` needs the header `X-Dive: 1`. Every WebSocket needs an `Origin` equal to its own `Host`. `Host` must be a name this listener is known by.
+- The cookie is `HttpOnly; Secure; SameSite=Strict; Path=/`, lasts a year, and only its SHA-256 is stored, in `phones.json` (mode 0600) next to `config.json`.
+- Removing a phone closes its open WebSockets within two seconds and drops what it still had waiting. Switching `phone_page` off drops what any phone had waiting. A task that runs goes on.
+- Errors are `{"error": "plain sentence for the user"}` with a fitting status.
+
+## Pairing
+
+1. The Mac shows a QR code of `{base}/#pair={code}`. A code works once, for five minutes.
+2. `POST /api/pair {"code","name"}` answers `200 {"id","number","state":"waiting"}` or `410 {"reason":"expired"}`. `number` is two digits. The Mac shows the same number with Allow and Don't allow for two minutes.
+3. The phone polls `GET /api/pair/{id}` every second: `{"state":"waiting"|"allowed"|"denied"|"expired"}`. `allowed` is answered once and sets the cookie.
+4. `POST /api/handoff` (paired) answers `{"url":"buadive://open?base=…&code=…&pin=…"}` for moving the connection into the Android app. Its code lasts ten minutes and `POST /api/pair` answers it with `"state":"allowed"` at once. It adds a second cookie to the same phone, so removing that phone ends both, and it answers without `id` or `number`. `pin` is the lowercase hex SHA-256 of the certificate in Wi-Fi mode, absent otherwise. The certificate is made once per address.
+
+Wrong codes are rate limited with 429. Codes and tokens come from the system's random generator and are never logged.
+
+## HTTP
+
+| Request | Body | Answer |
+|---|---|---|
+| `GET /api/state` | | `State` |
+| `GET /api/screen.jpg?max=…` | | JPEG, or 503 with a reason. `max` is the longest side in pixels, as today without it and never more than the display has. The Mac takes a picture only when asked, so a phone that hides the screen costs nothing |
+| `POST /api/text` | `{"id","text"}` | `{"state":"running"\|"waiting"}`, 423 while the Mac is locked, 413 over 64 KB, 429 with 50 messages waiting |
+| `POST /api/voice?id=…` | 16 kHz mono i16 little-endian PCM, at most two minutes | `202 {"state":"hearing"}` as soon as the sound has arrived, 423, 429. While a task runs on a locked Mac it is taken all the same, because it may be a Stop; anything else in it then fails with a reason |
+| `POST /api/queue` | `{"id","do":"now"\|"remove"}` | `{}`, 409 when it is no longer waiting |
+| `POST /api/stop` | | `{"removed":n}`; ends the task and drops everything waiting |
+| `POST /api/new` | | `{}`; messages sent from now on belong to a fresh thread, those already waiting to the old one |
+| `GET /api/threads` | | `{"threads":[{"id","title","count","at","open","running"}]}` newest first |
+| `GET /api/threads/{id}` | | `Thread` |
+| `POST /api/approval` | `{"id","allow"}` | `{}`, 409 when it was already answered |
+| `GET /api/saved`, `POST /api/saved` | `{"items":["…"]}` | `{"items":["…"]}`; at most 100, each at most 500 characters |
+| `GET /api/clipboard` | | `{"text"}`, 404 when the Mac has no copied text, 413 over 1 MB |
+| `POST /api/clipboard` | `{"text"}` | puts it on the Mac's clipboard and presses ⌘V; 423 while locked |
+| `GET /api/models` | | `{"models":[{"id","label","about","mb","installed","active"}]}` |
+| `POST /api/model` | `{"id"}` | switches, or starts a download on the Mac and switches when it is done |
+| `POST /api/model/cancel` | | `{}` |
+| `POST /api/lock` | | `{}`; locks the Mac's screen |
+| `GET /api/phone` | | `{"name","mode":"tailscale"\|"wifi","mac","pin"}` |
+| `POST /api/disconnect` | | removes the asking phone |
+| `POST /api/app` | | `{"url":"/app.apk?key=…"}`; for ten minutes that address needs no cookie, so the Android app can leave its own update to the phone's browser |
+| `GET /app.apk` | | the Android app, 404 when this build has none |
+
+`id` in `text` and `voice` is made by the phone. Repeating an `id` never runs or queues it twice, so a retry after a lost connection is safe.
+
+### Messages wait their turn
+
+A phone never waits for Dive. Each message is taken at once and run in the order it was sent, after the task that is running. Sound is written down in the background, in order, while tasks run. `do: "now"` hands a waiting message to the running task immediately, as speaking at the Mac does. A message that only means Stop, or only gives up the task as "Never mind" does, acts as soon as it is understood: it ends the task and drops what was sent before it. Messages wait for a locked Mac too, but those older than 15 minutes when it is unlocked fail with a reason instead of running. Commands spoken at the Mac are not queued.
+
+```
+State {
+  running: bool, activity: "Ready"|"Starting"|"Reading"|"Thinking"|"Acting"|"Watching"|"Verifying"|"Waiting",
+  detail: string|null, locked: bool, thread: Thread,
+  queue: [{id, you: string|null, state: "hearing"|"waiting"|"failed", reason: "silence"|"stopped"|string|null}],  // oldest first
+  control: bool,                           // this phone has signed in to the Mac once
+  approval: {id, action, target, detail}|null,
+  speech: {id, label, claude: bool, download: {id, percent}|null, error: {id, message}|null},
+  monitors: [{id, main, x, y, w, h}],      // points, same space as the live screen
+  screen_sharing: bool, android_app: bool, version: string,
+  app: { version, build },                       // of the Mac app
+  android_version: { version, build } | null     // of the Android app it carries
+}
+Thread { id: string|null, turns: [{id, you, dive: string|null, ok: bool|null, at: unix_ms}] }
+```
+
+## WebSockets
+
+- `/api/events`: the server sends `State` as JSON on connect and whenever it changes, at most four times a second, and `{"ping":n}` every 20 seconds. The phone sends nothing.
+- `/api/vnc`: binary frames, bytes to and from this Mac's Screen Sharing on `127.0.0.1:5900`; closes with 4001 when Screen Sharing is off. Used to sign in the first time and while the Mac is locked. noVNC signs in with a name and password this Mac accepts for Screen Sharing, which Dive neither keeps nor logs. They pass encrypted, so Dive can't tell which account of this Mac it was: any that may use Screen Sharing lets an already paired phone control the session Dive runs in. Dive only watches the reply: when Screen Sharing accepts the sign-in, the phone is remembered as allowed to control (`control` in `phones.json`, cleared when the phone is removed).
+- `/api/control`: Dive's own fast picture and input, for a phone with `control`. Closes with 4003 without it, 4004 while the Mac is locked, 4005 without Screen Recording permission or when someone stopped the recording from the menu bar, 4006 without Accessibility permission, 4002 when a newer session of the same phone took over, and 1011 when the screen could not be captured.
+
+### `/api/control`
+
+From the Mac, text frames are JSON and binary frames are pictures.
+
+- `{"t":"video","codec":"avc1.…","w","h","monitor":id,"x","y","pw","ph"}` before the first picture and whenever the size, monitor or encoder changes. `w`,`h` are pixels in the video, `x`,`y`,`pw`,`ph` the shown part of the desktop in points.
+- `{"t":"cursor","x","y"}` in points, when the Mac's cursor moved for another reason than this phone. The cursor is never in the picture.
+- Binary: `u8` with 1 for a key frame and 2 for the same picture again, `u32` big-endian number, `u64` big-endian capture time in microseconds, then H.264 in Annex B with SPS and PPS before each key frame. No B-frames.
+
+From the phone, JSON:
+
+- `{"t":"show","monitor":id|"all","max":pixels}` first, and to change monitor. `max` is the longest side worth sending. `{"t":"key frame"}` after a decoder error. `{"t":"rest"}` and `{"t":"go"}` while hidden.
+- `{"t":"got","n":number}` for each picture that arrived and `{"t":"ack","n":number}` for each one shown. The Mac keeps few pictures on the way, drops old ones instead of queueing, and lowers the bitrate when `got` falls behind. Many phones keep the newest pictures until more arrive, so after a change the Mac sends the same picture again, up to 24 times, until the changed one was shown. It waits when a phone falls further behind than it always is.
+- `{"t":"move","x","y"}`, `{"t":"down"|"up","b":"left"|"right","x","y","clicks":1|2|3}`, `{"t":"scroll","dx","dy"}` in points; positive moves the content right and down, as under a finger. A move with a button down drags.
+- `{"t":"key","k":name,"down":bool}` with the names on the key rows (`"⌘"`, `"⌥"`, `"⌃"`, `"⇧"`, `"Esc"`, `"Tab"`, `"Space"`, `"Return"`, `"←"`, `"F5"`, …) or one character for its key on a US layout; `{"t":"text","s"}` types any text.
+- Everything held is let go when the socket closes, rests, or is silent for five seconds. A phone that connects again presses the keys it still holds once more.
+- While an approval is open on the Mac, Return and text with a line break do nothing, because Return would allow it. Neither does a mouse button in its first one and a half seconds. The phone answers with `POST /api/approval`.
+
+- `/api/live`: a phone's hands-free talk while it goes on, described below. Closes with 4004 while the Mac is locked, 4002 when a newer session of the same phone took over, and 1008 for anything but this format or for more sound than two minutes plus the time since it opened.
+
+### `/api/live`
+
+Live talk is cut into sentences, and each one becomes an ordinary voice message with its own `id`: it goes through the same queue, waits its turn, and Stop, Remove and failures work the same. The phone keeps every sentence until the Mac has it, so losing this socket loses nothing: the phone then finds the pauses itself and sends each sentence with `POST /api/voice`.
+
+- From the phone, binary: `u32` big-endian number of the first sample since the socket opened, then 16 kHz mono i16 little-endian PCM, about ten times a second.
+- From the phone, JSON: `{"t":"take","id","from","to"}` makes the samples from `from` up to `to` a voice message. It is answered with `{"t":"taken","id"}`, or `{"t":"refused","id","status","error"}` as `POST /api/voice` would, or with status 410 when the Mac no longer has all of that sound, so the phone sends its own. Quiet before the first word is left out. `id` works across both ways of sending, so a retry is safe. Messages the phone still had to send from before go first.
+- From the Mac, JSON: `{"t":"pause","at":sample}` when a sentence seems finished, `{"t":"words","from":sample,"text"}` with what was understood since `from`, replacing earlier words for it. Words are a preview: they give way to real messages and to the Mac's own microphone, may come late or not at all, and are never run.
+- The Mac keeps at most the last two minutes of sound, forgets what was taken, and stores nothing.
+
+## Bridge offered by the Android app
+
+`window.DiveApp`, absent elsewhere: `version()`, `build()`, `notifications()` → `"on"|"off"|"blocked"`, `askNotifications()`, `background()` → bool, `askBackground()`, `openSettings()`, `setAlerts(approvals: bool, finished: bool)`, `alerts()` → JSON `{"approvals","finished"}`, `keepAwake(on: bool)`, `scan()`, `forget()`, and three that replace browser features a WebView lacks: `clipboard()` → the phone's copied text, `speak(text, language)` with a two-letter language, using only voices stored on the phone, `stopSpeaking()`. After any permission question the app calls `window.diveAppChanged?.()`. After `speak` has read everything, or can't, it calls `window.diveAppSpoke?.(ok: bool)`; `stopSpeaking()` and a newer `speak` end it without that call. Every method throws unless the paired Mac's page is loaded, so also after `forget()`.

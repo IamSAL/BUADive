@@ -169,6 +169,7 @@ enum SttModelFamily {
     GigaAm,
     Qwen3Asr,
     WhisperUrdu,
+    WhisperV3,
     Generic,
 }
 
@@ -182,7 +183,7 @@ impl SttModelFamily {
             // Wait 500 ms before the first Cohere 2 partial so clicks/breaths never trigger junk.
             Self::CohereTranscribe2 | Self::ParakeetUltra => 8_000,
             // Below about a second Qwen3 turns Indonesian speech into unrelated words.
-            Self::Qwen3Asr | Self::WhisperUrdu => 16_000,
+            Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperV3 => 16_000,
             _ => 0,
         }
     }
@@ -190,7 +191,7 @@ impl SttModelFamily {
     /// Has no usable streaming mode here, so partials come from repeated `transcribe_run()` calls.
     fn is_windowed(self) -> bool {
         matches!(self, Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::ParakeetUltra
-            | Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu)
+            | Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperV3)
     }
 
     /// Moonshine is English-only and GigaAM detects its two languages itself. Both reject a language tag.
@@ -202,7 +203,7 @@ impl SttModelFamily {
             Self::CohereTranscribe2 if cohere_vietnamese => Some(c"vi"),
             Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::ParakeetUltra | Self::GigaAm
             | Self::Qwen3Asr => None,
-            Self::ParakeetNemotron | Self::Generic => Some(c"en"),
+            Self::ParakeetNemotron | Self::WhisperV3 | Self::Generic => Some(c"en"),
         }
     }
 
@@ -216,6 +217,7 @@ impl SttModelFamily {
     fn max_window_len(self) -> usize {
         match self {
             Self::Qwen3Asr => 128_000,
+            Self::WhisperV3 => 480_000,
             _ => 192_000,
         }
     }
@@ -243,7 +245,7 @@ impl SttModelFamily {
         } else {
             16_000 // 1000ms @ 16kHz
         };
-        if matches!(self, Self::ParakeetUltra | Self::Qwen3Asr | Self::WhisperUrdu) || self.uses_cohere_tail() {
+        if matches!(self, Self::ParakeetUltra | Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperV3) || self.uses_cohere_tail() {
             base.max((last_decode.as_secs_f64() * 1.5 * 16_000.0) as usize)
         } else {
             base
@@ -286,6 +288,8 @@ fn detect_model_family_and_label(model_path: &Path) -> (SttModelFamily, String) 
         (SttModelFamily::Qwen3Asr, "Qwen3-ASR".to_string())
     } else if lower.contains("parakeet-ultra") {
         (SttModelFamily::ParakeetUltra, "Parakeet Ultra".to_string())
+    } else if lower.contains("whisper-large-v3") {
+        (SttModelFamily::WhisperV3, "Whisper Large v3 Turbo".to_string())
     } else if lower.contains("nemotron") {
         (
             SttModelFamily::ParakeetNemotron,
@@ -411,6 +415,13 @@ impl MoonshineWindowedStream {
             self.preroll_pcm.drain(..excess);
         }
     }
+}
+
+/// What Whisper writes for breaths and background noise. None of these is a command.
+fn is_whisper_noise(text: &str) -> bool {
+    let words = text.to_lowercase().replace(|c: char| !c.is_alphanumeric() && c != ' ', "");
+    matches!(words.trim(), "thank you" | "thank you very much" | "thank you so much" | "thanks" | "thanks for watching"
+        | "thank you for watching" | "you" | "bye" | "bye bye" | "byebye" | "blankaudio" | "silence" | "music")
 }
 
 fn join_clauses(left: &str, right: &str) -> String {
@@ -551,8 +562,12 @@ impl TranscribeEngine {
 
             let mut load_params = std::mem::zeroed::<TranscribeModelLoadParams>();
             fn_load_init(&mut load_params);
+            let (model_family, model_label) = detect_model_family_and_label(model_path);
             load_params.backend = if use_vulkan {
                 TRANSCRIBE_BACKEND_VULKAN
+            } else if cfg!(target_os = "macos") && model_family == SttModelFamily::WhisperV3 {
+                // Metal. This model is too slow on the CPU.
+                TRANSCRIBE_BACKEND_AUTO
             } else {
                 TRANSCRIBE_BACKEND_CPU
             };
@@ -573,8 +588,6 @@ impl TranscribeEngine {
                     rc
                 ));
             }
-
-            let (model_family, model_label) = detect_model_family_and_label(model_path);
 
             Ok(Self {
                 _lib: lib,
@@ -620,6 +633,11 @@ impl TranscribeEngine {
             SttModelFamily::ParakeetUltra | SttModelFamily::Qwen3Asr | SttModelFamily::WhisperUrdu)
     }
 
+    /// Whisper hears the whole sentence at once, so its words can change until the end.
+    pub fn waits_for_sentence(&self) -> bool {
+        self.model_family == SttModelFamily::WhisperV3
+    }
+
     fn uses_windowed_run(&self) -> bool {
         self.model_family.is_windowed()
             && self.fn_run.is_some()
@@ -662,8 +680,14 @@ impl TranscribeEngine {
             if self.romanian_speech && self.model_family == SttModelFamily::ParakeetUltra {
                 return Ok(buadive_core::romanian::spelled(text.trim()));
             }
-            Ok(text.trim().to_string())
+            let text = text.trim().to_string();
+            Ok(if self.waits_for_sentence() && is_whisper_noise(&text) { String::new() } else { text })
         }
+    }
+
+    /// The words in one finished recording.
+    pub fn transcribe(&mut self, samples_16k: &[f32]) -> Result<String> {
+        self.run_oneshot(samples_16k)
     }
 
     pub fn begin_stream(&mut self) -> Result<()> {
@@ -709,6 +733,7 @@ impl TranscribeEngine {
                 | SttModelFamily::GigaAm
                 | SttModelFamily::Qwen3Asr
                 | SttModelFamily::WhisperUrdu
+                | SttModelFamily::WhisperV3
                 | SttModelFamily::Generic => {}
             }
 
@@ -786,8 +811,8 @@ impl TranscribeEngine {
             // - >=224ms dip after >=3.2s of audio, OR
             // - >=128ms dip once window >=6.0s (eagerly seeks the nearest word boundary), OR
             // - hard cap at 12.0s (8.0s for Qwen3) if speaking nonstop without any pause.
-            let pause_commit = (cur_len >= 51_200 && voiced_len >= 16_000 && quiet_len >= 3_584)
-                || (cur_len >= 96_000 && voiced_len >= 32_000 && quiet_len >= 2_048);
+            let pause_commit = !self.waits_for_sentence() && ((cur_len >= 51_200 && voiced_len >= 16_000 && quiet_len >= 3_584)
+                || (cur_len >= 96_000 && voiced_len >= 32_000 && quiet_len >= 2_048));
             let hard_commit = cur_len >= self.model_family.max_window_len();
             // Padding alone can push a completed phrase past the clause threshold.
             // Keep the entire window available for a correction without re-decoding it.
@@ -978,6 +1003,7 @@ mod tests {
             ("Qwen3-ASR-0.6B-Q4_K_M.gguf", SttModelFamily::Qwen3Asr, "Qwen3-ASR"),
             ("parakeet-ultra-Q4_K_M.gguf", SttModelFamily::ParakeetUltra, "Parakeet Ultra"),
             ("parakeet-tdt-0.6b-v3-Q4_K_M.gguf", SttModelFamily::ParakeetNemotron, "Parakeet Streaming"),
+            ("whisper-large-v3-turbo-Q8_0.gguf", SttModelFamily::WhisperV3, "Whisper Large v3 Turbo"),
             ("moonshine-streaming-medium-Q8_0.gguf", SttModelFamily::MoonshineStreaming, "Moonshine Medium Streaming"),
         ] {
             assert_eq!(detect_model_family_and_label(Path::new(file)), (family, label.to_string()));
@@ -991,6 +1017,16 @@ mod tests {
         assert_eq!(qwen.language(false), None, "a fixed language makes it translate");
         assert_eq!(qwen.first_decode_len(), 16_000);
         assert_eq!(qwen.max_window_len(), 128_000);
+    }
+
+    #[test]
+    fn whisper_noise_is_not_a_command() {
+        for text in ["Thank you.", " Thanks for watching!", "you", "[BLANK_AUDIO]", "Bye-bye."] {
+            assert!(is_whisper_noise(text), "{text}");
+        }
+        for text in ["Stop.", "Yes.", "Write thank you to Arfin", "Close the music"] {
+            assert!(!is_whisper_noise(text), "{text}");
+        }
     }
 
     #[test]

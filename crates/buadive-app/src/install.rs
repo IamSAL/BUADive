@@ -60,6 +60,7 @@ fn model_file(model: SpeechModel) -> PinnedFile {
         SpeechModel::WhisperUrdu => (model.file_name(), "https://huggingface.co/handy-computer/whisper-small-gguf/resolve/4afdc7942ecf1997f359deae48a63506b062eac4/whisper-small-Q5_K_M.gguf", 193749056, "326cd00c3e7217c751667c7c1600eaf7e0de174e186ca2c16b4bf590251c3c3b"),
         SpeechModel::Qwen3Asr => (model.file_name(), "https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/7e7c69a577fa2725dfedbe34b5e999336e30a19b/Qwen3-ASR-0.6B-Q4_K_M.gguf", 589560480, "5b58f32a58ffa2c8783e0b0963485623e286e6272d953dfc9e28bc3447dee0c0"),
         SpeechModel::ParakeetUltra => (model.file_name(), "https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/a1539be1b849ea7463b88343e5277b373d0c4ea9/parakeet-ultra-Q4_K_M.gguf", 486280096, "c69b7a5f9071a7afd8a1818ef7ae542c386c4b01ed0cac380c19a99947646bf9"),
+        SpeechModel::WhisperV3 => (model.file_name(), "https://huggingface.co/handy-computer/whisper-large-v3-turbo-gguf/resolve/18ada752005f5fddef499256f9a458d0b37a203a/whisper-large-v3-turbo-Q8_0.gguf", 886381728, "257aa7ec9121c22c167d5e2c49e3e76b4ba0e6e27ebc13074eba0a80f8190220"),
     }
 }
 
@@ -264,7 +265,8 @@ async fn download_ranged_to_stage(
     let downloaded = Arc::new(AtomicU64::new(0));
     let last_pct = Arc::new(AtomicU64::new(u64::MAX));
     let (pct_tx, mut pct_rx) = tokio::sync::mpsc::unbounded_channel::<u8>();
-    let mut handles = Vec::with_capacity(ranges.len());
+    // Dropping the set ends the slices, so a cancelled download stops at once.
+    let mut slices = tokio::task::JoinSet::new();
 
     for (slice_start, slice_end) in ranges {
         let client = client.clone();
@@ -274,7 +276,7 @@ async fn download_ranged_to_stage(
         let last_pct = Arc::clone(&last_pct);
         let pct_tx = pct_tx.clone();
 
-        handles.push(tokio::spawn(async move {
+        slices.spawn(async move {
             let mut last_err: Option<anyhow::Error> = None;
             for attempt in 0..SLICE_MAX_ATTEMPTS {
                 let mut cursor = slice_start;
@@ -333,15 +335,15 @@ async fn download_ranged_to_stage(
                 }
             }
             Err(last_err.unwrap_or_else(|| anyhow!("range slice {slice_start}-{slice_end} failed")))
-        }));
+        });
     }
     drop(pct_tx);
 
     while let Some(p) = pct_rx.recv().await {
         progress(p);
     }
-    for h in handles {
-        h.await??;
+    while let Some(slice) = slices.join_next().await {
+        slice??;
     }
     file.sync_data()?;
     Ok(())
@@ -474,21 +476,21 @@ async fn download_pinned_set_with_client(
             progress(pct);
             continue;
         }
-        let stage = dir.join(format!("{name}.part"));
+        let stage = Stage(dir.join(format!("{name}.part")));
         download_one_verified(
             client,
             name,
             url,
             size,
             hash,
-            &stage,
+            &stage.0,
             received,
             total,
             range_threshold,
             &mut progress,
         )
         .await?;
-        atomic_replace(&stage, &dest).await?;
+        atomic_replace(&stage.0, &dest).await?;
         received += size;
         let pct = ((received * 100) / total).min(100) as u8;
         progress(pct);
@@ -543,6 +545,22 @@ const REQUIRED: [&str; 4] = [TRANSCRIBE_LIB, ONNX_LIB, "ggml.dll", "ggml-cpu-x64
 #[cfg(target_os = "macos")]
 const REQUIRED: [&str; 6] = [TRANSCRIBE_LIB, ONNX_LIB, "libggml.dylib", "libggml-base.dylib", "libggml-cpu.dylib", "libggml-metal.dylib"];
 
+/// Two downloads of one file would write into each other. A cancelled one takes a moment to end.
+async fn one_at_a_time() -> Result<tokio::sync::MutexGuard<'static, ()>> {
+    static DOWNLOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    tokio::time::timeout(std::time::Duration::from_secs(2), DOWNLOAD.lock()).await
+        .context("Another speech model is downloading. Wait for it to finish.")
+}
+
+/// A partial file, removed when the download fails or is cancelled.
+struct Stage(PathBuf);
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 pub fn folder() -> Result<PathBuf> {
     Ok(buadive_core::paths::local_data_root().context("Missing local application folder")?
         .join("BUADive-Computer").join("voice-0.6"))
@@ -566,6 +584,7 @@ pub async fn download_model(
     model: SpeechModel,
     progress: impl FnMut(u8) + Send,
 ) -> Result<PathBuf> {
+    let _one = one_at_a_time().await?;
     let dir = models_folder()?;
     let pinned = model_file(model);
     let dest = dir.join(pinned.0);
@@ -604,6 +623,7 @@ pub async fn download(
     model: SpeechModel,
     mut progress: impl FnMut(u8) + Send,
 ) -> Result<()> {
+    let _one = one_at_a_time().await?;
     let client = build_download_client(true)?;
     tokio::fs::create_dir_all(dir).await?;
     #[cfg(target_os = "linux")]
@@ -615,7 +635,7 @@ pub async fn download(
     let total = files.iter().map(|f| f.2).sum::<u64>().max(1);
     let mut received = 0u64;
     for (name, url, size, hash) in files {
-        let stage = dir.join(format!("{name}.part"));
+        let stage = Stage(dir.join(format!("{name}.part")));
         let dest = dir.join(name);
         if !name.ends_with(".whl")
             && verify_file_sha256(dest.clone(), size, hash).await.unwrap_or(false)
@@ -631,7 +651,7 @@ pub async fn download(
             url,
             size,
             hash,
-            &stage,
+            &stage.0,
             received,
             total,
             RANGE_THRESHOLD,
@@ -639,11 +659,10 @@ pub async fn download(
         )
         .await?;
         if name.ends_with(".whl") {
-            let (source, root) = (stage.clone(), dir.to_owned());
+            let (source, root) = (stage.0.clone(), dir.to_owned());
             tokio::task::spawn_blocking(move || unpack(&source, &root)).await??;
-            tokio::fs::remove_file(stage).await?;
         } else {
-            atomic_replace(&stage, &dest).await?;
+            atomic_replace(&stage.0, &dest).await?;
         }
         received += size;
         let pct = ((received * 100) / total).min(100) as u8;

@@ -1,0 +1,430 @@
+//! Which phones may use Dive, and how a new one gets in.
+use super::setup::{Asking, Code, Device, Problem, Status};
+use super::actions::QUEUE;
+use super::{Answer, Reply};
+use anyhow::{Context, Result};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use parking_lot::Mutex;
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::Write;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::watch;
+
+const CODE_LIFE: Duration = Duration::from_secs(5 * 60);
+const HANDOFF_LIFE: Duration = Duration::from_secs(10 * 60);
+const ASKING_LIFE: Duration = Duration::from_secs(2 * 60);
+/// How long the Phone tab may go without looking before it counts as closed.
+const LOOKING: Duration = Duration::from_secs(10);
+const WRONG_LIFE: Duration = Duration::from_secs(60);
+const MAX_WRONG: u32 = 10;
+/// Browser and app on the same phone, with room for reinstalling the app.
+const MAX_TOKENS: usize = 5;
+const MAX_REMOVED: usize = 100;
+const SAVE_LAST_USED: i64 = 5 * 60 * 1000;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Paired {
+    id: String,
+    name: String,
+    added: i64,
+    last_used: Option<i64>,
+    /// SHA-256 of each cookie this phone holds: its browser's and its Android app's.
+    tokens: Vec<String>,
+    /// It has signed in to this Mac once, with the Mac's own name and password.
+    #[serde(default)]
+    control: bool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Book {
+    phones: Vec<Paired>,
+    /// Cookies of removed phones, so those phones can say why they no longer work.
+    removed: Vec<String>,
+}
+
+/// `Instant` stands still while a Mac sleeps and the clock can be set back, so whichever ends first counts.
+#[derive(Clone, Copy)]
+struct Until(Instant, SystemTime);
+
+impl Until {
+    fn after(life: Duration) -> Self {
+        Self(Instant::now() + life, SystemTime::now() + life)
+    }
+
+    fn left(&self) -> Duration {
+        self.0.saturating_duration_since(Instant::now()).min(self.1.duration_since(SystemTime::now()).unwrap_or_default())
+    }
+
+    fn passed(&self) -> bool {
+        self.left().is_zero()
+    }
+}
+
+struct Ask {
+    id: String,
+    name: String,
+    number: u8,
+    allowed: Option<bool>,
+    until: Until,
+}
+
+struct Handoff {
+    code: String,
+    phone: String,
+    until: Until,
+}
+
+#[derive(Default)]
+struct Inner {
+    book: Book,
+    saved_at: i64,
+    base: Option<String>,
+    problem: Option<Problem>,
+    looked: Option<Instant>,
+    code: Option<(String, Until)>,
+    asks: Vec<Ask>,
+    handoffs: Vec<Handoff>,
+    downloads: Vec<Handoff>,
+    wrong: HashMap<IpAddr, (u32, Instant)>,
+}
+
+/// A paired phone making a request.
+#[derive(Clone)]
+pub(super) struct Visitor {
+    pub id: String,
+    pub name: String,
+    token: String,
+}
+
+pub(super) struct Access {
+    file: PathBuf,
+    inner: Mutex<Inner>,
+    changed: watch::Sender<()>,
+}
+
+impl Access {
+    pub fn load(dir: &Path) -> Self {
+        let file = dir.join("phones.json");
+        let book = std::fs::read(&file).ok().map(|raw| serde_json::from_slice(&raw).unwrap_or_else(|e| {
+            tracing::warn!("{} can't be read, so every phone has to connect again: {e}", file.display());
+            Book::default()
+        })).unwrap_or_default();
+        Self { file, inner: Mutex::new(Inner { book, ..Default::default() }), changed: watch::channel(()).0 }
+    }
+
+    pub fn online(&self, base: &str) {
+        let mut s = self.inner.lock();
+        s.base = Some(base.to_owned());
+        s.problem = None;
+    }
+
+    pub fn offline(&self, problem: Option<Problem>) {
+        let mut s = self.inner.lock();
+        s.base = None;
+        s.problem = problem;
+        s.code = None;
+        s.asks.clear();
+        s.handoffs.clear();
+        s.downloads.clear();
+    }
+
+    /// Whether the Phone tab is open.
+    pub fn watched(&self) -> bool {
+        self.inner.lock().looked.is_some_and(|at| at.elapsed() < LOOKING)
+    }
+
+    pub fn status(&self) -> Status {
+        let mut s = self.inner.lock();
+        let now = Instant::now();
+        let looking = s.looked.replace(now).is_some_and(|at| now - at < LOOKING);
+        s.asks.retain(|a| !a.until.passed());
+        let asking = s.asks.iter().find(|a| a.allowed.is_none())
+            .map(|a| Asking { id: a.id.clone(), name: a.name.clone(), number: a.number });
+        let base = s.base.clone().filter(|_| asking.is_none());
+        let code = base.map(|base| {
+            if !looking || s.code.as_ref().is_none_or(|(_, until)| until.passed()) {
+                s.code = Some((URL_SAFE_NO_PAD.encode(random::<16>()), Until::after(CODE_LIFE)));
+            }
+            let (code, until) = s.code.as_ref().unwrap();
+            Code { url: format!("{base}/#pair={code}"), left: until.left() }
+        });
+        let devices = s.book.phones.iter()
+            .map(|p| Device { id: p.id.clone(), name: p.name.clone(), added: p.added, last_used: p.last_used }).collect();
+        Status { problem: s.problem.clone(), code, asking, devices }
+    }
+
+    pub fn answer(&self, id: &str, allow: bool) {
+        if let Some(ask) = self.inner.lock().asks.iter_mut().find(|a| a.id == id && a.allowed.is_none() && !a.until.passed()) {
+            ask.allowed = Some(allow);
+            // The phone still has to come and hear it.
+            ask.until = Until::after(ASKING_LIFE);
+        }
+    }
+
+    pub fn remove(&self, id: &str) {
+        self.forget(id, None);
+    }
+
+    /// The phone asked for it itself, so its own cookie isn't told that someone removed it.
+    pub fn disconnect(&self, visitor: &Visitor) {
+        self.forget(&visitor.id, Some(&visitor.token));
+    }
+
+    fn forget(&self, id: &str, own: Option<&String>) {
+        let mut s = self.inner.lock();
+        let Some(at) = s.book.phones.iter().position(|p| p.id == id) else { return };
+        let phone = s.book.phones.remove(at);
+        s.handoffs.retain(|h| h.phone != id);
+        s.downloads.retain(|h| h.phone != id);
+        s.book.removed.extend(phone.tokens.into_iter().filter(|t| Some(t) != own));
+        let extra = s.book.removed.len().saturating_sub(MAX_REMOVED);
+        s.book.removed.drain(..extra);
+        if let Err(e) = self.save(&mut s) {
+            tracing::error!("Removing a phone was not saved, so every phone has to connect again if Dive restarts now: {e:#}");
+            // The old file would let the removed phone back in.
+            let _ = std::fs::remove_file(&self.file);
+            s.saved_at = 0;
+        }
+        drop(s);
+        self.changed.send_replace(());
+        QUEUE.forget(Some(id));
+    }
+
+    /// The paired phone a `Cookie` header belongs to.
+    pub fn visitor(&self, cookies: Option<&str>) -> Result<Visitor, Answer> {
+        let mut s = self.inner.lock();
+        let mut removed = false;
+        for token in cookies.unwrap_or_default().split(';').filter_map(|c| c.trim().strip_prefix("dive=")) {
+            let token = hash(token);
+            let now = chrono::Utc::now().timestamp_millis();
+            if let Some(phone) = s.book.phones.iter_mut().find(|p| p.tokens.contains(&token)) {
+                phone.last_used = Some(now);
+                let visitor = Visitor { id: phone.id.clone(), name: phone.name.clone(), token };
+                if now - s.saved_at > SAVE_LAST_USED && let Err(e) = self.save(&mut s) {
+                    tracing::warn!("When phones were last used was not saved: {e:#}");
+                }
+                return Ok(visitor);
+            }
+            removed |= s.book.removed.contains(&token);
+        }
+        Err(refused(removed))
+    }
+
+    pub fn may_control(&self, visitor: &Visitor) -> bool {
+        self.inner.lock().book.phones.iter().any(|p| p.id == visitor.id && p.control)
+    }
+
+    /// This Mac accepted the name and password this phone sent.
+    pub fn let_control(&self, visitor: &Visitor) {
+        let mut s = self.inner.lock();
+        let Some(phone) = s.book.phones.iter_mut().find(|p| p.id == visitor.id && !p.control) else { return };
+        phone.control = true;
+        if let Err(e) = self.save(&mut s) {
+            tracing::warn!("That a phone may control this Mac was not saved, so it has to sign in again after a restart: {e:#}");
+        }
+    }
+
+    /// Returns once this phone is no longer allowed in.
+    pub async fn gone(&self, visitor: &Visitor) {
+        let mut changed = self.changed.subscribe();
+        while self.inner.lock().book.phones.iter().any(|p| p.tokens.contains(&visitor.token)) {
+            if changed.changed().await.is_err() { return; }
+        }
+    }
+
+    /// `POST /api/pair`
+    pub fn pair(&self, body: &[u8], from: IpAddr) -> Answer {
+        let Ok(body) = serde_json::from_slice::<Value>(body) else {
+            return Reply::error("400 Bad Request", "Scan the code again.").into();
+        };
+        let code = body["code"].as_str().unwrap_or_default();
+        let now = Instant::now();
+        let mut s = self.inner.lock();
+        s.wrong.retain(|_, (_, since)| now - *since < WRONG_LIFE);
+        if s.wrong.get(&from).is_some_and(|(n, _)| *n >= MAX_WRONG) {
+            return Reply::error("429 Too Many Requests", "Too many wrong codes. Wait a minute, then scan again.").into();
+        }
+
+        s.handoffs.retain(|h| !h.until.passed());
+        if let Some(at) = s.handoffs.iter().position(|h| h.code == code) {
+            let phone = s.handoffs.remove(at).phone;
+            return match self.admit(&mut s, |book, token| {
+                let phone = book.phones.iter_mut().find(|p| p.id == phone).context("the phone was removed")?;
+                if phone.tokens.len() == MAX_TOKENS { phone.tokens.remove(1); }
+                phone.tokens.push(token);
+                Ok(())
+            }) {
+                Ok(cookie) => Answer { reply: Reply::json("200 OK", json!({ "state": "allowed" })), headers: cookie },
+                Err(answer) => answer,
+            };
+        }
+
+        let watched = s.looked.is_some_and(|at| now - at < LOOKING);
+        if s.code.take_if(|(right, until)| right == code && !until.passed() && watched).is_none() {
+            s.wrong.entry(from).or_insert((0, now)).0 += 1;
+            return Reply::json("410 Gone", json!({
+                "error": "This code has expired. Scan the new one in Dive on your Mac, under Settings, Phone.", "reason": "expired",
+            })).into();
+        }
+        let ask = Ask {
+            id: hex(&random::<16>()),
+            name: clean_name(body["name"].as_str().unwrap_or_default()),
+            // Rejecting the uneven tail keeps every number equally likely.
+            number: loop { let [n] = random(); if n < 180 { break 10 + n % 90; } },
+            allowed: None,
+            until: Until::after(ASKING_LIFE),
+        };
+        let reply = Reply::json("200 OK", json!({ "id": ask.id, "number": ask.number, "state": "waiting" }));
+        s.asks.push(ask);
+        reply.into()
+    }
+
+    /// `GET /api/pair/{id}`
+    pub fn poll(&self, id: &str) -> Answer {
+        let state = |state| Reply::json("200 OK", json!({ "state": state }));
+        let mut s = self.inner.lock();
+        s.asks.retain(|a| !a.until.passed());
+        let Some(at) = s.asks.iter().position(|a| a.id == id) else { return state("expired").into() };
+        match s.asks[at].allowed {
+            None => state("waiting").into(),
+            Some(false) => state("denied").into(),
+            Some(true) => {
+                let name = s.asks.remove(at).name;
+                match self.admit(&mut s, |book, token| {
+                    let added = chrono::Utc::now().timestamp_millis();
+                    book.phones.push(Paired { id: hex(&random::<8>()), name, added, last_used: Some(added), tokens: vec![token], control: false });
+                    Ok(())
+                }) {
+                    Ok(cookie) => Answer { reply: state("allowed"), headers: cookie },
+                    Err(answer) => answer,
+                }
+            }
+        }
+    }
+
+    /// A code that lets another app on the same phone in without asking on the Mac again.
+    pub fn handoff(&self, visitor: &Visitor) -> String {
+        let code = URL_SAFE_NO_PAD.encode(random::<16>());
+        let mut s = self.inner.lock();
+        s.handoffs.retain(|h| h.phone != visitor.id);
+        s.handoffs.push(Handoff { code: code.clone(), phone: visitor.id.clone(), until: Until::after(HANDOFF_LIFE) });
+        code
+    }
+
+    /// A key that lets the phone's browser fetch the Android app, because the app itself can't and the
+    /// browser may never have been connected. It opens nothing else.
+    pub fn download(&self, visitor: &Visitor) -> String {
+        let code = URL_SAFE_NO_PAD.encode(random::<16>());
+        let mut s = self.inner.lock();
+        s.downloads.retain(|h| h.phone != visitor.id);
+        s.downloads.push(Handoff { code: code.clone(), phone: visitor.id.clone(), until: Until::after(HANDOFF_LIFE) });
+        code
+    }
+
+    pub fn may_download(&self, query: &str) -> bool {
+        let Some(key) = query.strip_prefix("key=") else { return false };
+        self.inner.lock().downloads.iter().any(|h| h.code == key && !h.until.passed())
+    }
+
+    /// Makes a cookie and stores its hash with `add`. The phone only gets it once it is saved.
+    fn admit(&self, s: &mut Inner, add: impl FnOnce(&mut Book, String) -> Result<()>) -> Result<String, Answer> {
+        let token = URL_SAFE_NO_PAD.encode(random::<32>());
+        let before = s.book.phones.clone();
+        if let Err(e) = add(&mut s.book, hash(&token)).and_then(|()| self.save(s)) {
+            s.book.phones = before;
+            tracing::error!("A phone was not connected: {e:#}");
+            return Err(Reply::error("500 Internal Server Error", "Your Mac couldn't save this phone. Free some disk space, then scan again.").into());
+        }
+        Ok(cookie(&token, 365 * 24 * 60 * 60))
+    }
+
+    fn save(&self, s: &mut Inner) -> Result<()> {
+        write_private(&self.file, &serde_json::to_vec_pretty(&s.book)?)?;
+        s.saved_at = chrono::Utc::now().timestamp_millis();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn age(&self, by: Duration) {
+        let mut s = self.inner.lock();
+        if let Some((_, until)) = &mut s.code { until.0 -= by; }
+        for ask in &mut s.asks { ask.until.0 -= by; }
+        for handoff in &mut s.handoffs { handoff.until.0 -= by; }
+        for download in &mut s.downloads { download.until.0 -= by; }
+        for (_, since) in s.wrong.values_mut() { *since -= by; }
+    }
+
+    /// Only the clock goes on.
+    #[cfg(test)]
+    pub fn sleep(&self, by: Duration) {
+        let mut s = self.inner.lock();
+        if let Some((_, until)) = &mut s.code { until.1 -= by; }
+        for ask in &mut s.asks { ask.until.1 -= by; }
+        for handoff in &mut s.handoffs { handoff.until.1 -= by; }
+        for download in &mut s.downloads { download.until.1 -= by; }
+    }
+
+    #[cfg(test)]
+    pub fn look_away(&self) {
+        self.inner.lock().looked = None;
+    }
+}
+
+pub(super) fn refused(removed: bool) -> Answer {
+    let (error, reason) = if removed {
+        ("This phone was removed in Dive on your Mac. To connect again, scan the code under Settings, Phone.", "removed")
+    } else {
+        ("Scan the code in Dive on your Mac, under Settings, Phone.", "unpaired")
+    };
+    Reply::json("401 Unauthorized", json!({ "error": error, "reason": reason })).into()
+}
+
+pub(super) fn cookie(token: &str, seconds: u32) -> String {
+    format!("Set-Cookie: dive={token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={seconds}\r\nCache-Control: no-store\r\n")
+}
+
+/// Replaces `file` in one step, readable by this user only.
+pub(super) fn write_private(file: &Path, body: &[u8]) -> Result<()> {
+    let dir = file.parent().context("no folder")?;
+    std::fs::create_dir_all(dir)?;
+    let part = file.with_extension("part");
+    let _ = std::fs::remove_file(&part);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut out = options.open(&part)?;
+    out.write_all(body)?;
+    out.sync_all()?;
+    drop(out);
+    std::fs::rename(&part, file).with_context(|| format!("{} can't be written", file.display()))
+}
+
+fn random<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    SystemRandom::new().fill(&mut bytes).expect("the system has no random numbers");
+    bytes
+}
+
+pub(super) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hash(token: &str) -> String {
+    hex(&Sha256::digest(token))
+}
+
+/// The name is shown next to Allow, so it must not be able to look like anything else.
+fn clean_name(name: &str) -> String {
+    let name: String = name.chars().filter(|c| c.is_alphanumeric() || " -_.'’()+".contains(*c)).take(40).collect();
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() { "Phone".into() } else { name }
+}

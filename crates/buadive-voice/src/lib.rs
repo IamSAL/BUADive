@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")]
 pub mod audience;
 pub mod capture;
+#[cfg(target_os = "macos")]
+mod claude_voice;
 pub mod corrector;
 #[cfg(target_os = "macos")]
 mod echo;
@@ -17,7 +19,7 @@ pub use playback::play_speech;
 pub mod steerer;
 pub mod vad;
 
-pub use capture::{list_input_devices, probe_microphone, VoiceEngine, VoiceUiState};
+pub use capture::{is_cancel_command, list_input_devices, probe_microphone, VoiceEngine, VoiceUiState};
 pub use corrector::{ContextSpeechCorrector, CorrectionContext, CorrectionOutcome};
 #[cfg(target_os = "macos")]
 pub use echo::{microphone_access, show_microphone_modes};

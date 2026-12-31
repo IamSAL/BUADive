@@ -816,6 +816,11 @@ impl TraceStore {
         let _ = snapshot;
     }
 
+    /// Looks at the runs without copying them, oldest first.
+    pub fn with_runs<R>(&self, look: impl FnOnce(&[RunTrace]) -> R) -> R {
+        look(&self.inner.read())
+    }
+
     pub fn runs(&self) -> Vec<RunTrace> {
         self.inner.read().clone()
     }

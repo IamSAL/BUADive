@@ -1,6 +1,6 @@
 use super::super::*;
 
-pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El {
+pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, cx: &Cx<CompanionState>, stack: bool) -> El {
     let inset = if stack { 16. } else { 32. };
     let mut actions = row().gap(8.).items_center();
     if matches!(s.settings_page, 0 | 3) {
@@ -32,6 +32,7 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El 
         .border_sides([0., 0., 1., 0.], border_subtle());
     for (idx, label) in ["Model", "Voice", "Controls", "Providers", "Updates"].into_iter()
         .chain(cfg!(target_os = "macos").then_some("Permissions")).enumerate()
+        .chain(cfg!(target_os = "macos").then_some((PAGE_PHONE, "Phone")))
     {
         let active = s.settings_page == idx;
         tabs = tabs.child(row().key(format!("settings-page-{idx}")).role("button").label(label)
@@ -61,7 +62,7 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El 
                     .child(row().w_full().items_center().gap(12.)
                         .child(crate::art::sidebar_mark(30.))
                         .child(text("BUA Dive").font(inter_style(16., 560.)).color(text_primary()))
-                        .child(pill_badge(concat!("Version ", env!("CARGO_PKG_VERSION")), text_muted())))
+                        .child(pill_badge(concat!("Version ", env!("CARGO_PKG_VERSION"), " · build ", env!("BUADIVE_BUILD")), text_muted())))
                     .child(field_label(if s.checking { "Checking GitHub…" } else { &s.update_status }))
                     .child(field_label(if ready && busy { "Finish your task and turn off the microphone to restart." }
                         else { "BUA Dive checks every six hours and installs updates when you quit." }))
@@ -72,17 +73,27 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El 
             }
             #[cfg(target_os = "macos")]
             5 => super::permissions::permission_settings(s, k, stack),
+            PAGE_PHONE => super::super::phone_tab::pane(s, k, cx),
             _ => model_settings(s, k, stack, &mut overlays),
         };
     let body = col().key(format!("settings-content-{}", s.settings_page)).w_full()
         .grow(1.).shrink().min_h(0.).scroll(ScrollSpec::default()).clip_rounded(0.).px(inset).py(20.)
-        .items_center().child(page.w_full().max_w(960.));
+        .gap(16.).items_center().child(page.w_full().max_w(960.))
+        .child(field_label(&versions()).w_full().max_w(960.));
     col().grow(1.).shrink().min_h(0.).w_full()
         .child(col().px(inset).pt(12.).gap(12.).w_full().child(header).child(tabs))
         .child(body)
         .children(s.toast.as_ref().map(|t| text(t.clone()).font(inter_style(13., 450.)).color(text_muted())
             .px(inset).py(10.).w_full().truncate().help(t.clone())))
         .children(overlays)
+}
+
+fn versions() -> String {
+    let app = concat!("BUA Dive ", env!("CARGO_PKG_VERSION"), ", build ", env!("BUADIVE_BUILD"));
+    match crate::phone::assets::android_app_version() {
+        Some((version, build)) => format!("{app}  ·  Android app for phones {version}, build {build}"),
+        None => app.into(),
+    }
 }
 
 pub(super) fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<El>) -> El {

@@ -624,7 +624,7 @@ fn parse_keys(combo: &str) -> Result<Vec<u16>> {
         .collect()
 }
 
-fn modifier_flag(key: u16) -> Option<CGEventFlags> {
+pub(crate) fn modifier_flag(key: u16) -> Option<CGEventFlags> {
     Some(match key {
         55 => CGEventFlags::MaskCommand,
         56 => CGEventFlags::MaskShift,
@@ -637,7 +637,7 @@ fn modifier_flag(key: u16) -> Option<CGEventFlags> {
 
 /// Virtual key codes of a US keyboard.
 // shortcut: assumes QWERTY positions, translate through UCKeyTranslate to support AZERTY or Dvorak
-fn key_code(key: &str) -> Option<u16> {
+pub(crate) fn key_code(key: &str) -> Option<u16> {
     Some(match key {
         "cmd" | "command" | "win" | "super" | "meta" | "lwin" => 55,
         "shift" => 56,

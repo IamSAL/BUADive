@@ -100,6 +100,9 @@ pub struct SteerEvent {
     /// Monotonic timestamp (ms since session start) of the last voiced audio frame in this utterance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_voiced_ms: Option<u64>,
+    /// How often Stop had been asked for when this was sent. Set by the hub.
+    #[serde(skip)]
+    pub cancel_epoch: Option<u64>,
     pub timestamp: DateTime<Utc>,
 }
 
@@ -128,6 +131,7 @@ impl SteerEvent {
             speech_onset_ms: None,
             audio_sample_offset: None,
             last_voiced_ms: None,
+            cancel_epoch: None,
             timestamp: Utc::now(),
         }
     }
@@ -156,6 +160,7 @@ impl SteerEvent {
             speech_onset_ms: None,
             audio_sample_offset: None,
             last_voiced_ms: None,
+            cancel_epoch: None,
             timestamp: Utc::now(),
         }
     }
@@ -187,6 +192,7 @@ impl SteerEvent {
             speech_onset_ms: None,
             audio_sample_offset: None,
             last_voiced_ms: None,
+            cancel_epoch: None,
             timestamp: Utc::now(),
         }
     }
@@ -215,6 +221,7 @@ impl SteerEvent {
             speech_onset_ms: None,
             audio_sample_offset: None,
             last_voiced_ms: None,
+            cancel_epoch: None,
             timestamp: Utc::now(),
         }
     }
@@ -243,6 +250,7 @@ impl SteerEvent {
             speech_onset_ms: None,
             audio_sample_offset: None,
             last_voiced_ms: None,
+            cancel_epoch: None,
             timestamp: Utc::now(),
         }
     }
@@ -271,6 +279,7 @@ impl SteerEvent {
             speech_onset_ms: None,
             audio_sample_offset: None,
             last_voiced_ms: None,
+            cancel_epoch: None,
             timestamp: Utc::now(),
         }
     }
@@ -299,6 +308,7 @@ impl SteerEvent {
             speech_onset_ms: None,
             audio_sample_offset: None,
             last_voiced_ms: None,
+            cancel_epoch: None,
             timestamp: Utc::now(),
         }
     }
@@ -536,6 +546,7 @@ impl SteeringHub {
     }
 
     pub fn send(&self, mut event: SteerEvent) {
+        event.cancel_epoch = Some(self.cancel_epoch());
         if event.is_user_intent() && event.text_changed && event.pointer.is_none() {
             event.pointer = self.point_reader.as_ref().and_then(|read| read(&event.text));
         }
@@ -546,6 +557,11 @@ impl SteeringHub {
             event
         };
         let _ = self.tx.send(event);
+    }
+
+    /// Stop was asked for after this was sent, so it must not start a task.
+    pub fn stopped_since(&self, event: &SteerEvent) -> bool {
+        event.cancel_epoch.is_some_and(|epoch| epoch != self.cancel_epoch())
     }
 
     /// Commands for BUA Dive itself. They never start, steer or cancel a task.
@@ -667,6 +683,18 @@ fn app_commands_do_not_reach_the_agent_or_cancel_a_task() {
     assert_eq!(app.try_recv().unwrap(), AppCommand::HideNotch);
     assert!(agent.try_recv().is_err());
     assert!(!hub.is_cancelled());
+}
+
+#[test]
+fn a_command_still_waiting_when_stop_is_pressed_does_not_count() {
+    let hub = SteeringHub::new();
+    let mut waiting = hub.subscribe();
+    hub.send(SteerEvent::text_final("Open mail", 2));
+    hub.request_cancel();
+    hub.send(SteerEvent::text_final("Open notes", 2));
+    assert!(hub.stopped_since(&waiting.try_recv().unwrap()));
+    waiting.try_recv().unwrap();
+    assert!(!hub.stopped_since(&waiting.try_recv().unwrap()));
 }
 
 #[test]

@@ -47,6 +47,8 @@ enum VoiceCmd {
     StopListening,
     FinishListening,
     SetDevice(Option<String>),
+    Transcribe(Vec<f32>, mpsc::Sender<Result<String>>),
+    TranscribeIfFree(Vec<f32>, mpsc::Sender<Result<String>>),
     Shutdown,
 }
 
@@ -224,6 +226,20 @@ impl VoiceEngine {
         let _ = self.tx.send(VoiceCmd::SetDevice(device_name));
     }
 
+    /// The words in a recording made elsewhere, at 16 kHz.
+    pub fn transcribe(&self, samples_16k: Vec<f32>) -> mpsc::Receiver<Result<String>> {
+        let (tx, rx) = mpsc::channel();
+        let _ = self.tx.send(VoiceCmd::Transcribe(samples_16k, tx));
+        rx
+    }
+
+    /// Like [`Self::transcribe`], but gives up without an answer while someone talks at the microphone.
+    pub fn transcribe_if_free(&self, samples_16k: Vec<f32>) -> mpsc::Receiver<Result<String>> {
+        let (tx, rx) = mpsc::channel();
+        let _ = self.tx.send(VoiceCmd::TranscribeIfFree(samples_16k, tx));
+        rx
+    }
+
     pub fn toggle_listening(&self) -> bool {
         if self.is_listening() {
             self.stop_listening();
@@ -282,7 +298,10 @@ fn run_voice_worker(
         ) else {
             break;
         };
-        cfg = next;
+        // Picking another model, perhaps from a phone, must not turn a muted microphone on.
+        let muted = ui.read().ready && !listening_flag.load(Ordering::SeqCst);
+        ui.write().last_error = None;
+        cfg = VoiceConfig { always_listening: next.always_listening && !muted, ..next };
     }
 }
 
@@ -340,10 +359,18 @@ fn run_with_config(
         st.backend_label = "Voice disabled in settings".into();
     }
 
+    #[cfg(target_os = "macos")]
+    let mut claude = (cfg.enabled && cfg.claude_dictation).then(crate::claude_voice::ClaudeVoice::start)
+        .and_then(|started| started.inspect_err(|e| tracing::warn!("Claude Code dictation is unavailable: {e:#}")).ok());
+
+    let wait_for_sentence = cfg.claude_dictation || engine.as_ref().is_some_and(TranscribeEngine::waits_for_sentence);
+    // People pause to think. Without early steps to gain, let them.
+    let silence_ms = if wait_for_sentence { 1100 } else { cfg.vad_silence_ms.clamp(380, 1100) };
+
     let mut steerer = IncrementalWordSteerer::new(cfg.steer_word_stride);
     let mut vad: Option<VadEngine> = Some(VadEngine::load_or_fallback(
         Path::new(&cfg.vad_model_path),
-        cfg.vad_silence_ms.clamp(380, 1100),
+        silence_ms,
         32,
     ));
 
@@ -415,7 +442,7 @@ fn run_with_config(
             let vad_ref = vad.get_or_insert_with(|| {
                 VadEngine::load_or_fallback(
                     Path::new(&cfg.vad_model_path),
-                    cfg.vad_silence_ms.clamp(380, 1100),
+                    silence_ms,
                     32,
                 )
             });
@@ -472,12 +499,19 @@ fn run_with_config(
                     corrector,
                     &speaker_verifier,
                     speech_guard,
+                    wait_for_sentence,
                     #[cfg(target_os = "linux")]
                     user_activated,
                     #[cfg(target_os = "macos")]
                     || quiet.as_ref().is_some_and(|mic| !mic.output_unchanged()),
+                    #[cfg(target_os = "macos")]
+                    &mut claude,
                 )
             })();
+            #[cfg(target_os = "macos")]
+            if let Some(claude) = &mut claude {
+                claude.finish(Instant::now());
+            }
 
             ui.write().monitoring = false;
             stt.reset();
@@ -517,8 +551,18 @@ fn run_with_config(
                         st.last_error = Some(format!("Mic error: {e:#}"));
                     }
                     // If user did not mute, retry cleanly after a short backoff (e.g. USB mic reconnect)
-                    if monitoring || listening_flag.load(Ordering::SeqCst) {
-                        std::thread::sleep(Duration::from_secs(2));
+                    // and keep answering, because a Mac without a microphone stays here.
+                    let retry = Instant::now() + Duration::from_secs(2);
+                    while monitoring || listening_flag.load(Ordering::SeqCst) {
+                        match cmd_rx.recv_timeout(retry.saturating_duration_since(Instant::now())) {
+                            Ok(VoiceCmd::Transcribe(samples, reply) | VoiceCmd::TranscribeIfFree(samples, reply)) => { let _ = reply.send(stt.transcribe(&samples)); }
+                            Ok(VoiceCmd::Reload(cfg)) => return Some(cfg),
+                            Ok(VoiceCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                            Ok(VoiceCmd::SetDevice(dev)) => { selected_device = dev; break; }
+                            Ok(VoiceCmd::FinishListening) => listening_flag.store(false, Ordering::SeqCst),
+                            Ok(VoiceCmd::StartListening | VoiceCmd::StopListening | VoiceCmd::MonitorFeedback) => {}
+                            Err(mpsc::RecvTimeoutError::Timeout) => break,
+                        }
                     }
                 }
             }
@@ -570,6 +614,22 @@ fn run_with_config(
                 } else {
                     listening_flag.store(false, Ordering::SeqCst);
                 }
+            }
+            Ok(VoiceCmd::Transcribe(samples, reply) | VoiceCmd::TranscribeIfFree(samples, reply)) => {
+                if engine.is_none() && unloaded_for_idle && cfg.enabled {
+                    engine = TranscribeEngine::load(
+                        Path::new(&cfg.transcribe_dll_path),
+                        Path::new(&cfg.stt_model_path),
+                        cfg.n_threads,
+                        cfg.use_vulkan,
+                    ).ok();
+                    unloaded_for_idle = engine.is_none();
+                    ui.write().unloaded_idle = unloaded_for_idle;
+                    idle_since = Instant::now();
+                }
+                let words = engine.as_mut().ok_or_else(|| anyhow!("The speech model isn't ready. Check Settings, Voice."))
+                    .and_then(|stt| stt.transcribe(&samples));
+                let _ = reply.send(words);
             }
             Ok(VoiceCmd::SetDevice(dev)) => {
                 selected_device = dev;
@@ -755,8 +815,10 @@ fn run_continuous_listening(
     corrector: &ContextSpeechCorrector,
     speaker_verifier: &SpeakerVerifier,
     speech_guard: &SpeechFeedbackGuard,
+    wait_for_sentence: bool,
     #[cfg(target_os = "linux")] user_activated: &mut bool,
     #[cfg(target_os = "macos")] output_changed: impl Fn() -> bool,
+    #[cfg(target_os = "macos")] claude: &mut Option<crate::claude_voice::ClaudeVoice>,
 ) -> Result<ListenExit> {
     let mut acc: Vec<f32> = Vec::with_capacity(4096);
     // Ephemeral timestamped ring buffer (~1.5s) replays only unconsumed frames across barge-in boundaries
@@ -773,7 +835,10 @@ fn run_continuous_listening(
     let mut active_at_onset = false;
     #[cfg(target_os = "linux")]
     let mut partials = PartialCapture { hub, event: None, prepared: false };
+    let mut stopped = false;
     let mut stream_active = false;
+    #[cfg(target_os = "macos")]
+    let mut speech_started = Instant::now();
     let mut last_partial = String::new();
     let mut speech_frames = 0usize;
     let mut quiet_frames = 0usize;
@@ -817,6 +882,10 @@ fn run_continuous_listening(
                 VoiceCmd::StartListening => {
                     #[cfg(target_os = "linux")]
                     { *user_activated = true; }
+                }
+                VoiceCmd::TranscribeIfFree(..) if stream_active => {}
+                VoiceCmd::Transcribe(samples, reply) | VoiceCmd::TranscribeIfFree(samples, reply) => {
+                    let _ = reply.send(stt.transcribe(&samples));
                 }
             }
         }
@@ -879,8 +948,16 @@ fn run_continuous_listening(
                 st.waveform[15] = (rms * 32.0).clamp(0.06, 1.0);
             }
 
+            // Standby waits for "Hey Dive" on this Mac only. Nothing it hears may leave it.
+            #[cfg(target_os = "macos")]
+            if !standby && !stream_active && let Some(claude) = claude {
+                claude.hold();
+            }
+
             if !stream_active {
                 if voiced {
+                    #[cfg(target_os = "macos")]
+                    { speech_started = Instant::now(); }
                     playback = speech_guard.suppress_commands();
                     stt.begin_stream()?;
                     stream_active = true;
@@ -894,6 +971,7 @@ fn run_continuous_listening(
                         active_at_onset = hub.task_active();
                         partials.prepared = false;
                     }
+                    stopped = false;
                     steerer.reset();
                     last_partial.clear();
                     speech_frames = 0;
@@ -956,7 +1034,7 @@ fn run_continuous_listening(
                         || speech_epoch != hub.cancel_epoch();
                     #[cfg(target_os = "linux")]
                     let steering = partials.on_partial(ui, steerer, &previous, trimmed, PartialFrame {
-                        blocked: blocked || speaker_verifier.requires_verification(),
+                        blocked: blocked || wait_for_sentence || speaker_verifier.requires_verification(),
                         user_activated: *user_activated,
                         active_at_onset,
                         speech_epoch,
@@ -980,8 +1058,10 @@ fn run_continuous_listening(
                             #[cfg(not(target_os = "linux"))]
                             tracing::info!("Voice cancel keyword detected: {:?}", last_partial);
                             hub.request_cancel();
+                            stopped = true;
                         }
-                    } else if steering {
+                    } else if steering && !wait_for_sentence {
+                        // Otherwise only the final words are good enough to act on.
                         let corrected_out = if contextual_correction {
                             corrector.correct_with(&last_partial, fuzzy_names)
                         } else {
@@ -1008,6 +1088,7 @@ fn run_continuous_listening(
                             match decision {
                                 SteerDecision::Stop { .. } => {
                                     hub.request_cancel();
+                                    stopped = true;
                                     break;
                                 }
                                 SteerDecision::Hold { raw } => {
@@ -1114,7 +1195,15 @@ fn run_continuous_listening(
             let vad_done = ended || quiet_frames >= silence_limit || navigation_done;
             let max_len = speech_frames >= 900;
             if (finish && acc.len() < 512) || vad_done || max_len {
-                let final_text = stt.finalize().unwrap_or_else(|_| last_partial.clone());
+                #[cfg(target_os = "macos")]
+                let heard = claude.as_mut().and_then(|c| c.finish(speech_started));
+                #[cfg(not(target_os = "macos"))]
+                let heard: Option<String> = None;
+                // A spoken yes or no is matched against the words shown while speaking, and
+                // standby and playback listen only for their own few words.
+                let heard = heard.filter(|_| !standby && !playback && !confirm_intercept.load(Ordering::Relaxed));
+                tracing::info!("Final words from {}", if heard.is_some() { "Claude Code" } else { stt.model_label() });
+                let final_text = heard.unwrap_or_else(|| stt.finalize().unwrap_or_else(|_| last_partial.clone()));
                 let chosen_raw = if final_text.trim().is_empty() {
                     last_partial.trim().to_string()
                 } else {
@@ -1203,7 +1292,8 @@ fn run_continuous_listening(
                         st.partial_transcript.clear();
                     }
                     if is_stop {
-                        hub.request_cancel();
+                        // Counting the same Stop twice would also stop what was asked for since.
+                        if !stopped { hub.request_cancel(); }
                     } else if echo || !spk.should_accept_for_capture() {
                         tracing::debug!("Ignored utterance (echo={} speaker={:?})", echo, spk);
                     } else if let Some(commands) = buadive_core::app_command::parse(&chosen_raw)
@@ -1555,7 +1645,8 @@ fn standby_allows_only_scoped_controls() {
     assert_eq!(monitor_action(request, true, || true), Wake("what does this mean?".into()));
 }
 
-fn is_cancel_command(text: &str) -> bool {
+/// Words that only mean Stop.
+pub fn is_cancel_command(text: &str) -> bool {
     let clean: String = text
         .chars()
         .filter(|c| c.is_alphanumeric() || c.is_whitespace())

@@ -287,6 +287,9 @@ pub struct VoiceConfig {
     /// Write what Parakeet Ultra hears with Romanian letters. It picks an alphabet by itself, even Cyrillic.
     #[serde(default)]
     pub romanian_speech: bool,
+    /// macOS: take the final words from Claude Code's own dictation. The speech model is the fallback.
+    #[serde(default)]
+    pub claude_dictation: bool,
     pub vad_model_path: String,
     /// Number of new words before firing an incremental mid-flight steer
     pub steer_word_stride: usize,
@@ -380,6 +383,7 @@ impl Default for VoiceConfig {
             stt_model_path,
             cohere_vietnamese: false,
             romanian_speech: false,
+            claude_dictation: false,
             vad_model_path,
             steer_word_stride: 3,
             vad_silence_ms: 780,
@@ -394,6 +398,15 @@ impl Default for VoiceConfig {
     }
 }
 
+/// How phones reach this computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PhoneMode {
+    #[default]
+    Tailscale,
+    Wifi,
+}
+
 /// Speech models offered in Settings. The configured `stt_model_path` decides which one is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SpeechModel {
@@ -404,24 +417,27 @@ pub enum SpeechModel {
     Qwen3Asr,
     WhisperUrdu,
     ParakeetUltra,
+    WhisperV3,
 }
 
 impl SpeechModel {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Cohere2Nano,
         Self::Moonshine,
         Self::GigaAm,
         Self::Qwen3Asr,
         Self::WhisperUrdu,
         Self::ParakeetUltra,
+        Self::WhisperV3,
     ];
     /// Active speech models shown prominently in Voice settings (Cohere 2 Nano is the primary default).
-    pub const PRIMARY: [Self; 5] = [
+    pub const PRIMARY: [Self; 6] = [
         Self::Cohere2Nano,
         Self::GigaAm,
         Self::Qwen3Asr,
         Self::WhisperUrdu,
         Self::ParakeetUltra,
+        Self::WhisperV3,
     ];
     /// Retired speech models kept accessible via the Legacy models dropdown for existing users.
     pub const LEGACY: [Self; 1] = [Self::Moonshine];
@@ -442,6 +458,8 @@ impl SpeechModel {
             Self::Qwen3Asr
         } else if name.contains("parakeet-ultra") {
             Self::ParakeetUltra
+        } else if name.contains("whisper-large-v3") {
+            Self::WhisperV3
         } else if name.contains("moonshine") {
             Self::Moonshine
         } else {
@@ -457,6 +475,7 @@ impl SpeechModel {
             Self::Qwen3Asr => "Qwen3-ASR",
             Self::WhisperUrdu => "Whisper Small",
             Self::ParakeetUltra => "Parakeet Ultra",
+            Self::WhisperV3 => "Whisper Large v3 Turbo",
         }
     }
 
@@ -468,6 +487,7 @@ impl SpeechModel {
             Self::Qwen3Asr => "Indonesian + English",
             Self::WhisperUrdu => "Urdu",
             Self::ParakeetUltra => "Romanian + 24 languages",
+            Self::WhisperV3 => "English",
         }
     }
 
@@ -479,6 +499,7 @@ impl SpeechModel {
             Self::Qwen3Asr => "Qwen3-ASR (Indonesian + English)",
             Self::WhisperUrdu => "Whisper Small (Urdu)",
             Self::ParakeetUltra => "Parakeet Ultra (Romanian + 24 languages)",
+            Self::WhisperV3 => "Whisper Large v3 Turbo (English)",
         }
     }
 
@@ -490,6 +511,7 @@ impl SpeechModel {
             Self::Qwen3Asr => "Qwen3 (ID+EN)",
             Self::WhisperUrdu => "Urdu (PK)",
             Self::ParakeetUltra => "Parakeet (25 lang)",
+            Self::WhisperV3 => "Whisper v3 (EN)",
         }
     }
 
@@ -497,7 +519,7 @@ impl SpeechModel {
         match self {
             Self::Cohere2Nano | Self::Qwen3Asr | Self::ParakeetUltra => "Q4_K_M",
             Self::WhisperUrdu => "Q5_K_M",
-            Self::Moonshine | Self::GigaAm => "Q8_0",
+            Self::Moonshine | Self::GigaAm | Self::WhisperV3 => "Q8_0",
         }
     }
 
@@ -509,6 +531,7 @@ impl SpeechModel {
             Self::Qwen3Asr => "Qwen3-ASR-0.6B-Q4_K_M.gguf",
             Self::WhisperUrdu => "whisper-small-Q5_K_M.gguf",
             Self::ParakeetUltra => "parakeet-ultra-Q4_K_M.gguf",
+            Self::WhisperV3 => "whisper-large-v3-turbo-Q8_0.gguf",
         }
     }
 
@@ -516,7 +539,7 @@ impl SpeechModel {
         match self {
             Self::Cohere2Nano => find_cohere_2_nano(),
             Self::Moonshine => find_moonshine_medium(),
-            Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::ParakeetUltra => {
+            Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::ParakeetUltra | Self::WhisperV3 => {
                 let base = crate::paths::local_data_root()?.join("BUADive-Computer");
                 ["models", "voice-0.6"]
                     .iter()
@@ -733,6 +756,22 @@ pub struct AppConfig {
     /// Closing the companion window hides it to the system tray and keeps the Dynamic Notch & hotkeys active
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
+    /// Serve a page on this computer for the user's phone, published with `tailscale serve`
+    #[serde(default)]
+    pub phone_page: bool,
+    #[serde(default)]
+    pub phone_mode: PhoneMode,
+    /// The one network the user agreed to serve phones on without Tailscale
+    #[serde(default)]
+    pub phone_wifi_network: Option<String>,
+    #[serde(default)]
+    pub phone_tip_seen: bool,
+    /// Keep this computer from sleeping while the phone page is on
+    #[serde(default)]
+    pub keep_awake: bool,
+    /// Wake this computer every day at this time (`HH:MM`)
+    #[serde(default)]
+    pub daily_wake: Option<String>,
     /// Launch BUA Dive quietly in the background (notch + tray) when Windows starts
     #[serde(default)]
     pub launch_at_startup: bool,
@@ -797,6 +836,12 @@ impl Default for AppConfig {
             pointer_context: true,
             answers_on_screen: false,
             close_to_tray: true,
+            phone_page: false,
+            phone_mode: PhoneMode::default(),
+            phone_wifi_network: None,
+            phone_tip_seen: false,
+            keep_awake: false,
+            daily_wake: None,
             launch_at_startup: false,
             excluded_apps: default_excluded_apps(),
             set_of_mark_enabled: true,
@@ -1047,21 +1092,27 @@ impl AppConfig {
                 .with_context(|| format!("failed to create config dir {}", parent.display()))?;
         }
         let body = serde_json::to_string_pretty(self)?;
+        // Replaced in one step, so a full disk or a crash can't leave an empty file, which loads as defaults.
+        static SAVING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _one = SAVING.lock();
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        let stage = path.with_extension("json.new");
         #[cfg(target_os = "linux")]
-        {
+        let written = {
             use std::{io::Write, os::unix::fs::OpenOptionsExt};
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&path)?;
-            file.write_all(body.as_bytes())?;
-        }
+            std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&stage)
+                .and_then(|mut file| file.write_all(body.as_bytes()))
+        };
         #[cfg(not(target_os = "linux"))]
-        std::fs::write(&path, body)
-            .with_context(|| format!("failed to write config {}", path.display()))?;
-        Ok(())
+        let written = std::fs::write(&stage, body);
+        written
+            .and_then(|()| match std::fs::metadata(&path) {
+                Ok(old) => std::fs::set_permissions(&stage, old.permissions()),
+                Err(_) => Ok(()),
+            })
+            .and_then(|()| std::fs::rename(&stage, &path))
+            .inspect_err(|_| { let _ = std::fs::remove_file(&stage); })
+            .with_context(|| format!("failed to write config {}", path.display()))
     }
 
     pub fn model_display_name(&self) -> String {
@@ -1137,6 +1188,18 @@ mod tests {
         voice.cohere_vietnamese = true;
         let loaded: VoiceConfig = serde_json::from_value(serde_json::to_value(voice).unwrap()).unwrap();
         assert!(loaded.cohere_vietnamese);
+    }
+
+    /// Run it as: `HOME=<temporary buadive-test- folder> sh -c 'ulimit -f 0; trap "" XFSZ; <test binary> --ignored settings_survive'`
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs a full disk, which a file size limit stands in for"]
+    fn settings_survive_a_save_that_fails() {
+        let path = AppConfig::config_path();
+        assert!(path.to_string_lossy().contains("buadive-test-"), "point HOME at a temporary buadive-test- folder first");
+        let before = std::fs::read(&path).expect("put a config.json there first");
+        assert!(AppConfig::default().save().is_err(), "the limit is missing");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[test]

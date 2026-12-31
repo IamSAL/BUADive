@@ -473,6 +473,7 @@ impl AgentHarness {
                 format!("Started ({} · {})", cfg.provider.short_name(), cfg.model), format!("Goal: {}", input.text))
         };
         self.traces.push_event(&run_id, event);
+        self.note_user_words(&run_id, offset, &input);
 
         // Capture initial foreground (or pinned sandbox) UIA DOM (reusing fresh SessionPreparer cache!)
         // Race against `hub.cancelled()` so pressing Stop during a heavy browser UIA scan aborts in <1ms!
@@ -1021,6 +1022,7 @@ impl AgentHarness {
                     }
                 } else {
                     log("New active task", &input.text);
+                    self.note_user_words(&run_id, step, &input);
                     round = 0;
                     task_actions_taken = 0;
                     non_nav_actions_executed = 0;
@@ -5792,6 +5794,15 @@ impl AgentHarness {
         })
     }
 
+    /// What the user said by itself. The goal and the steer events hold it merged with earlier words.
+    /// Later revisions of one utterance carry the same ids.
+    fn note_user_words(&self, run_id: &str, step: usize, ev: &SteerEvent) {
+        self.traces.push_event(run_id, TraceEvent::new(step, TraceEventKind::UserUtterance, "You", &ev.text)
+            .with_correlation(CorrelationIds {
+                session_id: ev.session, utterance_id: ev.utterance, ..Default::default()
+            }));
+    }
+
     fn record_snapshot_visit(&self, snap: &UiSnapshot) {
         if buadive_uia::is_self_window(&snap.window) || snap.window.title.trim().is_empty() {
             return;
@@ -5927,6 +5938,7 @@ impl AgentHarness {
                 if agenda::is_standalone_acknowledgment(&ev.text) {
                     return;
                 }
+                self.note_user_words(run_id, step, ev);
                 apply_cumulative_voice_update(input, committed_prefix, ev);
                 self.traces.update_goal(run_id, &input.text);
                 self.live_status.write().goal = input.text.clone();

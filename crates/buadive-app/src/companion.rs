@@ -1,5 +1,6 @@
 mod accounts;
 mod layout;
+mod phone_tab;
 mod providers;
 mod settings;
 mod shell;
@@ -30,6 +31,7 @@ use rune_kit::{
     Button, ButtonSkin, ButtonVariant, ControlSize, IconButton, Kit, SegmentedControl, Switch,
     Select, SelectAppearance, SelectOption, SelectState, TextInput,
 };
+use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -302,7 +304,10 @@ pub struct CompanionState {
     toast: Option<String>,
 
     // Cached snapshots updated from background events / sync tick
+    phone: phone_tab::PhoneTab,
     cfg_snapshot: AppConfig,
+    /// The shared settings as this window last saw them. What differs in `cfg_snapshot` was changed here.
+    cfg_seen: AppConfig,
     live_status: LiveStatus,
     voice_ui: VoiceUiState,
     input_devices: Vec<String>,
@@ -389,6 +394,8 @@ impl CompanionState {
             discovering_providers: true,
             test_results: Vec::new(),
             test_running: false,
+            phone: Default::default(),
+            cfg_seen: cfg.clone(),
             cfg_snapshot: cfg,
             deps: Some(deps),
             app_handle: handle,
@@ -667,6 +674,8 @@ impl CompanionState {
                 },
             ],
             test_running: false,
+            phone: Default::default(),
+            cfg_seen: cfg.clone(),
             cfg_snapshot: cfg,
         }
     }
@@ -1300,15 +1309,42 @@ impl CompanionState {
                 .providers
                 .for_account(account)
                 .invalidate_readiness(&self.cfg_snapshot.provider);
-            *deps.config.write() = self.cfg_snapshot.clone();
+            // Headless previews exercise real switches without a live profile.
+            let shared = Arc::clone(&deps.config);
+            let mut live = shared.write();
+            self.merge_into(&mut live);
+            if save_to_disk {
+                self.toast = live.save().err().map(|e| format!("Save error: {e}"));
+            }
+            drop(live);
             crate::notch::wake();
         }
-        // Headless previews exercise real switches without a live profile.
-        if save_to_disk && self.deps.is_some() {
-            match self.cfg_snapshot.save() {
-                Ok(_) => self.toast = None,
-                Err(e) => self.toast = Some(format!("Save error: {}", e)),
-            }
+    }
+
+    fn merge_into(&mut self, live: &mut AppConfig) {
+        self.adopt_config(live.clone());
+        *live = self.cfg_snapshot.clone();
+        self.cfg_seen = live.clone();
+    }
+
+    fn sync_config(&mut self) {
+        if let Some(deps) = &self.deps {
+            let live = deps.config.read().clone();
+            self.adopt_config(live);
+        }
+    }
+
+    /// Takes over what a phone, the notch or a voice command changed, and keeps what this window changed.
+    fn adopt_config(&mut self, live: AppConfig) {
+        let merged = merge_changes(&live, &self.cfg_seen, &self.cfg_snapshot);
+        let old = std::mem::replace(&mut self.cfg_snapshot, merged);
+        self.cfg_seen = live;
+        if self.model_edit.text.trim() == old.model && old.model != self.cfg_snapshot.model {
+            self.model_edit = TextEdit::new(&self.cfg_snapshot.model);
+        }
+        if old.voice.stt_model_path != self.cfg_snapshot.voice.stt_model_path && self.installing.is_none() {
+            self.speech_model = SpeechModel::from_path(&self.cfg_snapshot.voice.stt_model_path);
+            self.speech_installed = self.speech_model.installed_path().is_some();
         }
     }
 
@@ -1415,6 +1451,27 @@ impl CompanionState {
 const FONTS: &[&[u8]] = &[rune_theme_opencode::FONTS[0]];
 const FAMILIES: (&str, &str) = ("Inter", "Inter");
 
+/// `live` with everything that differs between `seen` and `window`.
+fn merge_changes(live: &AppConfig, seen: &AppConfig, window: &AppConfig) -> AppConfig {
+    fn apply(live: &mut Value, seen: &Value, window: &Value) {
+        let (Value::Object(live), Value::Object(seen), Value::Object(window)) = (&mut *live, seen, window) else {
+            *live = window.clone();
+            return;
+        };
+        live.retain(|key, _| window.contains_key(key) || !seen.contains_key(key));
+        for (key, value) in window.iter().filter(|(key, value)| seen.get(*key) != Some(*value)) {
+            match (live.get_mut(key), seen.get(key)) {
+                (Some(live), Some(seen)) => apply(live, seen, value),
+                _ => { live.insert(key.clone(), value.clone()); }
+            }
+        }
+    }
+    let json = |config| serde_json::to_value(config).unwrap_or_default();
+    let mut merged = json(live);
+    apply(&mut merged, &json(seen), &json(window));
+    serde_json::from_value(merged).unwrap_or_else(|_| window.clone())
+}
+
 fn inter_style(size: f32, weight: f32) -> TextStyle {
     TextStyle::new(size, weight).tracking(-0.06 * size)
 }
@@ -1459,6 +1516,7 @@ fn welcome_marker() -> std::path::PathBuf {
 
 pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
     let k = companion_kit();
+    phone_tab::note_shown(s);
 
     let layout = layout::Layout::new(cx.window_size());
     let root = col().w_full().h_full();
@@ -1482,6 +1540,10 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
     if let Some(banner) = welcome::speech_model_banner(s, &k) {
         content = content.child(banner);
     }
+    let roomy = cx.window_size().0 >= 780. && cx.window_size().1 >= 520.;
+    if s.tab == ActiveTab::Timeline && roomy && let Some(tip) = phone_tab::tip(s, &k) {
+        content = content.child(tip);
+    }
     // Keep the notification out of layout and above a docked command bar.
     let mut notice = s.cli_starting().then(|| welcome::startup_notice(&s.cfg_snapshot.provider, cx.window_size()));
     content = content.child(match s.tab {
@@ -1495,7 +1557,7 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
                     .child(input)
             }
         }
-        ActiveTab::Models => settings::model::build_models_pane(s, &k, layout.stack),
+        ActiveTab::Models => settings::model::build_models_pane(s, &k, cx, layout.stack),
         ActiveTab::Tests => settings::tests::build_tests_pane(s, &k),
     }).children(notice);
     if layout.compact {
@@ -1558,6 +1620,9 @@ fn truncate(s: &str, max: usize) -> String {
 fn short_model(m: &str) -> String {
     m.replace("gemini-4-", "").replace("gemini-", "")
 }
+
+/// The other settings pages are numbered in the order of their tabs.
+const PAGE_PHONE: usize = 6;
 
 /// Captures a live key chord when interactive shortcut recording is active.
 fn handle_key_capture(s: &mut CompanionState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
@@ -1821,7 +1886,8 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                 let mut voice_state = None;
                 #[cfg(target_os = "linux")]
                 let mut last_meter = (0u8, String::new(), false, false);
-                let mut notch_hidden = pulse_deps.config.read().hide_notch;
+                let mut phones = phone_tab::Watch::new(pulse_handle.clone(), Arc::clone(&pulse_deps));
+                let mut settings = serde_json::to_string(&*pulse_deps.config.read()).ok();
                 loop {
                     tokio::time::sleep(Duration::from_millis(120)).await;
                     if pulse_deps.quit_signal.load(Ordering::SeqCst) {
@@ -1842,11 +1908,14 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     let voice_changed = voice_state.as_ref() != Some(&next);
                     if voice_changed { crate::notch::wake(); }
                     voice_state = Some(next);
-                    // Voice can change this setting. Without this, the next save here would undo it.
-                    let hidden = pulse_deps.config.read().hide_notch;
-                    if std::mem::replace(&mut notch_hidden, hidden) != hidden {
-                        pulse_handle.update(move |s, _| s.cfg_snapshot.hide_notch = hidden);
+                    let live = pulse_deps.config.read().clone();
+                    let now = serde_json::to_string(&live).ok();
+                    let changed = std::mem::replace(&mut settings, now) != settings;
+                    if changed {
+                        crate::reachable::apply(&live);
+                        pulse_handle.update(|s, _| s.sync_config());
                     }
+                    phones.tick(&live, changed);
                     #[cfg(target_os = "linux")]
                     let needs_pulse = {
                         // Don't rebuild the companion for silent microphone frames.
@@ -1956,6 +2025,7 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
             state.live_status.running = false;
             state.voice_ui.listening = true;
         }
+        phone if phone.starts_with("phone") => phone_tab::preview(&mut state, phone.trim_start_matches("phone").trim_start_matches('-')),
         "details" => state.details = true,
         "provider-menu" => { state.tab = ActiveTab::Models; state.provider_picker.open(); }
         "model-menu" => { state.tab = ActiveTab::Models; state.model_picker.open(); }
@@ -2579,5 +2649,49 @@ mod tests {
         );
         rt.click("sidebar-feedback");
         assert!(rt.state.toast.as_deref().is_some_and(|t| t.contains("Feedback / Complaints")));
+    }
+    #[test]
+    fn a_change_from_the_phone_survives_the_next_change_in_the_window() {
+        let mut live = AppConfig::default();
+        let mut s = CompanionState::preview_demo();
+        s.cfg_seen = live.clone();
+        s.cfg_snapshot = live.clone();
+
+        // The phone switches the speech model, a voice command hides the notch.
+        live.voice.stt_model_path = "/models/whisper-new.gguf".into();
+        live.hide_notch = true;
+        live.default_models.insert(ProviderKind::Codex, ("gpt-new".into(), ReasoningEffort::High));
+        // The window knows nothing of it and changes a neighbour of each.
+        s.cfg_snapshot.voice.claude_dictation = true;
+        s.cfg_snapshot.close_to_tray = false;
+        s.cfg_snapshot.phone_wifi_network = Some("home".into());
+        s.merge_into(&mut live);
+
+        for config in [&live, &s.cfg_snapshot, &s.cfg_seen] {
+            assert_eq!(config.voice.stt_model_path, "/models/whisper-new.gguf");
+            assert!(config.hide_notch && config.default_models.contains_key(&ProviderKind::Codex));
+            assert!(config.voice.claude_dictation && !config.close_to_tray);
+            assert_eq!(config.phone_wifi_network.as_deref(), Some("home"));
+        }
+        assert_eq!(s.speech_model, SpeechModel::from_path("/models/whisper-new.gguf"));
+
+        // The window's own change wins over an older value, also when it clears a setting.
+        s.cfg_snapshot.phone_wifi_network = None;
+        s.cfg_snapshot.default_models.clear();
+        s.merge_into(&mut live);
+        assert!(live.phone_wifi_network.is_none() && live.default_models.is_empty());
+    }
+
+    #[test]
+    fn a_new_model_reaches_an_untouched_field_but_not_one_being_edited() {
+        let mut live = AppConfig::default();
+        let mut s = CompanionState::preview_demo();
+        live.model = "first".into();
+        s.adopt_config(live.clone());
+        assert_eq!(s.model_edit.text, "first");
+        s.model_edit = TextEdit::new("typing");
+        live.model = "second".into();
+        s.adopt_config(live);
+        assert_eq!(s.model_edit.text, "typing");
     }
 }
