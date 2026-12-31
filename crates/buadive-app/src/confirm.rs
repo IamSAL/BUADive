@@ -721,7 +721,6 @@ pub fn waiting() -> Option<(String, ConfirmRequest)> {
 }
 
 /// How long the newest question has been on the screen.
-#[cfg(target_os = "macos")]
 pub fn open_for() -> Option<std::time::Duration> {
     PENDING.lock().iter().map(|p| p.since.elapsed()).min()
 }

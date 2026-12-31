@@ -1,16 +1,22 @@
-//! What a phone needs to control this Mac: its picture as H.264, and its mouse and keyboard.
-use objc2_core_foundation::{CFBoolean, CFNumber, CFString, CFType};
-use objc2_core_graphics::{CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGEventSource, CGEventSourceStateID, CGEventType, CGGetActiveDisplayList, CGMainDisplayID, CGSessionCopyCurrentDictionary};
+//! What a phone needs to control this computer: its picture as H.264, and its mouse and keyboard.
 use std::sync::Arc;
 
-mod capture;
-mod encode;
 mod flow;
 mod hands;
+mod sps;
 
-pub use capture::{clock, watch};
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos as platform;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as platform;
+
 pub use flow::Flow;
-pub use hands::{Act, Button, Desk, Event, Hands, Point, ThisMac};
+pub use hands::{Act, Button, Desk, Event, Flags, Hands, Point};
+pub use platform::{RealDesk, clock, displays, locked, unused, watch};
 
 /// What to do with the next picture.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -48,7 +54,7 @@ pub trait Camera: Send {
     fn take(&mut self, ask: Ask) -> bool;
 }
 
-/// In global points. The main display starts at 0, 0.
+/// In global points, which are pixels on Windows. The main display starts at 0, 0.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Display {
     pub id: u32,
@@ -57,24 +63,8 @@ pub struct Display {
     pub y: f64,
     pub w: f64,
     pub h: f64,
-    /// Pixels in a point.
+    /// Pixels in a point. Always 1 on Windows.
     pub scale: f64,
-}
-
-pub fn displays() -> Vec<Display> {
-    let mut ids = [0; 16];
-    let mut count = 0;
-    unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
-    let mut all: Vec<Display> = Vec::new();
-    for &id in &ids[..count as usize] {
-        let at = CGDisplayBounds(id);
-        let (x, y, w, h) = (at.origin.x, at.origin.y, at.size.width, at.size.height);
-        // A mirrored display shows the same picture.
-        if w < 1. || h < 1. || all.iter().any(|d| (d.x, d.y, d.w, d.h) == (x, y, w, h)) { continue; }
-        let scale = CGDisplayMode::pixel_width(CGDisplayCopyDisplayMode(id).as_deref()) as f64 / w;
-        all.push(Display { id, main: id == CGMainDisplayID(), x, y, w, h, scale: scale.max(1.) });
-    }
-    all
 }
 
 /// The top left corner of all displays together, which is 0, 0 for the phone.
@@ -122,22 +112,6 @@ impl View {
             .map(|d| Part { display: d.id, x: even(d.x - left), y: even(d.y - top), w: size(d.w), h: size(d.h) }).collect();
         Some(Self { monitor: monitor.map(|_| shown[0].id), w: size(pw), h: size(ph), x: left - corner.0, y: top - corner.1, pw, ph, parts })
     }
-}
-
-/// Since the last input from anyone at the Mac, a phone or a program.
-pub fn unused() -> std::time::Duration {
-    // kCGAnyInputEventType
-    let seconds = CGEventSource::seconds_since_last_event_type(CGEventSourceStateID::CombinedSessionState, CGEventType(u32::MAX));
-    std::time::Duration::try_from_secs_f64(seconds).unwrap_or_default()
-}
-
-/// Also while another user is at the Mac.
-pub fn locked() -> bool {
-    let Some(session) = CGSessionCopyCurrentDictionary() else { return true };
-    let session = unsafe { session.cast_unchecked::<CFString, CFType>() };
-    session.get(&CFString::from_static_str("CGSSessionScreenIsLocked")).is_some_and(|locked| {
-        locked.downcast_ref::<CFBoolean>().map_or_else(|| locked.downcast_ref::<CFNumber>().and_then(CFNumber::as_i32) != Some(0), CFBoolean::as_bool)
-    })
 }
 
 #[cfg(test)]

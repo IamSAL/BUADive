@@ -1,11 +1,7 @@
-//! The phone's mouse and keyboard on this Mac. It keeps what is held and lets go of all of it when dropped.
+//! The phone's mouse and keyboard. It keeps what is held and lets go of all of it when dropped.
 use super::{Display, corner};
-use crate::input::{key_code, modifier_flag};
-use objc2_core_foundation::{CFRetained, CGPoint};
-use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGEventType, CGMouseButton,
-    CGScrollEventUnit,
-};
+use crate::input::key_code;
+use std::ops::BitOr;
 
 pub type Point = (f64, f64);
 
@@ -15,14 +11,44 @@ pub enum Button { Left, Right }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Act { Down, Up, Move }
 
-/// What macOS is told. Positions are its own: the main display starts at 0, 0.
+/// Modifier keys that are down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Flags(u8);
+
+impl Flags {
+    pub const NONE: Self = Self(0);
+    pub const COMMAND: Self = Self(1);
+    pub const SHIFT: Self = Self(2);
+    pub const ALT: Self = Self(4);
+    pub const CONTROL: Self = Self(8);
+    pub const FUNCTION: Self = Self(16);
+
+    /// By their names for `key_code`. Command is the Windows key on Windows.
+    pub(super) const NAMES: [(&str, Self); 5] =
+        [("cmd", Self::COMMAND), ("shift", Self::SHIFT), ("alt", Self::ALT), ("ctrl", Self::CONTROL), ("fn", Self::FUNCTION)];
+
+    pub fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    fn of(code: u16) -> Option<Self> {
+        Self::NAMES.into_iter().find(|(name, _)| key_code(name) == Some(code)).map(|(_, flag)| flag)
+    }
+}
+
+impl BitOr for Flags {
+    type Output = Self;
+    fn bitor(self, other: Self) -> Self { Self(self.0 | other.0) }
+}
+
+/// What the system is told. Positions are its own: the main display starts at 0, 0.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// A move with a button is a drag.
-    Mouse { act: Act, button: Option<Button>, at: Point, by: Point, clicks: u8, flags: CGEventFlags },
+    Mouse { act: Act, button: Option<Button>, at: Point, by: Point, clicks: u8, flags: Flags },
     /// Pixels.
-    Scroll { dx: i32, dy: i32, flags: CGEventFlags },
-    Key { code: u16, down: bool, repeat: bool, flags: CGEventFlags },
+    Scroll { dx: i32, dy: i32, flags: Flags },
+    Key { code: u16, down: bool, repeat: bool, flags: Flags },
     /// At most 20 UTF-16 units.
     Text(String),
 }
@@ -64,8 +90,8 @@ impl<D: Desk + ?Sized> Hands<D> {
             .min_by(|a, b| (a.0 - x).hypot(a.1 - y).total_cmp(&(b.0 - x).hypot(b.1 - y)))
     }
 
-    fn flags(&self) -> CGEventFlags {
-        self.keys.iter().filter_map(|&key| modifier_flag(key)).fold(CGEventFlags(0), |all, flag| all | flag)
+    fn flags(&self) -> Flags {
+        self.keys.iter().filter_map(|&key| Flags::of(key)).fold(Flags::NONE, |all, flag| all | flag)
     }
 
     /// Where the cursor went.
@@ -121,11 +147,11 @@ impl<D: Desk + ?Sized> Hands<D> {
     pub fn key(&mut self, name: &str, down: bool) {
         let Some((code, shift)) = key(name) else { return };
         let held = self.keys.contains(&code);
-        let modifier = modifier_flag(code).is_some();
+        let modifier = Flags::of(code).is_some();
         if if down { held && modifier } else { !held } { return; }
         self.keys.retain(|&key| key != code);
         if down { self.keys.push(code); }
-        let flags = self.flags() | if shift { CGEventFlags::MaskShift } else { CGEventFlags(0) };
+        let flags = self.flags() | if shift { Flags::SHIFT } else { Flags::NONE };
         self.desk.post(Event::Key { code, down, repeat: down && held, flags });
     }
 
@@ -143,7 +169,7 @@ impl<D: Desk + ?Sized> Hands<D> {
                 "" => { part.push(c); units += c.len_utf16(); }
                 key => {
                     let code = self::key(key).map_or(0, |(code, _)| code);
-                    for down in [true, false] { self.desk.post(Event::Key { code, down, repeat: false, flags: CGEventFlags(0) }); }
+                    for down in [true, false] { self.desk.post(Event::Key { code, down, repeat: false, flags: Flags::NONE }); }
                 }
             }
         }
@@ -191,80 +217,13 @@ fn key(name: &str) -> Option<(u16, bool)> {
     Some((key_code(name)?, false))
 }
 
-/// This Mac itself.
-pub struct ThisMac;
-
-/// What macOS makes of it: one event, or a press and a release for text.
-fn events(event: &Event) -> Vec<CFRetained<CGEvent>> {
-    use CGEventType as T;
-    // A private source keeps keys held on the Mac's own keyboard out of these events.
-    let source = CGEventSource::new(CGEventSourceStateID::Private);
-    let source = source.as_deref();
-    let (made, flags) = match event {
-        Event::Mouse { act, button, at, by, clicks, flags } => {
-            let (kind, button) = match (act, button) {
-                (Act::Move, None) => (T::MouseMoved, CGMouseButton::Left),
-                (Act::Move, Some(Button::Left)) => (T::LeftMouseDragged, CGMouseButton::Left),
-                (Act::Move, Some(Button::Right)) => (T::RightMouseDragged, CGMouseButton::Right),
-                (Act::Down, Some(Button::Right)) => (T::RightMouseDown, CGMouseButton::Right),
-                (Act::Up, Some(Button::Right)) => (T::RightMouseUp, CGMouseButton::Right),
-                (Act::Down, _) => (T::LeftMouseDown, CGMouseButton::Left),
-                (Act::Up, _) => (T::LeftMouseUp, CGMouseButton::Left),
-            };
-            let event = CGEvent::new_mouse_event(source, kind, CGPoint { x: at.0, y: at.1 }, button);
-            let fields = if *act == Act::Move {
-                // 3D views read these, not the position.
-                vec![(CGEventField::MouseEventDeltaX, by.0.round() as i64), (CGEventField::MouseEventDeltaY, by.1.round() as i64)]
-            } else {
-                vec![(CGEventField::MouseEventClickState, (*clicks).into())]
-            };
-            for (field, value) in fields { CGEvent::set_integer_value_field(event.as_deref(), field, value); }
-            (vec![event], *flags)
-        }
-        Event::Scroll { dx, dy, flags } => (vec![CGEvent::new_scroll_wheel_event2(source, CGScrollEventUnit::Pixel, 2, *dy, *dx, 0)], *flags),
-        Event::Key { code, down, repeat, flags } => {
-            let event = CGEvent::new_keyboard_event(source, *code, *down);
-            CGEvent::set_integer_value_field(event.as_deref(), CGEventField::KeyboardEventAutorepeat, (*repeat).into());
-            (vec![event], *flags)
-        }
-        Event::Text(text) => {
-            let units: Vec<u16> = text.encode_utf16().collect();
-            let made = [true, false].map(|down| {
-                let event = CGEvent::new_keyboard_event(source, 0, down);
-                unsafe { CGEvent::keyboard_set_unicode_string(event.as_deref(), units.len() as _, units.as_ptr()) };
-                event
-            });
-            (made.into(), CGEventFlags(0))
-        }
-    };
-    let made: Vec<_> = made.into_iter().flatten().collect();
-    // Keep built-in flags such as the function flag on arrow keys.
-    for event in &made { CGEvent::set_flags(Some(event), CGEvent::flags(Some(event)) | flags); }
-    made
-}
-
-impl Desk for ThisMac {
-    fn post(&mut self, event: Event) {
-        for event in events(&event) { CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event)); }
-    }
-
-    fn cursor(&self) -> Option<Point> {
-        let at = CGEvent::location(Some(&*CGEvent::new(None)?));
-        Some((at.x, at.y))
-    }
-
-    fn displays(&self) -> Vec<Display> {
-        super::displays()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const NONE: CGEventFlags = CGEventFlags(0);
-    const CMD: CGEventFlags = CGEventFlags::MaskCommand;
-    const SHIFT: CGEventFlags = CGEventFlags::MaskShift;
+    const NONE: Flags = Flags::NONE;
+    const CMD: Flags = Flags::COMMAND;
+    const SHIFT: Flags = Flags::SHIFT;
 
     #[derive(Default)]
     struct Paper { said: Vec<Event>, displays: Vec<Display> }
@@ -287,13 +246,16 @@ mod tests {
         hands(&[display(1, 0., 0., 1512., 982.)])
     }
 
-    fn mouse(act: Act, button: Option<Button>, at: Point, by: Point, clicks: u8, flags: CGEventFlags) -> Event {
+    fn mouse(act: Act, button: Option<Button>, at: Point, by: Point, clicks: u8, flags: Flags) -> Event {
         Event::Mouse { act, button, at, by, clicks, flags }
     }
 
     fn said(hands: &mut Hands<Paper>) -> Vec<Event> {
         std::mem::take(&mut hands.desk.said)
     }
+
+    /// What this system calls the key.
+    fn code(name: &str) -> u16 { key(name).unwrap().0 }
 
     #[test]
     fn a_move_with_a_button_down_drags() {
@@ -338,12 +300,12 @@ mod tests {
             _ => None,
         }).collect();
         assert_eq!(counts, [1, 1, 2, 2, 3, 3]);
-        let key = |code, down, repeat, flags| Event::Key { code, down, repeat, flags };
-        assert_eq!(got[0], key(55, true, false, CMD));
+        let key = |name, down, repeat, flags| Event::Key { code: code(name), down, repeat, flags };
+        assert_eq!(got[0], key("⌘", true, false, CMD));
         assert_eq!(got[got.len() - 5..], [
             Event::Scroll { dx: 0, dy: 3, flags: CMD },
-            key(8, true, false, CMD), key(8, true, true, CMD), key(8, false, false, CMD),
-            key(55, false, false, NONE),
+            key("c", true, false, CMD), key("c", true, true, CMD), key("c", false, false, CMD),
+            key("⌘", false, false, NONE),
         ]);
     }
 
@@ -393,6 +355,7 @@ mod tests {
             .map(String::from).into_iter().chain((1..=12).map(|n| format!("F{n}"))).chain((' '..='~').map(String::from)) {
             assert!(key(&name).is_some(), "{name}");
         }
+        #[cfg(target_os = "macos")]
         for (name, code) in [("Space", (49, false)), (" ", (49, false)), ("A", (0, false)), ("?", (44, true)), ("+", (24, true)), ("=", (24, false)), ("~", (50, true)), ("Page Down", (121, false)), ("F5", (96, false))] {
             assert_eq!(key(name), Some(code), "{name}");
         }
@@ -405,7 +368,7 @@ mod tests {
         h.key("⇧", true);
         said(&mut h);
         h.text("aé\r\n🙂");
-        let key = |down| Event::Key { code: 36, down, repeat: false, flags: NONE };
+        let key = |down| Event::Key { code: code("Return"), down, repeat: false, flags: NONE };
         assert_eq!(said(&mut h), [Event::Text("aé".into()), key(true), key(false), Event::Text("🙂".into())]);
         let long = "🙂".repeat(9) + "abবাংলা লেখা এখানে আছে";
         h.text(&long);
@@ -424,47 +387,13 @@ mod tests {
         said(&mut h);
         assert!(h.holds());
         h.let_go();
-        let key = |code, flags| Event::Key { code, down: false, repeat: false, flags };
+        let key = |name, flags| Event::Key { code: code(name), down: false, repeat: false, flags };
         assert_eq!(said(&mut h), [
             mouse(Act::Up, Some(Button::Left), (5., 5.), (0., 0.), 2, SHIFT | CMD),
-            key(7, SHIFT | CMD), key(55, SHIFT), key(56, NONE),
+            key("x", SHIFT | CMD), key("⌘", SHIFT), key("⇧", NONE),
         ]);
         assert!(!h.holds());
         h.let_go();
         assert_eq!(said(&mut h), []);
-    }
-
-    /// Made, but never posted.
-    #[test]
-    fn macos_gets_the_right_events() {
-        use {CGEventField as F, CGEventType as T};
-        let one = |event| { let mut made = events(&event); assert_eq!(made.len(), 1); made.remove(0) };
-        let field = |event: &CGEvent, field| CGEvent::integer_value_field(Some(event), field);
-        let flags = |event: &CGEvent| CGEvent::flags(Some(event));
-
-        let left = Some(Button::Left);
-        let drag = one(mouse(Act::Move, left, (-20.5, 7.), (-3., 4.4), 0, SHIFT));
-        let at = CGEvent::location(Some(&drag));
-        assert_eq!((CGEvent::r#type(Some(&drag)), at.x, at.y), (T::LeftMouseDragged, -20.5, 7.));
-        assert_eq!((field(&drag, F::MouseEventDeltaX), field(&drag, F::MouseEventDeltaY)), (-3, 4));
-        assert!(flags(&drag).contains(SHIFT) && !flags(&drag).contains(CMD));
-        let click = one(mouse(Act::Down, Some(Button::Right), (1., 1.), (0., 0.), 2, NONE));
-        assert_eq!((CGEvent::r#type(Some(&click)), field(&click, F::MouseEventClickState)), (T::RightMouseDown, 2));
-
-        let scroll = one(Event::Scroll { dx: 5, dy: -7, flags: CMD });
-        assert_eq!((field(&scroll, F::ScrollWheelEventPointDeltaAxis1), field(&scroll, F::ScrollWheelEventPointDeltaAxis2)), (-7, 5));
-        assert!(field(&scroll, F::ScrollWheelEventIsContinuous) == 1 && flags(&scroll).contains(CMD));
-
-        let key = |code, down, repeat, flags| one(Event::Key { code, down, repeat, flags });
-        assert_eq!(CGEvent::r#type(Some(&key(55, true, false, CMD))), T::FlagsChanged);
-        let c = key(8, true, true, CMD);
-        assert_eq!((CGEvent::r#type(Some(&c)), field(&c, F::KeyboardEventKeycode), field(&c, F::KeyboardEventAutorepeat)), (T::KeyDown, 8, 1));
-        assert!(flags(&c).contains(CMD) && flags(&key(123, true, false, NONE)).contains(CGEventFlags::MaskSecondaryFn));
-
-        let made = events(&Event::Text("é🙂".into()));
-        assert_eq!(made.iter().map(|e| CGEvent::r#type(Some(e))).collect::<Vec<_>>(), [T::KeyDown, T::KeyUp]);
-        let (mut units, mut len) = ([0; 20], 0);
-        unsafe { CGEvent::keyboard_get_unicode_string(Some(&made[0]), 20, &mut len, units.as_mut_ptr()) };
-        assert_eq!(String::from_utf16(&units[..len as usize]).unwrap(), "é🙂");
     }
 }

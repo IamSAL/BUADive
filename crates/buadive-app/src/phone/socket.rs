@@ -1,5 +1,4 @@
 //! The WebSockets: what Dive is doing, Screen Sharing, live talk, and Dive's own fast control.
-#[cfg(target_os = "macos")]
 use super::control;
 use super::pair::Visitor;
 use super::{Answer, App, Reply, Request, Site, live};
@@ -36,7 +35,7 @@ pub(super) fn wanted(request: &Request) -> bool {
 }
 
 fn is_control(request: &Request) -> bool {
-    cfg!(target_os = "macos") && request.path == "/api/control"
+    request.path == "/api/control"
 }
 
 /// The one session of a kind each phone may have.
@@ -75,7 +74,6 @@ pub(super) async fn open<A: App, S: AsyncRead + AsyncWrite + Unpin + Send>(
     let limits = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
     let (mut to_phone, mut from_phone) =
         WebSocketStream::from_partially_read(stream, rest, Role::Server, Some(limits)).await.split();
-    #[cfg(target_os = "macos")]
     if is_control(request) {
         let allowed = site.access.may_control(visitor);
         let end = tokio::select! {
@@ -105,7 +103,6 @@ pub(super) async fn open<A: App, S: AsyncRead + AsyncWrite + Unpin + Send>(
             () = site.access.gone(visitor) => {}
         },
         Some(screen) => {
-            #[cfg(target_os = "macos")]
             let was_locked = site.app.mac().locked();
             let (mut from_screen, mut to_screen) = screen.into_split();
             let sign_in = Mutex::new(SignIn::new());
@@ -116,7 +113,6 @@ pub(super) async fn open<A: App, S: AsyncRead + AsyncWrite + Unpin + Send>(
                 _ = input(&mut from_phone, &mut to_screen, |bytes| { sign_in.lock().follow(Talker::Phone, bytes); }) => {}
                 () = site.access.gone(visitor) => {}
             }
-            #[cfg(target_os = "macos")]
             if was_locked && sign_in.into_inner().accepted && !site.app.mac().locked() {
                 let _ = timeout(Duration::from_secs(1), to_phone.close()).await;
                 tokio::select! {
@@ -178,7 +174,6 @@ async fn events<A: App>(to_phone: &mut (impl Sink<Message, Error = Error> + Unpi
 
 /// macOS locks the Mac again as soon as the connection that unlocked it closes. This keeps it, without
 /// the phone, until the Mac locks for another reason or nobody uses it any more.
-#[cfg(target_os = "macos")]
 async fn stay_unlocked<A: App>(mut screen: impl AsyncRead + Unpin, site: &Site<A>) {
     let mac = site.app.mac();
     let mut left = vec![0; 64 * 1024];

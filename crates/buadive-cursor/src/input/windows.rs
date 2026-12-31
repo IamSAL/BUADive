@@ -1000,6 +1000,16 @@ fn vk_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
     }
 }
 
+/// Virtual key codes, by the names the phone's keys have on both systems.
+pub(crate) fn key_code(key: &str) -> Option<u16> {
+    let key = match key {
+        "cmd" => "win",
+        "forwarddelete" => "delete",
+        key => key,
+    };
+    parse_vk(key).map(|vk| vk.0)
+}
+
 fn parse_vk(key: &str) -> Option<VIRTUAL_KEY> {
     match key {
         "ctrl" | "control" => Some(VK_CONTROL),

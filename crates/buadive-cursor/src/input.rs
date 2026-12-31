@@ -16,8 +16,9 @@ pub use platform::{
     type_unicode_text, window_tap,
 };
 
+pub(crate) use platform::key_code;
 #[cfg(target_os = "macos")]
-pub(crate) use platform::{key_code, modifier_flag};
+pub(crate) use platform::modifier_flag;
 
 static SYNTHETIC_POINTER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SYNTHETIC_ESCAPE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
