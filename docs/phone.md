@@ -11,12 +11,17 @@ One web interface, served by the Mac app and shown by a phone browser, a home sc
 
 Exactly one mode is active. Dive removes its own `tailscale serve` entry when Tailscale mode is switched off or another program holds the port. Nothing listens while `phone_page` is off.
 
+On Windows:
+
+- Dive takes its ports with `SO_EXCLUSIVEADDRUSE`, so no other program can share them.
+- "The network" is the router's address and hardware address on the default route of a real Ethernet or Wi-Fi adapter. A PC whose cable or Wi-Fi goes through a Hyper-V external switch has only virtual adapters there, so same Wi-Fi mode finds no network; Tailscale mode works.
+
 ## Who may do what
 
 - Public: `GET /`, `/assets/*`, `/manifest.webmanifest`, `/sw.js`, `POST /api/pair`, `GET /api/pair/{id}`.
 - Everything else needs the `dive` cookie of a paired phone: `401 {"error","reason":"unpaired"}` otherwise. A phone removed on the Mac gets `"reason":"removed"`.
 - Every `POST` needs the header `X-Dive: 1`. Every WebSocket needs an `Origin` equal to its own `Host`. `Host` must be a name this listener is known by.
-- The cookie is `HttpOnly; Secure; SameSite=Strict; Path=/`, lasts a year, and only its SHA-256 is stored, in `phones.json` (mode 0600) next to `config.json`.
+- The cookie is `HttpOnly; Secure; SameSite=Strict; Path=/`, lasts a year, and only its SHA-256 is stored, in `phones.json` (mode 0600; on Windows only this user, administrators and the system may open it) next to `config.json`.
 - Removing a phone closes its open WebSockets within two seconds and drops what it still had waiting. Switching `phone_page` off drops what any phone had waiting. A task that runs goes on.
 - Errors are `{"error": "plain sentence for the user"}` with a fitting status.
 

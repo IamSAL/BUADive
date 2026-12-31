@@ -397,11 +397,16 @@ pub(super) fn write_private(file: &Path, body: &[u8]) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let part = file.with_extension("part");
     let _ = std::fs::remove_file(&part);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut out = options.open(&part)?;
+    #[cfg(windows)]
+    let mut out = super::pc::create_private(&part)?;
+    #[cfg(not(windows))]
+    let mut out = {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.open(&part)?
+    };
     out.write_all(body)?;
     out.sync_all()?;
     drop(out);
