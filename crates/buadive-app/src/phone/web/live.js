@@ -28,8 +28,9 @@ const ARROW = '<svg viewBox="0 0 14 20" aria-hidden="true"><path d="M1 1v15.2l3.
 const clamp = (v, low, high) => Math.max(low, Math.min(high, v));
 
 export class LiveScreen {
-  constructor(view, { onstatus, onsent, onzoom }) {
+  constructor(view, { onstatus, onsent, onzoom, onrefused }) {
     this.onstatus = onstatus;
+    this.onrefused = onrefused;
     this.onzoom = onzoom;
     this.host = document.createElement('div');
     this.host.className = 'vnc';
@@ -111,6 +112,7 @@ export class LiveScreen {
       video: () => { if (this.rfb && this.state === 'connecting') this.unshare(); },
       shown: video => this.shows(video),
       cursor: at => this.nudged(at),
+      refused: () => this.onrefused(),
       // The Mac let go of every key when the line broke, and these are still held here.
       opened: () => { if (this.video) for (const { keysym } of this.keys.down.values()) this.fast.input({ t: 'key', k: keysym, down: true }); },
       waiting: () => this.waits(),
