@@ -18,6 +18,8 @@ struct Rule {
     ports: String,
     /// Bits of the kinds of network it is for.
     networks: i32,
+    /// Only for some senders, services, store apps or adapters, so it may not be about phones and Dive.
+    limited: bool,
 }
 
 /// How the firewall treats one kind of network.
@@ -43,11 +45,21 @@ impl Rule {
 
 /// `network` is one bit. True only when phones surely can't get through, and Windows won't ask.
 fn shut(shield: Shield, rules: &[Rule], network: i32, app: &str, port: u16) -> bool {
-    let ours = |allow| rules.iter().any(|r| r.allow == allow && r.networks & network != 0 && r.fits(app, port));
+    let ours = |allow| rules.iter().any(|r| r.allow == allow && (allow || !r.limited) && r.networks & network != 0 && r.fits(app, port));
     shield.on && (shield.all || ours(false) || !(shield.open || shield.asks || ours(true)))
 }
 
-fn advice(network: i32) -> String {
+/// Whether a condition of a rule lets every phone on the same network through.
+fn any(condition: &str) -> bool {
+    ["", "*", "All", "LocalSubnet"].iter().any(|all| condition.eq_ignore_ascii_case(all))
+}
+
+fn advice(network: i32, all: bool) -> String {
+    if all {
+        return "Windows Firewall blocks every incoming connection on this network, even for allowed apps. Open the Start menu, search for \
+            \"Windows Defender Firewall\", click Change notification settings, then clear \"Block all incoming connections\" for this network. \
+            An administrator has to do this.".into();
+    }
     let column = match network { 1 => "Domain", 2 => "Private", _ => "Public" };
     format!("Windows Firewall blocks Dive on this network. Open the Start menu, search for \"Allow an app through Windows Firewall\", \
         click Change settings, then tick BUA Dive and its {column} box. An administrator has to do this.")
@@ -74,9 +86,10 @@ pub(super) async fn problem(address: std::net::Ipv4Addr, port: u16) -> Option<St
 
 #[cfg(windows)]
 mod system {
-    use super::{ANY, Rule, Shield, TCP, advice, shut};
+    use super::{ANY, Rule, Shield, TCP, advice, any, shut};
     use windows::Win32::NetworkManagement::WindowsFirewall::{
-        INetFwPolicy2, INetFwRule, NET_FW_ACTION_ALLOW, NET_FW_PROFILE_TYPE2, NET_FW_RULE_DIR_IN, NetFwPolicy2,
+        INetFwPolicy2, INetFwRule3, NET_FW_ACTION_ALLOW, NET_FW_MODIFY_STATE_GP_OVERRIDE, NET_FW_PROFILE_TYPE2, NET_FW_RULE_DIR_IN,
+        NetFwPolicy2,
     };
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::Ole::IEnumVARIANT;
@@ -96,6 +109,8 @@ mod system {
         unsafe {
             let app = std::env::current_exe()?.to_string_lossy().into_owned();
             let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)?;
+            // The rules of a company aren't in the list below.
+            if policy.LocalPolicyModifyState()? == NET_FW_MODIFY_STATE_GP_OVERRIDE { return Ok(None); }
             let active = policy.CurrentProfileTypes()?;
             let mut rules = Vec::new();
             let list: IEnumVARIANT = policy.Rules()?._NewEnum()?.cast()?;
@@ -107,7 +122,7 @@ mod system {
                 // They come as IDispatch, which this crate can't take out of a VARIANT.
                 let mut plain = VARIANT::default();
                 VariantChangeType(&mut plain, &next[0], VAR_CHANGE_FLAGS(0), VT_UNKNOWN)?;
-                let rule: INetFwRule = IUnknown::try_from(&plain)?.cast()?;
+                let rule: INetFwRule3 = IUnknown::try_from(&plain)?.cast()?;
                 let protocol = rule.Protocol()?;
                 // Others have no ports to ask for.
                 if !matches!(protocol, TCP | ANY) || rule.Direction()? != NET_FW_RULE_DIR_IN || !rule.Enabled()?.as_bool() { continue; }
@@ -117,6 +132,9 @@ mod system {
                     protocol,
                     ports: rule.LocalPorts()?.to_string(),
                     networks: rule.Profiles()?,
+                    limited: !(any(&rule.RemoteAddresses()?.to_string()) && any(&rule.LocalAddresses()?.to_string())
+                        && any(&rule.RemotePorts()?.to_string()) && any(&rule.InterfaceTypes()?.to_string())
+                        && rule.Interfaces()?.is_empty() && rule.ServiceName()?.is_empty() && rule.LocalAppPackageId()?.is_empty()),
                 });
             }
             // With several networks at once it isn't known which kind this one is, so all of them have to be shut.
@@ -130,7 +148,7 @@ mod system {
                     asks: !policy.get_NotificationsDisabled(kind)?.as_bool(),
                 };
                 if !shut(shield, &rules, network, &app, port) { return Ok(None); }
-                blocked = Some(advice(network));
+                blocked = Some(advice(network, shield.all));
             }
             Ok(blocked)
         }
@@ -149,7 +167,7 @@ mod tests {
     fn the_firewall_is_only_blamed_when_it_surely_blocks_dive() {
         let usual = Shield { on: true, all: false, open: false, asks: true };
         let silent = Shield { asks: false, ..usual };
-        let allow = Rule { allow: true, app: APP.to_lowercase(), protocol: TCP, ports: "*".into(), networks: PRIVATE };
+        let allow = Rule { allow: true, app: APP.to_lowercase(), protocol: TCP, ports: "*".into(), networks: PRIVATE, limited: false };
         let block = Rule { allow: false, ..allow.clone() };
         let shut = |shield, rules: &[Rule]| shut(shield, rules, PRIVATE, APP, 8789);
 
@@ -159,6 +177,8 @@ mod tests {
         assert!(!shut(Shield { open: true, ..silent }, &[]));
         assert!(shut(usual, std::slice::from_ref(&block)), "the answer was Cancel");
         assert!(shut(usual, &[allow.clone(), block.clone()]), "blocking wins");
+        assert!(!shut(usual, &[Rule { app: String::new(), protocol: ANY, limited: true, ..block.clone() }]), "one sender is blocked, not phones");
+        assert!(!shut(silent, &[Rule { limited: true, ..allow.clone() }]));
         assert!(shut(Shield { all: true, ..usual }, std::slice::from_ref(&allow)));
         assert!(!shut(Shield { on: false, all: true, ..usual }, std::slice::from_ref(&block)));
         assert!(!shut(usual, &[Rule { networks: PUBLIC, ..block.clone() }]));
@@ -169,8 +189,15 @@ mod tests {
     }
 
     #[test]
-    fn the_advice_names_the_box_to_tick() {
-        assert!(advice(PRIVATE).contains("its Private box"));
-        assert!(advice(PUBLIC).contains("its Public box"));
+    fn a_rule_for_some_senders_is_not_for_every_phone() {
+        assert!(["", "*", "All", "LocalSubnet"].into_iter().all(any));
+        assert!(!["203.0.113.7/255.255.255.255", "Wireless,Lan", "*,10.0.0.1"].into_iter().any(any));
+    }
+
+    #[test]
+    fn the_advice_names_the_box_that_helps() {
+        assert!(advice(PRIVATE, false).contains("its Private box"));
+        assert!(advice(PUBLIC, false).contains("its Public box"));
+        assert!(advice(PUBLIC, true).contains("clear \"Block all incoming connections\" for"), "allowing Dive changes nothing then");
     }
 }
