@@ -4,6 +4,7 @@
 //! range that is a message, which then waits in the same queue as any other recording.
 use super::socket::{LOCKED, Phones, REPLACED, SILENCE, close, send};
 use super::{MAX_BODY, Phone, Reply, actions};
+use buadive_core::DEVICE;
 use buadive_voice::VadEngine;
 use futures_util::{Sink, Stream, StreamExt};
 use serde::Deserialize;
@@ -17,6 +18,7 @@ use tokio::task::{JoinHandle, spawn_blocking};
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::{Error, Message};
 
+const IS_LOCKED: &str = if cfg!(target_os = "macos") { "The Mac is locked" } else { "The PC is locked" };
 /// The WebSocket code for a phone that doesn't keep to the rules.
 const REFUSED: u16 = 1008;
 const RATE: u64 = 16_000;
@@ -217,7 +219,7 @@ pub(super) async fn serve(
     to_phone: &mut (impl Sink<Message, Error = Error> + Unpin), from_phone: &mut (impl Stream<Item = Result<Message, Error>> + Unpin),
     phone: &str, ears: Arc<dyn Ears>, talking: &Phones,
 ) -> Option<CloseFrame> {
-    if ears.locked() { return close(LOCKED, "The Mac is locked"); }
+    if ears.locked() { return close(LOCKED, IS_LOCKED); }
     let replaced = talking.take(phone);
     tokio::select! {
         end = Talk::new(ears, phone).run(to_phone, from_phone) => end,
@@ -297,7 +299,7 @@ impl Talk {
                     self.listening = None;
                     say.extend(self.understood(ear.as_mut()?, words.ok().flatten()));
                 }
-                _ = check.tick() => if self.ears.locked() { return close(LOCKED, "The Mac is locked"); },
+                _ = check.tick() => if self.ears.locked() { return close(LOCKED, IS_LOCKED); },
                 () = &mut silence => return None,
                 _ = ping.tick() => send(to_phone, Message::Ping(Default::default())).await.ok()?,
             }
@@ -308,7 +310,7 @@ impl Talk {
 
     fn take(&mut self, ear: Option<&mut Ear>, id: &str, from: u64, to: u64) -> Result<(), Reply> {
         if self.ears.knows(id) { return Ok(()); }
-        let missing = || Reply::error("410 Gone", "Your Mac no longer has this part of what you said. Send it again.");
+        let missing = || Reply::error("410 Gone", format!("Your {DEVICE} no longer has this part of what you said. Send it again."));
         let ear = ear.ok_or_else(missing)?;
         let part = ear.part(from, to).ok_or_else(missing)?;
         // A phone whose microphone has another rate can be a sample off, which is a moment of quiet here.

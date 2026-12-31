@@ -3007,11 +3007,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit, cx: &Cx<CompanionState>) -> El
             ),
     );
 
-    #[cfg(target_os = "macos")]
     let pages = [(PAGE_MODEL, "Model"), (PAGE_VOICE, "Voice"), (PAGE_CONTROLS, "Controls"), (PAGE_PHONE, "Phone"),
-        (PAGE_PROVIDERS, "Providers"), (PAGE_UPDATES, "Updates")];
-    #[cfg(not(target_os = "macos"))]
-    let pages = [(PAGE_MODEL, "Model"), (PAGE_VOICE, "Voice"), (PAGE_CONTROLS, "Controls"),
         (PAGE_PROVIDERS, "Providers"), (PAGE_UPDATES, "Updates")];
     col()
         .grow(1.0)

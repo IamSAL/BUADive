@@ -1,4 +1,4 @@
-//! What the Phone tab of the Mac window shows and does. The window polls [`status`].
+//! What the Phone tab of Dive's window shows and does. The window polls [`status`].
 use super::pair::Access;
 use buadive_core::AppConfig;
 use std::sync::{Arc, LazyLock};
