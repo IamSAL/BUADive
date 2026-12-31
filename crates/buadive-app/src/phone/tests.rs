@@ -769,6 +769,58 @@ fn sign_in(version: &[u8], kinds: &[u8], kind: u8, answer: u32) -> Vec<(bool, Ve
     ]
 }
 
+/// macOS locks a Mac again when the connection that unlocked it closes.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_mac_unlocked_from_a_phone_stays_unlocked() {
+    let screen = TcpListener::bind(("127.0.0.1", port())).await.unwrap();
+    let mut mac = Mac::new(PhoneMode::Tailscale);
+    mac.start(screen.local_addr().unwrap());
+    let fake = mac.app.mac.clone();
+    for (what, locked, accepted, unlocks, stays) in [
+        ("was never locked", false, true, false, false),
+        ("refused", true, false, true, false),
+        ("still locked", true, true, false, false),
+        ("locks again", true, true, true, true),
+        ("phone removed", true, true, true, true),
+        ("nobody uses it", true, true, true, true),
+        ("macOS closes it", true, true, true, true),
+    ] {
+        let cookie = mac.pair(what).await;
+        fake.locked.store(locked, Ordering::SeqCst);
+        let mut phone = mac.socket("/api/vnc", &cookie).await;
+        let (mut sharing, _) = screen.accept().await.unwrap();
+        for (from_mac, bytes) in sign_in(b"RFB 003.008\n", &[30], 30, u32::from(!accepted)) {
+            if from_mac {
+                sharing.write_all(&bytes).await.unwrap();
+                let mut got = 0;
+                while got < bytes.len() { if let Message::Binary(part) = phone.next().await.unwrap().unwrap() { got += part.len(); } }
+            } else {
+                phone.send(Message::binary(bytes.clone())).await.unwrap();
+                sharing.read_exact(&mut vec![0; bytes.len()]).await.unwrap();
+            }
+        }
+        if unlocks { fake.locked.store(false, Ordering::SeqCst); }
+        phone.close(None).await.unwrap();
+        let mut rest = [0; 16];
+        let closed = timeout(Duration::from_millis(700), sharing.read(&mut rest)).await;
+        assert_eq!(closed.is_err(), stays, "{what}");
+        if stays {
+            // What the Mac still says is taken and dropped.
+            sharing.write_all(&vec![7; 300_000]).await.unwrap();
+            match what {
+                "locks again" => fake.locked.store(true, Ordering::SeqCst),
+                "phone removed" => mac.access.remove(&mac.access.status().devices.last().unwrap().id),
+                "nobody uses it" => fake.abandoned.store(true, Ordering::SeqCst),
+                _ => { sharing.shutdown().await.unwrap(); }
+            }
+            assert_eq!(timeout(Duration::from_secs(3), sharing.read(&mut rest)).await.expect(what).unwrap_or(0), 0, "{what}");
+        }
+        fake.locked.store(false, Ordering::SeqCst);
+        fake.abandoned.store(false, Ordering::SeqCst);
+    }
+}
+
 #[tokio::test]
 async fn signing_in_to_the_mac_once_allows_control() {
     let screen = TcpListener::bind(("127.0.0.1", port())).await.unwrap();
@@ -848,7 +900,8 @@ mod fast {
 
     /// Records what would happen to the Mac.
     pub struct Facts {
-        locked: AtomicBool,
+        pub(super) abandoned: AtomicBool,
+        pub(super) locked: AtomicBool,
         no_recording: AtomicBool,
         no_access: AtomicBool,
         asking: Mutex<Option<Duration>>,
@@ -883,7 +936,7 @@ mod fast {
     impl Default for FakeMac {
         fn default() -> Self {
             Self(Arc::new(Facts {
-                locked: false.into(), no_recording: false.into(), no_access: false.into(), asking: Mutex::default(), lock_when_typed: false.into(), slow: false.into(),
+                locked: false.into(), abandoned: false.into(), no_recording: false.into(), no_access: false.into(), asking: Mutex::default(), lock_when_typed: false.into(), slow: false.into(),
                 displays: Mutex::new(vec![display(1, 0., 1000.), display(2, -500., 500.)]),
                 cursor: Mutex::new((10., 10.)), said: Mutex::default(), tell: Mutex::default(), running: 0.into(), starts: 0.into(),
                 broken: false.into(), fresh: false.into(), asks: Mutex::default(), size: 100.into(),
@@ -920,6 +973,7 @@ mod fast {
 
     impl control::Mac for FakeMac {
         fn locked(&self) -> bool { on(&self.locked) }
+        fn unused(&self) -> Duration { if on(&self.abandoned) { Duration::from_secs(9999) } else { Duration::ZERO } }
         fn may_record(&self) -> bool { !on(&self.no_recording) }
         fn may_control(&self) -> bool { !on(&self.no_access) }
         fn asking(&self) -> Option<Duration> { *self.asking.lock() }

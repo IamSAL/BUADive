@@ -6,6 +6,12 @@ val (major, minor, patch) = providers.fileContents(rootProject.layout.projectDir
     .asText.get()
     .let { Regex("""(?m)^version = "(\d+)\.(\d+)\.(\d+)"""").find(it)!!.destructured }
 
+// The number of commits up to the last change of this app, so the Mac app's build is on the same scale.
+val build = providers.exec {
+    workingDir = rootProject.projectDir
+    commandLine("sh", "-c", "git rev-list --count \"$(git log -1 --format=%H -- .)\"")
+}.standardOutput.asText.get().trim().toInt()
+
 android {
     namespace = "com.buadive.phone"
     compileSdk = 37
@@ -16,8 +22,10 @@ android {
         minSdk = 29
         // From 37 on, Android asks for the local network, and counts the Mac as part of it even over Tailscale.
         targetSdk = 36
-        versionCode = major.toInt() * 1_000_000 + minor.toInt() * 1_000 + patch.toInt()
+        // Above every one from before there were builds.
+        versionCode = 5_000_000 + build
         versionName = "$major.$minor.$patch"
+        buildConfigField("int", "BUILD", "$build")
     }
     buildFeatures {
         buildConfig = true

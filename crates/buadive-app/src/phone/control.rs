@@ -59,6 +59,8 @@ const SIZES: std::ops::RangeInclusive<u32> = 320..=4096;
 /// The Mac as this needs it. Tests bring their own.
 pub(super) trait Mac: Send + Sync {
     fn locked(&self) -> bool;
+    /// How long nobody, Dive included, has used the mouse or keyboard.
+    fn unused(&self) -> Duration;
     fn may_record(&self) -> bool;
     fn may_control(&self) -> bool;
     /// How long an approval has been open on the Mac.
@@ -73,6 +75,10 @@ pub(super) struct ThisMac;
 impl Mac for ThisMac {
     fn locked(&self) -> bool {
         buadive_cursor::remote::locked()
+    }
+
+    fn unused(&self) -> Duration {
+        buadive_cursor::remote::unused()
     }
 
     fn may_record(&self) -> bool {

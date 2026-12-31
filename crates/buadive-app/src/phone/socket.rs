@@ -23,6 +23,9 @@ const PING: Duration = Duration::from_secs(20);
 /// Browsers answer pings by themselves, so a phone this quiet is gone.
 pub(super) const SILENCE: Duration = Duration::from_secs(60);
 const SEND: Duration = Duration::from_secs(20);
+/// A Mac that was unlocked from a phone locks again when nobody has used it for so long.
+const UNUSED: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 * 60 });
+const LOOK: Duration = Duration::from_millis(250);
 const SHARING_OFF: u16 = 4001;
 pub(super) const REPLACED: u16 = 4002;
 pub(super) const LOCKED: u16 = 4004;
@@ -102,14 +105,25 @@ pub(super) async fn open<A: App, S: AsyncRead + AsyncWrite + Unpin + Send>(
             () = site.access.gone(visitor) => {}
         },
         Some(screen) => {
-            let (from_screen, to_screen) = screen.into_split();
+            #[cfg(target_os = "macos")]
+            let was_locked = site.app.mac().locked();
+            let (mut from_screen, mut to_screen) = screen.into_split();
             let sign_in = Mutex::new(SignIn::new());
             tokio::select! {
-                _ = picture(from_screen, &mut to_phone, |bytes| {
+                _ = picture(&mut from_screen, &mut to_phone, |bytes| {
                     if sign_in.lock().follow(Talker::Mac, bytes) { site.access.let_control(visitor); }
                 }) => {}
-                _ = input(&mut from_phone, to_screen, |bytes| { sign_in.lock().follow(Talker::Phone, bytes); }) => {}
+                _ = input(&mut from_phone, &mut to_screen, |bytes| { sign_in.lock().follow(Talker::Phone, bytes); }) => {}
                 () = site.access.gone(visitor) => {}
+            }
+            #[cfg(target_os = "macos")]
+            if was_locked && sign_in.into_inner().accepted && !site.app.mac().locked() {
+                let _ = timeout(Duration::from_secs(1), to_phone.close()).await;
+                tokio::select! {
+                    () = stay_unlocked(from_screen, site) => {}
+                    () = site.access.gone(visitor) => {}
+                }
+                return Ok(());
             }
         }
     }
@@ -162,6 +176,27 @@ async fn events<A: App>(to_phone: &mut (impl Sink<Message, Error = Error> + Unpi
     }
 }
 
+/// macOS locks the Mac again as soon as the connection that unlocked it closes. This keeps it, without
+/// the phone, until the Mac locks for another reason or nobody uses it any more.
+#[cfg(target_os = "macos")]
+async fn stay_unlocked<A: App>(mut screen: impl AsyncRead + Unpin, site: &Site<A>) {
+    let mac = site.app.mac();
+    let mut left = vec![0; 64 * 1024];
+    let mut look = tokio::time::interval(LOOK);
+    let mut busy = Instant::now();
+    loop {
+        tokio::select! {
+            n = screen.read(&mut left) => if !matches!(n, Ok(1..)) { return },
+            _ = look.tick() => {
+                if mac.locked() { return; }
+                if mac.unused() < UNUSED { continue; }
+                if site.app.state()["running"] == true { busy = Instant::now(); }
+                if busy.elapsed() >= UNUSED { return; }
+            }
+        }
+    }
+}
+
 async fn picture(
     mut screen: impl AsyncRead + Unpin, to_phone: &mut (impl Sink<Message, Error = Error> + Unpin), watch: impl Fn(&[u8]),
 ) -> Result<()> {
@@ -206,6 +241,7 @@ struct SignIn {
     seen: Vec<u8>,
     offered: bool,
     key: usize,
+    accepted: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -221,7 +257,7 @@ const SECRET: usize = 128;
 
 impl SignIn {
     fn new() -> Self {
-        Self { step: Step::MacVersion, left: 12, seen: Vec::new(), offered: false, key: 0 }
+        Self { step: Step::MacVersion, left: 12, seen: Vec::new(), offered: false, key: 0, accepted: false }
     }
 
     /// `true` once, when the Mac accepts.
@@ -260,6 +296,7 @@ impl SignIn {
             (Answer, _) => (Result, 4),
             (Result, [0, 0, 0, 0]) => {
                 self.step = Over;
+                self.accepted = true;
                 return true;
             }
             _ => (Over, 0),

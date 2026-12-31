@@ -137,6 +137,15 @@ function cards() {
 const said = () => s.rec === 'live' ? `<p class="said${talking.words ? '' : ' idle'}">${esc(talking.words || 'Listening')}</p>` : '';
 const reach = () => prefs.mode === 'wifi' ? 'Check that this phone is on the same Wi-Fi as your Mac. Your Mac may also be asleep.' : 'Check that this phone is online and Tailscale is connected. Your Mac may also be asleep.';
 
+/** Which Dive this is, on the Mac and as the Android app, and whether the Mac has a newer app. */
+function versions() {
+  const { app: mac, android_version: apk } = s.state ?? {}, line = (name, about, v) => `<div class="li ver"><span>${name}${about ? `<small>${about}</small>` : ''}</span><span class="val">${v}</span></div>`;
+  const of = v => `${esc(v.version)}<small>Build ${v.build || 'unknown'}</small>`; let mine = '';
+  if (native) { const build = native.build?.() ?? 0; mine = line('Android app', !apk ? '' : build >= apk.build ? 'Up to date' : `Your Mac has a newer one: ${esc(apk.version)}, build ${apk.build}`, of({ version: native.version(), build })); }
+  else if (android && apk) mine = line('Android app', 'Not in use here. This is the one your Mac offers', of(apk));
+  return (mac ? line('BUA Dive on your Mac', native ? '' : 'This page comes from there', of(mac)) : '') + mine;
+}
+
 const views = {
   main() {
     const list = thread().turns; if (s.edit && !list.some(t => t.id === s.edit)) s.edit = false;
@@ -183,6 +192,7 @@ const views = {
     const alerts = native && notifying();
     part('list', `<div class="list">${toggle('text', 'Text box', 'Type commands as well as speaking', prefs.text)}${toggle('aloud', 'Read answers aloud', 'On this phone, never on your Mac', prefs.aloud)}${toggle('awake', 'Keep screen on while Dive works', 'So you see when it finishes', prefs.awake)}${s.state?.control && 'VideoDecoder' in window ? '' : toggle('swap', 'Swap ⌘ and ⌥', 'If they are the wrong way round on the live screen', prefs.swap)}${row('model', 'Speech model', esc(s.state?.speech?.label ?? 'Not connected'))}${native ? row('notif', 'Notifications', native.notifications() !== 'on' ? 'Blocked by Android' : alerts.approvals && alerts.finished ? 'Approvals and finished tasks' : alerts.approvals ? 'Approvals only' : alerts.finished ? 'Finished tasks only' : 'Off')
       : android && s.state?.android_app ? `<a class="btn li" href="/app.apk" download="BUA-Dive.apk" data-act="apk"><span>Get notifications<small>Installs the Android app</small></span>${I.next}</a>` : ''}${!native && !installed() && (ios || android) ? row('install', 'Add to home screen', 'Opens Dive full screen, like an app') : ''}
+      <h2 class="grp">Version</h2>${versions()}
       <h2 class="grp">Connected to</h2><div class="li"><span>${esc(s.phone?.mac || 'Your Mac')}<small>${prefs.mode === 'wifi' ? 'On this Wi-Fi only' : 'Over Tailscale, from any network'}</small></span></div><button type="button" class="li" data-act="bye"><span class="danger">Disconnect this phone</span></button></div>`);
   },
   model() {

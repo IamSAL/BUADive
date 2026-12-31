@@ -28,6 +28,9 @@ const MAX_COMMAND: usize = 64 * 1024;
 static ANDROID_APP: LazyLock<bool> = LazyLock::new(|| std::env::current_exe().ok()
     .and_then(|exe| Some(exe.parent()?.parent()?.join("Resources/BUA-Dive.apk").is_file())).unwrap_or(false));
 
+static ANDROID_VERSION: LazyLock<Value> = LazyLock::new(|| super::assets::android_app_version()
+    .map_or(Value::Null, |(version, build)| json!({ "version": version, "build": build })));
+
 #[derive(Deserialize)]
 struct Text { id: String, text: String }
 #[derive(Deserialize)]
@@ -243,6 +246,8 @@ pub(super) fn state(phone: &Phone) -> Value {
         "screen_sharing": mac::screen_sharing(),
         "android_app": *ANDROID_APP,
         "version": super::assets::version(),
+        "app": { "version": env!("CARGO_PKG_VERSION"), "build": env!("BUADIVE_BUILD").parse().unwrap_or(0u32) },
+        "android_version": *ANDROID_VERSION,
     })
 }
 
@@ -381,7 +386,7 @@ mod tests {
         let _alone = alone().await;
         let phone = phone();
         let state = body(&call(&phone, "GET", "/api/state", "").await);
-        for key in ["running", "activity", "detail", "locked", "thread", "queue", "approval", "speech", "monitors", "screen_sharing", "android_app", "version"] {
+        for key in ["running", "activity", "detail", "locked", "thread", "queue", "approval", "speech", "monitors", "screen_sharing", "android_app", "version", "app", "android_version"] {
             assert!(state.as_object().unwrap().contains_key(key), "{key}");
         }
         assert_eq!((&state["activity"], &state["thread"]), (&json!("Ready"), &json!({ "id": null, "turns": [] })));

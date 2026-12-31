@@ -27,7 +27,7 @@ sed "s/@VERSION@/$version/g" scripts/Info.plist > "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 
 apk=android/dist/BUA-Dive.apk
-[ ! -f "$apk" ] || cp "$apk" "$app/Contents/Resources/"
+[ ! -f "$apk" ] || cp "$apk" "${apk%.apk}.version" "$app/Contents/Resources/"
 
 # The hardened runtime is required for notarization and keeps other programs from loading code into
 # BUA Dive to use its permissions. The entitlements allow the microphone and the voice libraries,

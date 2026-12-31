@@ -76,3 +76,10 @@ pub(super) fn android_app() -> Option<PathBuf> {
     let file = std::env::current_exe().ok()?.parent()?.parent()?.join("Resources/BUA-Dive.apk");
     file.is_file().then_some(file)
 }
+
+/// Its version and build, which `package-android.sh` writes down next to it.
+pub(crate) fn android_app_version() -> Option<(String, u32)> {
+    let about = std::fs::read_to_string(android_app()?.with_extension("version")).ok()?;
+    let (version, build) = about.trim().split_once(' ')?;
+    Some((version.to_owned(), build.parse().ok()?))
+}

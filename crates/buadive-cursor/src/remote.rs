@@ -1,6 +1,6 @@
 //! What a phone needs to control this Mac: its picture as H.264, and its mouse and keyboard.
 use objc2_core_foundation::{CFBoolean, CFNumber, CFString, CFType};
-use objc2_core_graphics::{CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGGetActiveDisplayList, CGMainDisplayID, CGSessionCopyCurrentDictionary};
+use objc2_core_graphics::{CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGEventSource, CGEventSourceStateID, CGEventType, CGGetActiveDisplayList, CGMainDisplayID, CGSessionCopyCurrentDictionary};
 use std::sync::Arc;
 
 mod capture;
@@ -122,6 +122,13 @@ impl View {
             .map(|d| Part { display: d.id, x: even(d.x - left), y: even(d.y - top), w: size(d.w), h: size(d.h) }).collect();
         Some(Self { monitor: monitor.map(|_| shown[0].id), w: size(pw), h: size(ph), x: left - corner.0, y: top - corner.1, pw, ph, parts })
     }
+}
+
+/// Since the last input from anyone at the Mac, a phone or a program.
+pub fn unused() -> std::time::Duration {
+    // kCGAnyInputEventType
+    let seconds = CGEventSource::seconds_since_last_event_type(CGEventSourceStateID::CombinedSessionState, CGEventType(u32::MAX));
+    std::time::Duration::try_from_secs_f64(seconds).unwrap_or_default()
 }
 
 /// Also while another user is at the Mac.

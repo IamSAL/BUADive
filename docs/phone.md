@@ -69,7 +69,9 @@ State {
   approval: {id, action, target, detail}|null,
   speech: {id, label, claude: bool, download: {id, percent}|null, error: {id, message}|null},
   monitors: [{id, main, x, y, w, h}],      // points, same space as the live screen
-  screen_sharing: bool, android_app: bool, version: string
+  screen_sharing: bool, android_app: bool, version: string,
+  app: { version, build },                       // of the Mac app
+  android_version: { version, build } | null     // of the Android app it carries
 }
 Thread { id: string|null, turns: [{id, you, dive: string|null, ok: bool|null, at: unix_ms}] }
 ```
@@ -110,4 +112,4 @@ Live talk is cut into sentences, and each one becomes an ordinary voice message 
 
 ## Bridge offered by the Android app
 
-`window.DiveApp`, absent elsewhere: `version()`, `notifications()` → `"on"|"off"|"blocked"`, `askNotifications()`, `background()` → bool, `askBackground()`, `openSettings()`, `setAlerts(approvals: bool, finished: bool)`, `alerts()` → JSON `{"approvals","finished"}`, `keepAwake(on: bool)`, `scan()`, `forget()`, and three that replace browser features a WebView lacks: `clipboard()` → the phone's copied text, `speak(text, language)` with a two-letter language, using only voices stored on the phone, `stopSpeaking()`. After any permission question the app calls `window.diveAppChanged?.()`. After `speak` has read everything, or can't, it calls `window.diveAppSpoke?.(ok: bool)`; `stopSpeaking()` and a newer `speak` end it without that call. Every method throws unless the paired Mac's page is loaded, so also after `forget()`.
+`window.DiveApp`, absent elsewhere: `version()`, `build()`, `notifications()` → `"on"|"off"|"blocked"`, `askNotifications()`, `background()` → bool, `askBackground()`, `openSettings()`, `setAlerts(approvals: bool, finished: bool)`, `alerts()` → JSON `{"approvals","finished"}`, `keepAwake(on: bool)`, `scan()`, `forget()`, and three that replace browser features a WebView lacks: `clipboard()` → the phone's copied text, `speak(text, language)` with a two-letter language, using only voices stored on the phone, `stopSpeaking()`. After any permission question the app calls `window.diveAppChanged?.()`. After `speak` has read everything, or can't, it calls `window.diveAppSpoke?.(ok: bool)`; `stopSpeaking()` and a newer `speak` end it without that call. Every method throws unless the paired Mac's page is loaded, so also after `forget()`.

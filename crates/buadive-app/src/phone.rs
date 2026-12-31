@@ -22,7 +22,7 @@ use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
 mod actions;
-mod assets;
+pub(crate) mod assets;
 #[cfg(target_os = "macos")]
 mod control;
 mod live;

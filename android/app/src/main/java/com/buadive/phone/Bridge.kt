@@ -21,6 +21,9 @@ class Bridge(private val app: MainActivity, private val store: Store) {
     fun version(): String = answer { BuildConfig.VERSION_NAME }
 
     @JavascriptInterface
+    fun build(): Int = answer { BuildConfig.BUILD }
+
+    @JavascriptInterface
     fun notifications(): String = answer {
         when {
             store.notificationsOn() -> "on"

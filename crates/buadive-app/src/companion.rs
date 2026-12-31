@@ -3037,7 +3037,7 @@ fn build_models_pane(s: &CompanionState, k: &Kit, cx: &Cx<CompanionState>) -> El
             PAGE_UPDATES => {
                 let ready = crate::updates::ready();
                 let busy = s.live_status.running || s.voice_ui.listening || s.test_running || s.connecting.is_some() || s.installing.is_some();
-                section_card(concat!("BUA Dive  ·  ", env!("CARGO_PKG_VERSION")), col().gap(14.)
+                section_card(concat!("BUA Dive  ·  ", env!("CARGO_PKG_VERSION"), "  ·  build ", env!("BUADIVE_BUILD")), col().gap(14.)
                     .child(field_label(if s.checking { "Checking GitHub…" } else { &s.update_status }))
                     .child(field_label(if ready && busy { "Finish your task and turn off the microphone to restart." }
                         else { "Checks every six hours. Installed copies update when you quit." }))
@@ -3048,7 +3048,16 @@ fn build_models_pane(s: &CompanionState, k: &Kit, cx: &Cx<CompanionState>) -> El
             }
             _ => active_card,
         })
+        .child(field_label(&versions()))
         .child(field_label(s.toast.as_deref().unwrap_or("")))
+}
+
+fn versions() -> String {
+    let app = concat!("BUA Dive ", env!("CARGO_PKG_VERSION"), ", build ", env!("BUADIVE_BUILD"));
+    match crate::phone::assets::android_app_version() {
+        Some((version, build)) => format!("{app}  ·  Android app for phones {version}, build {build}"),
+        None => app.into(),
+    }
 }
 
 #[allow(dead_code)]

@@ -32,4 +32,6 @@ mkdir -p android/dist
     android/app/build/outputs/apk/release/app-release-unsigned.apk
 "$tools/apksigner" verify android/dist/BUA-Dive.apk
 "$tools/aapt2" dump badging android/dist/BUA-Dive.apk | head -1
+"$tools/aapt2" dump badging android/dist/BUA-Dive.apk |
+    sed -n "s/^package:.*versionCode='[0-9]*\([0-9]\{5\}\)' versionName='\([^']*\)'.*/\2 \1/p" > android/dist/BUA-Dive.version
 shasum -a 256 android/dist/BUA-Dive.apk

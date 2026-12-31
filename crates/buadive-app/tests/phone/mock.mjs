@@ -23,7 +23,7 @@ export class Mock {
     this.models = [['cohere', 'Cohere Transcribe 2 Nano', '14 languages. Fast.', 300, true], ['whisper', 'Whisper v3', 'English. Slower, hears the whole sentence.', 1500, true], ['gigaam', 'GigaAM v4', 'Russian and English.', 220, false]].map(([id, label, about, mb, installed]) => ({ id, label, about, mb, installed, active: id === 'cohere' }));
     this.phone = { name: 'Test phone', mode: 'tailscale', mac: 'Test Mac', pin: null };
     this.state = { running: false, activity: 'Ready', detail: null, locked: false, thread: { id: 't1', turns: [turn('Open my calendar', 'Your calendar is open.', Date.now() - 60000)] }, approval: null, queue: [], control: false,
-      speech: { id: 'cohere', label: 'Cohere Transcribe 2 Nano', claude: false, download: null, error: null }, monitors: [{ id: 1, main: true, x: 0, y: 0, w: 1440, h: 900 }], screen_sharing: true, android_app: true, version: '1' };
+      speech: { id: 'cohere', label: 'Cohere Transcribe 2 Nano', claude: false, download: null, error: null }, monitors: [{ id: 1, main: true, x: 0, y: 0, w: 1440, h: 900 }], screen_sharing: true, app: { version: '4.0.0', build: 640 }, android_version: { version: '4.0.0', build: 638 }, android_app: true, version: '1' };
     this.past = [{ id: 'p1', title: 'Rename the photos on my desktop', count: 3, at: Date.now() - 20 * 60000, turns: [turn('Rename the photos on my desktop', 'Renamed 12 photos.')] }, { id: 'p2', title: 'Turn on Do Not Disturb', count: 1, at: Date.now() - 3600000, turns: [turn('Turn on Do Not Disturb', 'Done.')] }];
   }
   /** Takes the first free port from `port` on, and says which. */
