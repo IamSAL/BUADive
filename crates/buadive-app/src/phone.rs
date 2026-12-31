@@ -137,6 +137,19 @@ pub async fn run(phone: Phone) {
     supervise(phone, config, Arc::clone(&setup::ACCESS), Machine::this()).await;
 }
 
+/// For the uninstaller: no phone keeps its access, and Tailscale stops sharing Dive.
+#[cfg(windows)]
+pub async fn forget() {
+    forget_on(&Machine::this()).await;
+}
+
+#[cfg(any(windows, test))]
+async fn forget_on(machine: &Machine) {
+    net::withdraw(machine).await;
+    let _ = std::fs::remove_file(machine.dir.join("phones.json"));
+    let _ = std::fs::remove_dir_all(machine.dir.join("phone-certificates"));
+}
+
 async fn supervise<A: App>(app: A, config: Arc<RwLock<AppConfig>>, access: Arc<Access>, machine: Machine) {
     let mut listening: Option<(Route, JoinSet<()>)> = None;
     loop {

@@ -25,8 +25,7 @@ const MAX_CLIPBOARD: usize = 1 << 20;
 const MAX_COMMAND: usize = 64 * 1024;
 
 /// Whether this build carries the Android app, which `/app.apk` serves.
-static ANDROID_APP: LazyLock<bool> = LazyLock::new(|| std::env::current_exe().ok()
-    .and_then(|exe| Some(exe.parent()?.parent()?.join("Resources/BUA-Dive.apk").is_file())).unwrap_or(false));
+static ANDROID_APP: LazyLock<bool> = LazyLock::new(|| super::assets::android_app().is_some());
 
 static ANDROID_VERSION: LazyLock<Value> = LazyLock::new(|| super::assets::android_app_version()
     .map_or(Value::Null, |(version, build)| json!({ "version": version, "build": build })));

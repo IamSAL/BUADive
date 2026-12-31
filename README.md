@@ -108,7 +108,11 @@ Open the companion timeline to inspect the utterance, steering updates, UI snaps
 3. Choose **Install voice** or continue with text. The default voice pack includes **Cohere Transcribe 2 Nano (Q4_K_M, 14 languages)** (with **Moonshine Medium**, **GigaAM v4** and **Qwen3-ASR** also selectable in **Settings → Voice**) and **Silero VAD** to detect when you start and stop speaking. The installer verifies SHA-256 hashes for models, transcribe.cpp and ONNX Runtime before installing them in `%LOCALAPPDATA%\BUADive-Computer\voice-0.6`.
 4. Choose one provider and sign in using its own interface. Onboarding offers Codex and Antigravity. **Settings → Providers** also offers Claude Code, OpenCode and setup guides for other tools. The install buttons use Windows Package Manager and accept its package and source agreements. Windows may ask to approve runtime dependencies. If WinGet is missing, install Microsoft App Installer when prompted, then retry. For direct API access, enter your key in **Model** and select a matching model. Keys are saved in the local configuration file.
 
-Speech recognition runs locally. Model-based commands send the transcript, relevant screen context and requested screenshots to the selected provider. Only use the app on content you are comfortable sharing. The installer is unsigned.
+Speech recognition runs locally. Model-based commands send the transcript, relevant screen context and requested screenshots to the selected provider. Only use the app on content you are comfortable sharing.
+
+The installer is unsigned, so Windows may say “Windows protected your PC”. If you downloaded it from the page above, choose **More info**, then **Run anyway**. It installs for your user only and needs no administrator rights.
+
+To remove the app, quit it from its tray icon, then choose **Uninstall** for BUA Dive in Windows **Settings → Apps → Installed apps**. This also ends starting at sign-in, the access of all paired phones and Dive's entry in `tailscale serve`. Settings and voice files stay in `%APPDATA%\BUADive-Computer` and `%LOCALAPPDATA%\BUADive-Computer`. If you allowed Dive in Windows Firewall, that rule stays too, because removing it needs an administrator.
 
 ### Speak Russian
 
@@ -203,6 +207,12 @@ On a Mac, `cargo build --locked --release --workspace` and `cargo test --locked 
 ## Packaging and releases
 
 Run `.\scripts\package.ps1` from the repository root to create `target\release\BUA-Dive-Setup.exe`. Keep that filename when distributing it. Running `buadive.exe` directly starts the portable version.
+
+Version and build number are in the file's properties, in Windows' list of installed apps and in **Settings → Updates**. The build number counts the commits, so build from a full clone or set `BUADIVE_BUILD`.
+
+To offer the Android app to phones, the installer has to carry it. Make `BUA-Dive.apk` and `BUA-Dive.version` with `scripts/package-android.sh` on the computer that has the signing key, copy both to the PC and run `.\scripts\package.ps1 -Apk path\to\BUA-Dive.apk`, or put them in `android\dist`. The release workflow has no signing key, so its installer comes without the Android app, and installing it over one that had the app takes the offer away.
+
+Check an installer with `powershell -File .\scripts\test-setup.ps1 -Setup .\target\release\BUA-Dive-Setup.exe`, and `-Apk` if it carries the Android app.
 
 On a Mac, run `./scripts/package-mac.sh` to create `target/release/BUA-Dive-macOS-arm64.dmg` and the `.zip` that the updater downloads. Set `SIGN_IDENTITY` and `NOTARY_PROFILE` to sign and notarize it for distribution.
 

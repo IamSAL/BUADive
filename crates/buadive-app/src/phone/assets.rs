@@ -82,9 +82,13 @@ fn kind(name: &str) -> &'static str {
     }
 }
 
-/// The Android app inside the Mac app, if this build has one.
+/// The Android app inside the Mac app, or next to the installed one on Windows, if this build has one.
 pub(super) fn android_app() -> Option<PathBuf> {
-    let file = std::env::current_exe().ok()?.parent()?.parent()?.join("Resources/BUA-Dive.apk");
+    let program = std::env::current_exe().ok()?;
+    #[cfg(target_os = "macos")]
+    let file = program.parent()?.parent()?.join("Resources/BUA-Dive.apk");
+    #[cfg(windows)]
+    let file = program.with_file_name("BUA-Dive.apk");
     file.is_file().then_some(file)
 }
 
