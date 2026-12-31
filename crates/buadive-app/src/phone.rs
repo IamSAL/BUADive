@@ -6,7 +6,7 @@
 //! phones get further than the interface itself. Every connection carries one request.
 use anyhow::Result;
 use buadive_agent::AgentHarness;
-use buadive_core::{AppConfig, SteeringHub};
+use buadive_core::{AppConfig, DEVICE, SteeringHub};
 use buadive_voice::VoiceEngine;
 use parking_lot::RwLock;
 use serde_json::{Value, json};
@@ -295,7 +295,7 @@ async fn answer<A: App>(stream: &mut (impl AsyncRead + AsyncWrite + Unpin + Send
         // A phone that disconnects itself still gets its answer.
         biased;
         answer = timeout(REPLY_TIME, site.respond(request, visitor, from)) => answer
-            .unwrap_or_else(|_| Reply::error("503 Service Unavailable", "Your Mac took too long to answer. Try again.").into()),
+            .unwrap_or_else(|_| Reply::error("503 Service Unavailable", format!("Your {DEVICE} took too long to answer. Try again.")).into()),
         () = gone => pair::refused(true),
     })
 }
@@ -390,11 +390,11 @@ impl<A: App> Site<A> {
         let refuse = |message: &str| Err(Reply::error("403 Forbidden", message).into());
         // A website that points its own name at this Mac must not get in.
         if !header("host").is_some_and(|host| host.eq_ignore_ascii_case(&self.route.host)) {
-            return refuse("Open Dive with the code on your Mac, under Settings, Phone.");
+            return refuse(&format!("Open Dive with the code on your {DEVICE}, under Settings, Phone."));
         }
         if let Via::Tailscale(owner) = &self.route.via
             && !header("tailscale-user-login").is_some_and(|login| login.eq_ignore_ascii_case(owner)) {
-            return refuse("Open this page through Tailscale, signed in with the same account as this Mac.");
+            return refuse(&format!("Open this page through Tailscale, signed in with the same account as this {DEVICE}."));
         }
         let (sends, socket) = (request.method != "GET", socket::wanted(request));
         // Another website can send a request here, but not with this header.

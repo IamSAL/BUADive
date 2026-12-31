@@ -1,5 +1,6 @@
 //! Commands the user kept, shared by every phone.
 use anyhow::{Context, Result, ensure};
+use buadive_core::DEVICE;
 use std::path::{Path, PathBuf};
 
 const MOST: usize = 100;
@@ -10,10 +11,11 @@ pub fn path() -> PathBuf {
 }
 
 pub fn read(path: &Path) -> Result<Vec<String>> {
+    let failed = || format!("Couldn't read your saved commands on the {DEVICE}.");
     match std::fs::read(path) {
-        Ok(raw) => serde_json::from_slice(&raw).context("Couldn't read your saved commands on the Mac."),
+        Ok(raw) => serde_json::from_slice(&raw).with_context(failed),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e).context("Couldn't read your saved commands on the Mac."),
+        Err(e) => Err(e).with_context(failed),
     }
 }
 

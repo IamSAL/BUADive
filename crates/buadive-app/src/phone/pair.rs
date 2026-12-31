@@ -5,6 +5,7 @@ use super::{Answer, Reply};
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use buadive_core::DEVICE;
 use parking_lot::Mutex;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -228,7 +229,7 @@ impl Access {
         let Some(phone) = s.book.phones.iter_mut().find(|p| p.id == visitor.id && !p.control) else { return };
         phone.control = true;
         if let Err(e) = self.save(&mut s) {
-            tracing::warn!("That a phone may control this Mac was not saved, so it has to sign in again after a restart: {e:#}");
+            tracing::warn!("That a phone may control this {DEVICE} was not saved, so it has to sign in again after a restart: {e:#}");
         }
     }
 
@@ -271,7 +272,7 @@ impl Access {
         if s.code.take_if(|(right, until)| right == code && !until.passed() && watched).is_none() {
             s.wrong.entry(from).or_insert((0, now)).0 += 1;
             return Reply::json("410 Gone", json!({
-                "error": "This code has expired. Scan the new one in Dive on your Mac, under Settings, Phone.", "reason": "expired",
+                "error": format!("This code has expired. Scan the new one in Dive on your {DEVICE}, under Settings, Phone."), "reason": "expired",
             })).into();
         }
         let ask = Ask {
@@ -341,7 +342,7 @@ impl Access {
         if let Err(e) = add(&mut s.book, hash(&token)).and_then(|()| self.save(s)) {
             s.book.phones = before;
             tracing::error!("A phone was not connected: {e:#}");
-            return Err(Reply::error("500 Internal Server Error", "Your Mac couldn't save this phone. Free some disk space, then scan again.").into());
+            return Err(Reply::error("500 Internal Server Error", format!("Your {DEVICE} couldn't save this phone. Free some disk space, then scan again.")).into());
         }
         Ok(cookie(&token, 365 * 24 * 60 * 60))
     }
@@ -380,9 +381,9 @@ impl Access {
 
 pub(super) fn refused(removed: bool) -> Answer {
     let (error, reason) = if removed {
-        ("This phone was removed in Dive on your Mac. To connect again, scan the code under Settings, Phone.", "removed")
+        (format!("This phone was removed in Dive on your {DEVICE}. To connect again, scan the code under Settings, Phone."), "removed")
     } else {
-        ("Scan the code in Dive on your Mac, under Settings, Phone.", "unpaired")
+        (format!("Scan the code in Dive on your {DEVICE}, under Settings, Phone."), "unpaired")
     };
     Reply::json("401 Unauthorized", json!({ "error": error, "reason": reason })).into()
 }

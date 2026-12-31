@@ -3,7 +3,7 @@
 use super::super::{Phone, Reply};
 use super::mac;
 use anyhow::Context;
-use buadive_core::{SteerEvent, SteerSignal, SteeringHub, TraceEventKind, TraceStore};
+use buadive_core::{DEVICE, SteerEvent, SteerSignal, SteeringHub, TraceEventKind, TraceStore};
 use buadive_voice::{classify_speech_signal, is_cancel_command, next_session};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -18,7 +18,8 @@ use tokio::sync::Notify;
 const MOST: usize = 50;
 /// A command this old may no longer be wanted by the time someone unlocks the Mac. The same as on the phone.
 const STALE: Duration = Duration::from_secs(15 * 60);
-const LOCKED: &str = "Your Mac is locked. Unlock it, then ask again.";
+const LOCKED: &str = if cfg!(target_os = "macos") { "Your Mac is locked. Unlock it, then ask again." }
+    else { "Your PC is locked. Unlock it, then ask again." };
 /// Between two recordings, so the microphone at the Mac can catch up with what was said there.
 const PAUSE: Duration = Duration::from_millis(200);
 
@@ -117,7 +118,7 @@ impl Line {
         self.messages.retain(|m| m.started.is_none_or(|session| !shown(desk.traces, session)));
         if !desk.locked && self.locked {
             for m in self.messages.iter_mut().filter(|m| m.waits() && m.at.elapsed().is_ok_and(|age| age > STALE)) {
-                m.fail("Your Mac was locked for a while, so Dive hasn't done this. Send it again if you still want it.");
+                m.fail(format!("Your {DEVICE} was locked for a while, so Dive hasn't done this. Send it again if you still want it."));
             }
         }
         self.locked = desk.locked;
@@ -196,7 +197,7 @@ impl Queue {
         // The lock is held, so a message that arrives a moment later also comes later.
         let sound = keep(pcm).map_err(|e| {
             tracing::warn!("Could not keep a recording: {e:#}");
-            Reply::error("503 Service Unavailable", "Your Mac couldn't keep this recording. Its disk may be full.")
+            Reply::error("503 Service Unavailable", format!("Your {DEVICE} couldn't keep this recording. Its disk may be full."))
         })?;
         line.push(desk, from, id, None, Some(sound), known);
         line.settle(desk);
