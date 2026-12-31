@@ -114,7 +114,7 @@ export class LiveScreen {
       // The Mac let go of every key when the line broke, and these are still held here.
       opened: () => { if (this.video) for (const { keysym } of this.keys.down.values()) this.fast.input({ t: 'key', k: keysym, down: true }); },
       waiting: () => this.waits(),
-      closed: code => this.slow(code),
+      closed: (code, said) => this.slow(code, said),
     });
     fast.holding = () => !!this.pressed || this.keys.down.size > 0;
     this.ask();
@@ -185,7 +185,7 @@ export class LiveScreen {
     return far(p, this.within(p)) > 1 ? null : p;
   }
 
-  slow(code) {
+  slow(code, said) {
     const { fast } = this;
     this.letGo();
     this.fast = this.video = null;
@@ -199,7 +199,7 @@ export class LiveScreen {
     }
     if (code === 4003) this.control = false;
     if (code === 4004) this.locked = true;
-    if (code === 'unable') this.unable = true;
+    if (code === 'unable') this.unable = said || 'no reason given';
     if (this.rfb?._rfbConnectionState === 'connected') return this.state === 'connecting' && this.ready();
     if (!this.rfb) this.share();
   }
@@ -277,9 +277,17 @@ export class LiveScreen {
     });
   }
 
+  /// Why this is Screen Sharing's slower picture.
+  why() {
+    if (this.locked) return '';
+    if (!plays()) return "This phone's browser can't play fast video. Update Chrome and Android System WebView.";
+    if (this.unable) return `This phone couldn't play fast video (${this.unable}).`;
+    return this.plain ? 'You chose Screen Sharing.' : "Your Mac hasn't allowed fast video for this phone yet.";
+  }
+
   ready() {
     clearTimeout(this.patience);
-    this.status('live');
+    this.status('live', { why: this.why() });
     if (document.activeElement === document.body) this.keys.focus();
   }
 

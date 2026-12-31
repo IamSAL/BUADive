@@ -87,7 +87,7 @@ async function clicksAt(x, y) {
 
 test('asks for a name and password, signs in and shows the picture', async () => {
   await live();
-  assert.deepEqual(await status(), [{ kind: 'connecting' }, { kind: 'signin' }, { kind: 'connecting' }, { kind: 'live' }]);
+  assert.deepEqual(await status(), [{ kind: 'connecting' }, { kind: 'signin' }, { kind: 'connecting' }, { kind: 'live', why: "Your Mac hasn't allowed fast video for this phone yet." }]);
   const colour = await page.evaluate(() => [...document.querySelector('.vnc-stage canvas').getContext('2d').getImageData(3000, 1900, 1, 1).data]);
   assert.deepEqual(colour, [0x24, 0x50, 0x6e, 255]);
   assert.deepEqual(problems, []);

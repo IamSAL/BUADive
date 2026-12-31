@@ -232,6 +232,35 @@ test('a phone that cannot play the video uses Screen Sharing', async () => {
   await call('signIn', mac.user, mac.password);
   await until('live');
   assert.ok(await page.evaluate(() => !live.video));
+  assert.match(await page.evaluate(() => window.seen.status.at(-1).why), /couldn't play fast video \(no\)/);
+});
+
+for (const keeps of [1, 6]) test(`a phone that keeps ${keeps} pictures back still shows the last one at once`, async () => {
+  await open({ set: { delay: 5, speed: 40e6 }, setup: `{
+    const Real = VideoDecoder, keeps = ${keeps};
+    window.VideoDecoder = class {
+      constructor(on) { this.kept = []; this.on = on; this.real = new Real({ error: on.error, output: f => { this.kept.push(f); while (this.kept.length > keeps) on.output(this.kept.shift()); } }); }
+      static isConfigSupported(c) { return Real.isConfigSupported(c); }
+      get state() { return this.real.state; }
+      get decodeQueueSize() { return this.real.decodeQueueSize; }
+      configure(c) { this.real.configure(c); }
+      decode(c) { this.real.decode(c); }
+      async flush() { window.flushes = (window.flushes ?? 0) + 1; await this.real.flush(); while (this.kept.length) this.on.output(this.kept.shift()); }
+      close() { for (const f of this.kept) f.close(); this.real.close(); }
+    };
+  }` });
+  await sleep(700);
+  const before = await page.evaluate(() => window.flushes ?? 0);
+  fast.take();
+  for (let i = 0; i < 4; i++) {
+    const from = fast.sent.length, at = performance.now();
+    fast.changed = true;
+    await seen(() => fast.sent.length > from && fast.acks.some(a => a.n > from), 'the change was shown');
+    assert.ok(fast.acks.find(a => a.n > from).when - at < 100 + keeps * 40, `${fast.acks.find(a => a.n > from).when - at} ms`);
+    await sleep(500);
+  }
+  assert.equal(await page.evaluate(() => window.flushes ?? 0), before, 'nothing had to be forced out');
+  assert.deepEqual(fast.events.filter(e => e.t === 'key frame'), []);
 });
 
 const hide = on => page.evaluate(on => { Object.defineProperty(document, 'hidden', { value: on, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); }, on);

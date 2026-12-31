@@ -12,14 +12,14 @@ export class Fast {
   /// `on` has `video(v)` when the Mac describes its picture, `shown(v)` after each one drawn,
   /// `cursor(at)`, `opened()` on each new line, `waiting()` when the line broke and is being made
   /// again, and `closed(code)` when it will not be: a code from the contract, or "unable" when this
-  /// phone can't play the video.
+  /// phone can't play the video, with what it said.
   constructor(on) {
     this.on = on;
     this.canvas = document.createElement('canvas');
     this.canvas.className = 'vnc-video';
     this.pen = this.canvas.getContext('2d', { alpha: false });
     this.due = new Map();
-    this.way = this.fails = this.tries = this.heard = this.spoke = this.waits = 0;
+    this.last = this.worth = this.way = this.fails = this.tries = this.heard = this.spoke = this.waits = 0;
     this.holding = () => false;
     this.watch = setInterval(() => this.check(), 1000);
   }
@@ -30,6 +30,7 @@ export class Fast {
     clearTimeout(this.again);
     const ws = this.ws = new WebSocket(`${location.protocol === 'http:' ? 'ws' : 'wss'}://${location.host}/api/control`);
     ws.binaryType = 'arraybuffer';
+    this.last = this.worth = 0;
     this.waits = performance.now();
     ws.onopen = () => {
       if (ws !== this.ws) return;
@@ -103,7 +104,7 @@ export class Fast {
       this.say({ t: 'key frame' });
     }
     // The Mac lets go of everything after five silent seconds.
-    if (this.holding()) this.say({ t: 'ack', n: this.last ?? 0 });
+    if (this.holding()) this.say({ t: 'ack', n: this.last });
   }
 
   rest() {
@@ -157,7 +158,7 @@ export class Fast {
     // Phones take the decoder from a page in the background. It is made again on return.
     if (this.resting) return;
     if (e.name === 'NotSupportedError' || ++this.fails % TRIES === 0) this.way++;
-    if (this.way === DECODERS.length) { this.close(); return this.on.closed('unable'); }
+    if (this.way === DECODERS.length) { this.close(); return this.on.closed('unable', e.message); }
     this.prepare();
     this.ask();
   }
@@ -170,8 +171,11 @@ export class Fast {
   }
 
   take(data) {
+    const head = new DataView(data), key = !!(head.getUint8(0) & 1), n = head.getUint32(1);
+    this.say({ t: 'got', n });
+    // The Mac sends the same picture again to push out one the decoder keeps. Only the others have to be seen.
+    if (!(head.getUint8(0) & 2)) this.worth = n;
     if (!this.decoder) return;
-    const head = new DataView(data), key = head.getUint8(0) === 1, n = head.getUint32(1);
     if (key) this.blind = false;
     else if (this.blind) return this.ask();
     this.due.set(n, this.video);
@@ -183,7 +187,7 @@ export class Fast {
 
   /// Some decoders keep the newest pictures until more arrive, and a screen that stopped changing sends none.
   push() {
-    if (!this.due.size || !this.decoder || this.decoder.decodeQueueSize) return;
+    if (this.last >= this.worth || !this.due.size || !this.decoder || this.decoder.decodeQueueSize) return;
     this.blind = true;
     this.decoder.flush().catch(() => { /* its error callback says it */ });
   }

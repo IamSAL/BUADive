@@ -37,6 +37,13 @@ const STILL: Duration = Duration::from_millis(150);
 /// Each pass is clearly sharper than the one before, until there is nothing left to add.
 const PASSES: u32 = 4;
 const SHARP: usize = 1000;
+/// Many phones keep the newest pictures until more arrive, so the same one follows until it was shown.
+const REPEAT: Duration = Duration::from_millis(15);
+const REPEATS: u32 = 24;
+/// More than this on top of what the phone always keeps means that it can't play them as fast as they come.
+const BEHIND: u32 = 4;
+/// A phone that shows nothing for so long isn't slow, it needs more pictures.
+const PLAYING: Duration = Duration::from_millis(150);
 const FAILED: Duration = Duration::from_millis(50);
 /// Asking for a key frame gives up on what is on the way, so not every time.
 const FORGET: Duration = Duration::from_millis(500);
@@ -101,6 +108,9 @@ enum Said {
     KeyFrame,
     Rest,
     Go,
+    /// It arrived.
+    Got { n: u32 },
+    /// It was shown, so it arrived too.
     Ack { n: u32 },
     Move { x: f64, y: f64 },
     Down { b: Side, x: f64, y: f64, clicks: Option<u8> },
@@ -185,6 +195,16 @@ struct Session {
     sharpen: Option<Instant>,
     passes: u32,
     sharpening: bool,
+    /// The last picture worth seeing, what the phone has shown, and what was sent since to push it out.
+    worth: u32,
+    shown: u32,
+    seen: Instant,
+    /// The last one that arrived, and the fewest the phone kept without showing them.
+    got: u32,
+    keeps: u32,
+    repeats: u32,
+    repeating: bool,
+    sent: Instant,
 }
 
 impl Session {
@@ -196,15 +216,17 @@ impl Session {
             starts: 0, retry: None,
             flow: Flow::new(now), number: 0, encoding: false, want_key: true, announced: false, forgot: now - FORGET,
             sharpen: None, passes: 0, sharpening: false,
+            worth: 0, shown: 0, seen: now, got: 0, keeps: u32::MAX, repeats: 0, repeating: false, sent: now,
         }
     }
 
     async fn run(mut self, from_phone: &mut (impl Stream<Item = Result<Message, Error>> + Unpin)) -> Option<CloseFrame> {
         let mut look = tokio::time::interval(LOOK);
         let mut check = tokio::time::interval(CHECK);
+        let mut repeat = tokio::time::interval(REPEAT);
         let mut ping = tokio::time::interval(PING);
         let mut there = Instant::now();
-        for tick in [&mut look, &mut check, &mut ping] { tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay); }
+        for tick in [&mut look, &mut check, &mut ping, &mut repeat] { tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay); }
         loop {
             tokio::select! {
                 // The phone comes last, because only it can always have more to say.
@@ -238,6 +260,8 @@ impl Session {
                     Shot::Stopped { by_user: false } => if let Some(end) = self.failed() { return Some(end); },
                 },
                 _ = look.tick() => self.look(),
+                // `pump` below does it.
+                _ = repeat.tick(), if self.shown < self.worth && self.repeats < REPEATS => {}
                 _ = check.tick() => {
                     if let Some(refused) = refusal(&*self.mac) { return Some(refused); }
                     let changed = self.show.is_some() && !self.resting && self.displays != self.hands.desk.displays();
@@ -302,8 +326,19 @@ impl Session {
                 self.resting = false;
                 false
             }
+            Said::Got { n } => {
+                self.flow.acked(n, Instant::now());
+                if n <= self.number { self.got = self.got.max(n); }
+                false
+            }
             Said::Ack { n } => {
                 self.flow.acked(n, Instant::now());
+                if n <= self.number && n > self.shown {
+                    self.shown = n;
+                    self.seen = Instant::now();
+                    self.got = self.got.max(n);
+                    self.keeps = self.keeps.min(self.got - n);
+                }
                 false
             }
             _ if self.resting => false,
@@ -355,6 +390,7 @@ impl Session {
         self.encoding = false;
         self.sharpen = None;
         self.sharpening = false;
+        self.repeating = false;
         self.flow.forget(false);
     }
 
@@ -388,12 +424,16 @@ impl Session {
     /// Asks for a picture when there is something to show and room for it on the way.
     fn pump(&mut self) {
         if self.number.wrapping_sub(self.written.load(Ordering::Relaxed)) >= WAITING { return; }
+        if self.got - self.shown > self.keeps.saturating_add(BEHIND) && self.seen.elapsed() < PLAYING { return; }
         let Some(camera) = self.camera.as_mut().filter(|_| !self.encoding && self.flow.room()) else { return };
         let sharpen = self.sharpen.is_some_and(|at| at <= Instant::now());
         let ask = Ask { key: self.want_key, again: sharpen || self.want_key, rate: self.flow.rate() };
         // Something new always goes first and is no sharpening.
-        self.sharpening = !camera.take(Ask { again: false, ..ask });
-        self.encoding = !self.sharpening || ask.again && camera.take(ask);
+        let new = camera.take(Ask { again: false, ..ask });
+        let repeat = !new && !ask.again && self.shown < self.worth && self.repeats < REPEATS && self.sent.elapsed() >= REPEAT;
+        self.sharpening = !new && !repeat;
+        self.repeating = repeat;
+        self.encoding = new || (repeat || ask.again) && camera.take(Ask { again: true, ..ask });
     }
 
     fn picture(&mut self, picture: buadive_cursor::remote::Picture) {
@@ -408,13 +448,19 @@ impl Session {
             }).to_string()));
         }
         let now = Instant::now();
-        self.passes = if self.sharpening { self.passes + 1 } else { 0 };
-        let more = !self.sharpening || self.passes < PASSES && picture.data.len() > SHARP;
-        self.sharpen = more.then_some(now + STILL);
-
         self.number = self.number.wrapping_add(1);
+        self.sent = now;
+        if self.repeating {
+            self.repeats += 1;
+        } else {
+            self.worth = self.number;
+            self.repeats = 0;
+            self.passes = if self.sharpening { self.passes + 1 } else { 0 };
+            let more = !self.sharpening || self.passes < PASSES && picture.data.len() > SHARP;
+            self.sharpen = more.then_some(now + STILL);
+        }
         let mut frame = Vec::with_capacity(13 + picture.data.len());
-        frame.push(picture.key.into());
+        frame.push(u8::from(picture.key) | u8::from(self.repeating) << 1);
         frame.extend(self.number.to_be_bytes());
         frame.extend(picture.at.to_be_bytes());
         frame.extend(picture.data);

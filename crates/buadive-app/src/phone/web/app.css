@@ -94,6 +94,7 @@ p.said { margin:0; font-size:1.1875rem; line-height:1.3; font-weight:600; letter
 .seg { display:flex; background:var(--raised); border-radius:12px; min-width:0; overflow-x:auto; scrollbar-width:none; } .phone .seg button:focus-visible { outline-offset:-2px; } .phone .seg button { flex:1 0 auto; min-width:44px; height:44px; padding:0 9px; border-radius:9px; font-size:.875rem; font-weight:600; color:var(--muted); } .phone .seg [aria-pressed=true] { background:var(--text); color:#080808; }
 .sent { position:absolute; left:50%; bottom:14px; transform:translateX(-50%); background:#09090bf0; border-radius:10px; padding:7px 14px; font-weight:600; z-index:2; white-space:nowrap; pointer-events:none; }
 /* Where the line under the picture has no room, its news goes on the picture. */
+.sent.why { width:max-content; max-width:calc(100% - 24px); text-align:center; white-space:normal; overflow-wrap:anywhere; }
 .sent.now { display:none; top:14px; bottom:auto; width:max-content; max-width:calc(100% - 24px); text-align:center; white-space:normal; } .livescr:is(.keys,:has(.dock[data-rec])) .sent.now { display:block; }
 .state { position:absolute; inset:0; display:grid; place-content:safe center; justify-items:center; gap:6px; text-align:center; padding:20px; background:#050507; overflow:auto; } .state b { font-weight:600; font-size:1.125rem; } .state span { color:var(--muted); font-size:.9375rem; max-width:32ch; } .state .wb { margin-top:12px; }
 

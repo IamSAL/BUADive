@@ -86,12 +86,12 @@ From the Mac, text frames are JSON and binary frames are pictures.
 
 - `{"t":"video","codec":"avc1.…","w","h","monitor":id,"x","y","pw","ph"}` before the first picture and whenever the size, monitor or encoder changes. `w`,`h` are pixels in the video, `x`,`y`,`pw`,`ph` the shown part of the desktop in points.
 - `{"t":"cursor","x","y"}` in points, when the Mac's cursor moved for another reason than this phone. The cursor is never in the picture.
-- Binary: `u8` 1 for a key frame, `u32` big-endian number, `u64` big-endian capture time in microseconds, then H.264 in Annex B with SPS and PPS before each key frame. No B-frames.
+- Binary: `u8` with 1 for a key frame and 2 for the same picture again, `u32` big-endian number, `u64` big-endian capture time in microseconds, then H.264 in Annex B with SPS and PPS before each key frame. No B-frames.
 
 From the phone, JSON:
 
 - `{"t":"show","monitor":id|"all","max":pixels}` first, and to change monitor. `max` is the longest side worth sending. `{"t":"key frame"}` after a decoder error. `{"t":"rest"}` and `{"t":"go"}` while hidden.
-- `{"t":"ack","n":number}` for each shown picture. The Mac keeps few pictures on the way, drops old ones instead of queueing, and lowers the bitrate when acks fall behind.
+- `{"t":"got","n":number}` for each picture that arrived and `{"t":"ack","n":number}` for each one shown. The Mac keeps few pictures on the way, drops old ones instead of queueing, and lowers the bitrate when `got` falls behind. Many phones keep the newest pictures until more arrive, so after a change the Mac sends the same picture again, up to 24 times, until the changed one was shown. It waits when a phone falls further behind than it always is.
 - `{"t":"move","x","y"}`, `{"t":"down"|"up","b":"left"|"right","x","y","clicks":1|2|3}`, `{"t":"scroll","dx","dy"}` in points; positive moves the content right and down, as under a finger. A move with a button down drags.
 - `{"t":"key","k":name,"down":bool}` with the names on the key rows (`"⌘"`, `"⌥"`, `"⌃"`, `"⇧"`, `"Esc"`, `"Tab"`, `"Space"`, `"Return"`, `"←"`, `"F5"`, …) or one character for its key on a US layout; `{"t":"text","s"}` types any text.
 - Everything held is let go when the socket closes, rests, or is silent for five seconds. A phone that connects again presses the keys it still holds once more.

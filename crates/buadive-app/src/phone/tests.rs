@@ -979,7 +979,7 @@ mod fast {
                 loop {
                     match self.0.next().await {
                         Some(Ok(Message::Text(text))) => return Told::Say(serde_json::from_str(&text).unwrap()),
-                        Some(Ok(Message::Binary(b))) => return Told::Picture { key: b[0] == 1, n: u32::from_be_bytes(b[1..5].try_into().unwrap()), len: b.len() },
+                        Some(Ok(Message::Binary(b))) => return Told::Picture { key: b[0] & 1 == 1, n: u32::from_be_bytes(b[1..5].try_into().unwrap()), len: b.len() },
                         Some(Ok(Message::Close(why))) => return Told::Closed(why.map_or(0, |w| w.code.into())),
                         Some(Ok(_)) => {}
                         other => panic!("{other:?}"),
@@ -1091,6 +1091,51 @@ mod fast {
         let (said, key, _) = phone.picture().await;
         assert_eq!((&said.last().unwrap()["pw"], key), (&json!(1000.), true), "a display was taken away");
         assert_eq!(fake.running(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_picture_the_phone_keeps_is_followed_until_it_shows() {
+        let (mac, cookie) = ready("OnePlus").await;
+        let mut phone = showing(&mac, &cookie).await;
+        // This phone shows a picture only when three more have arrived.
+        let (mut n, mut last) = (1, 0);
+        let at = Instant::now();
+        while last < 1 {
+            phone.say(json!({ "t": "got", "n": n })).await;
+            if n > 3 { last = n - 3; phone.say(json!({ "t": "ack", "n": last })).await; }
+            if last < 1 { n = phone.picture().await.2; }
+        }
+        assert!(n == 4 && at.elapsed() < Duration::from_millis(130), "{n} after {:?}", at.elapsed());
+        assert!(mac.app.mac.asks.lock().iter().skip(1).all(|a| a.again && !a.key));
+    }
+
+    #[tokio::test]
+    async fn a_phone_that_shows_nothing_is_not_followed_for_ever() {
+        let (mac, cookie) = ready("OnePlus").await;
+        let mut phone = showing(&mac, &cookie).await;
+        phone.say(json!({ "t": "got", "n": 1 })).await;
+        let mut last = 1;
+        while let Some(told) = phone.hear(600).await {
+            if let Told::Picture { n, .. } = told { last = n; phone.say(json!({ "t": "got", "n": n })).await; }
+        }
+        assert!((20..150).contains(&last), "{last}");
+    }
+
+    #[tokio::test]
+    async fn a_phone_that_plays_slowly_is_waited_for() {
+        let (mac, cookie) = ready("OnePlus").await;
+        let mut phone = showing(&mac, &cookie).await;
+        phone.say(json!({ "t": "ack", "n": 1 })).await;
+        // All arrive at once, and one is shown every 50 ms.
+        let (mut got, mut shown, mut most, mut next) = (1, 1, 0, Instant::now());
+        let end = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < end {
+            mac.app.mac.change();
+            if let Some(Told::Picture { n, .. }) = phone.hear(5).await { got = n; phone.say(json!({ "t": "got", "n": n })).await; }
+            if next <= Instant::now() && shown < got { shown += 1; next = Instant::now() + Duration::from_millis(50); phone.say(json!({ "t": "ack", "n": shown })).await; }
+            most = most.max(got - shown);
+        }
+        assert!(shown > 15 && most <= 9, "{most} waited, {shown} shown");
     }
 
     #[tokio::test]

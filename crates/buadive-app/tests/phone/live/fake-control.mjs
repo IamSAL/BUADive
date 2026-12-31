@@ -86,7 +86,7 @@ export class FakeControl {
 }
 
 class Line {
-  n = 0; acked = 0; free = 0; frame = 0; rate = 3000;
+  n = 0; got = 0; acked = 0; worth = 0; repeats = 0; free = 0; frame = 0; rate = 3000;
 
   constructor(mac, pipe) {
     Object.assign(this, { mac, pipe });
@@ -96,12 +96,13 @@ class Line {
 
   heard(m) {
     const { mac } = this;
+    if (m.t === 'got') { this.got = Math.max(this.got, m.n); return; }
     if (m.t === 'ack') { mac.acks.push({ n: m.n, when: performance.now() }); this.acked = Math.max(this.acked, m.n); return; }
     if ('x' in m) { m.x += mac.corner.x; m.y += mac.corner.y; }
     mac.events.push({ ...m, when: performance.now() });
     if (m.t === 'show') this.show(m);
     else if (m.t === 'key frame') this.restart();
-    else if (m.t === 'rest' || m.t === 'go') { this.resting = m.t === 'rest'; if (!this.resting) this.acked = this.n; }
+    else if (m.t === 'rest' || m.t === 'go') { this.resting = m.t === 'rest'; if (!this.resting) this.got = this.acked = this.n; }
     else mac.act(m);
   }
 
@@ -121,7 +122,6 @@ class Line {
     this.encoder = new Encoder(this.video.w, this.video.h, this.rate, this.mac.profile);
     this.busy = false;
     this.key = this.mac.changed = true;
-    this.after = 3;
   }
 
   /// What the phone said last can still be on its way, and must not start another encoder.
@@ -139,17 +139,19 @@ class Line {
 
   async turn() {
     const { mac, encoder } = this;
-    if (!encoder || this.busy || this.resting || this.n - this.acked >= mac.window_) return;
-    if (!mac.motion && !mac.changed && !this.after) return;
-    if (!mac.changed && this.after) this.after--; else this.after = 3;
+    if (!encoder || this.busy || this.resting || this.n - Math.max(this.got, this.acked) >= mac.window_) return;
+    // Like the Mac: the same picture follows until the phone has shown it.
+    const repeat = !mac.motion && !mac.changed && !this.key;
+    if (repeat && (this.acked >= this.worth || this.repeats++ >= 24)) return;
     mac.changed = false;
     this.busy = true;
     const at = performance.timeOrigin + performance.now(), h264 = await encoder.encode(this.paint());
     if (encoder !== this.encoder) return;
     this.busy = false;
     const head = Buffer.alloc(13);
-    head[0] = this.key ? 1 : 0;
+    head[0] = (this.key ? 1 : 0) | (repeat ? 2 : 0);
     head.writeUInt32BE(++this.n, 1);
+    if (!repeat) { this.worth = this.n; this.repeats = 0; }
     head.writeBigUInt64BE(BigInt(Math.round(at * 1000)), 5);
     if (mac.corrupt && !this.key) { mac.corrupt--; h264.fill(0xff, 12, Math.min(h264.length, 400)); h264.fill(0x55, 20, 60); }
     this.key = false;
