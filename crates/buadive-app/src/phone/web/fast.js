@@ -10,9 +10,10 @@ export const plays = () => 'VideoDecoder' in window;
 
 export class Fast {
   /// `on` has `video(v)` when the Mac describes its picture, `shown(v)` after each one drawn,
-  /// `cursor(at)`, `opened()` on each new line, `waiting()` when the line broke and is being made
-  /// again, and `closed(code)` when it will not be: a code from the contract, or "unable" when this
-  /// phone can't play the video, with what it said.
+  /// `cursor(at)`, `refused()` when the program in front gets nothing from this phone, `opened()` on
+  /// each new line, `waiting()` when the line broke and is being made again, and `closed(code)` when
+  /// it will not be: a code from the contract, or "unable" when this phone can't play the video, with
+  /// what it said.
   constructor(on) {
     this.on = on;
     this.canvas = document.createElement('canvas');
@@ -44,6 +45,7 @@ export class Fast {
       if (typeof e.data !== 'string') return this.take(e.data);
       const told = JSON.parse(e.data);
       if (told.t === 'cursor') this.on.cursor(told);
+      if (told.t === 'refused') this.on.refused();
       if (told.t !== 'video') return;
       this.video = told;
       this.on.video(told);

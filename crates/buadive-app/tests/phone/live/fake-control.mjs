@@ -63,6 +63,7 @@ export class FakeControl {
   /// The phone counts from the top left corner of all displays together.
   get corner() { return { x: Math.min(...this.monitors.map(m => m.x)), y: Math.min(...this.monitors.map(m => m.y)) }; }
   nudge(x, y) { for (const l of this.lines) l.tell({ t: 'cursor', x: x - this.corner.x, y: y - this.corner.y }); }
+  refused() { for (const l of this.lines) l.tell({ t: 'refused' }); }
   /// Everything but moves, without the times.
   acts() { return this.events.filter(e => !['move', 'show', 'key frame', 'ack'].includes(e.t)).map(({ when, ...e }) => e); }
   take() { return this.events.splice(0); }

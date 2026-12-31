@@ -966,6 +966,7 @@ mod fast {
         no_access: AtomicBool,
         asking: Mutex<Option<Duration>>,
         lock_when_typed: AtomicBool,
+        refused: AtomicBool,
         /// Events take as long as on a real Mac.
         slow: AtomicBool,
         displays: Mutex<Vec<Display>>,
@@ -996,7 +997,7 @@ mod fast {
     impl Default for FakeMac {
         fn default() -> Self {
             Self(Arc::new(Facts {
-                locked: false.into(), abandoned: false.into(), no_recording: false.into(), no_access: false.into(), asking: Mutex::default(), lock_when_typed: false.into(), slow: false.into(),
+                locked: false.into(), abandoned: false.into(), no_recording: false.into(), no_access: false.into(), asking: Mutex::default(), lock_when_typed: false.into(), refused: false.into(), slow: false.into(),
                 displays: Mutex::new(vec![display(1, 0., 1000.), display(2, -500., 500.)]),
                 cursor: Mutex::new((10., 10.)), said: Mutex::default(), tell: Mutex::default(), running: 0.into(), starts: 0.into(),
                 broken: false.into(), fresh: false.into(), asks: Mutex::default(), size: 100.into(),
@@ -1065,6 +1066,7 @@ mod fast {
         }
         fn cursor(&self) -> Option<Point> { Some(*self.cursor.lock()) }
         fn displays(&self) -> Vec<Display> { self.displays.lock().clone() }
+        fn refused(&self) -> bool { on(&self.refused) }
     }
 
     struct FakeCamera(FakeMac, Tell, u64);
@@ -1401,6 +1403,23 @@ mod fast {
             "key ⇧ true", "Move None (100.0, 20.0) 0", "Down Some(Left) (100.0, 20.0) 2", "Move Some(Left) (110.5, 20.0) 0",
             "Up Some(Left) (110.5, 20.0) 2", "scroll 1 -20", "key ⇧ false", "key Space true", "key Space false", "hé 🙂",
         ].iter().map(ToString::to_string).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn the_phone_hears_once_when_the_program_in_front_gets_nothing() {
+        let (mac, cookie) = ready("OnePlus").await;
+        let mut phone = showing(&mac, &cookie).await;
+        for _ in 0..2 {
+            set(&mac.app.mac.refused, true);
+            let mut told = 0;
+            let end = Instant::now() + Duration::from_millis(1300);
+            while Instant::now() < end {
+                if let Some(Told::Say(what)) = phone.hear(100).await && what == json!({ "t": "refused" }) { told += 1; }
+            }
+            assert_eq!(told, 1);
+            set(&mac.app.mac.refused, false);
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
     }
 
     /// The mouse button and a key are down.

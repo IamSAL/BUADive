@@ -548,6 +548,7 @@ async function openLive() {
       onstatus: ({ kind, wrong, weak, locked, why }) => { if (s.live !== l) return; const was = l.kind; l.kind = kind; l.wrong = !!wrong; l.weak = !!weak; l.locked = !!locked; l.why = why; if (kind !== 'live') { if (l.keys) keys(false); l.zoom = false; } update(); if (kind === 'live' && was !== 'live' && prefs.pad && !prefs.hinted) { setPref('hinted', true); say('Slide to move the cursor, tap to click', 5000); } if (kind === 'signin' && was !== 'signin') $(wrong ? '.form [type=password]' : '.form input')?.focus(); },
       onzoom: on => { if (s.live === l) { l.zoom = on; update(); } },
       onsent: label => { if (s.live === l) say(label); },
+      onrefused: () => toast("Windows doesn't let Dive click or type in the program in front, because it runs as administrator."),
     });
     l.screen.setSwap(prefs.swap); l.screen.setTrackpad(prefs.pad); l.screen.setControl(!!s.state?.control, !!s.state?.locked); l.screen.setMonitors(s.state?.monitors ?? [], l.mon); l.screen.connect();
   } catch (e) { console.warn(e); if (s.live === l) { l.kind = 'broken'; update(); } }

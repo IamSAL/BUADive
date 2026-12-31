@@ -99,6 +99,7 @@ From the Mac, text frames are JSON and binary frames are pictures.
 
 - `{"t":"video","codec":"avc1.…","w","h","monitor":id,"x","y","pw","ph"}` before the first picture and whenever the size, monitor or encoder changes. `w`,`h` are pixels in the video, `x`,`y`,`pw`,`ph` the shown part of the desktop in points.
 - `{"t":"cursor","x","y"}` in points, when the Mac's cursor moved for another reason than this phone. The cursor is never in the picture.
+- `{"t":"refused"}`, only from Windows, when a program with more rights than Dive came to the front, such as Task Manager or another one that runs as administrator. Windows drops every click and key for it without a word, and the phone says so.
 - Binary: `u8` with 1 for a key frame and 2 for the same picture again, `u32` big-endian number, `u64` big-endian capture time in microseconds, then H.264 in Annex B with SPS and PPS before each key frame. No B-frames.
 
 From the phone, JSON:
@@ -108,6 +109,7 @@ From the phone, JSON:
 - `{"t":"move","x","y"}`, `{"t":"down"|"up","b":"left"|"right","x","y","clicks":1|2|3}`, `{"t":"scroll","dx","dy"}` in points; positive moves the content right and down, as under a finger. A move with a button down drags.
 - `{"t":"key","k":name,"down":bool}` with the names on the key rows (`"⌘"`, `"⌥"`, `"⌃"`, `"⇧"`, `"Esc"`, `"Tab"`, `"Space"`, `"Return"`, `"←"`, `"F5"`, …) or one character for its key on a US layout; `{"t":"text","s"}` types any text.
 - Everything held is let go when the socket closes, rests, or is silent for five seconds. A phone that connects again presses the keys it still holds once more.
+- On Windows `"⌘"` is the Windows key and `"⌥"` is Alt. A held key whose release Windows refuses, because the screen was locked or such a program came to the front, is let go as soon as Windows takes it. Ctrl+Alt+Delete can't be sent, and nothing can be clicked or typed while Windows asks for an administrator's permission.
 - While an approval is open on the Mac, Return and text with a line break do nothing, because Return would allow it. Neither does a mouse button in its first one and a half seconds. The phone answers with `POST /api/approval`.
 
 - `/api/live`: a phone's hands-free talk while it goes on, described below. Closes with 4004 while the Mac is locked, 4002 when a newer session of the same phone took over, and 1008 for anything but this format or for more sound than two minutes plus the time since it opened.

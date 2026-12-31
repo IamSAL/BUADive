@@ -488,6 +488,13 @@ test('the fast picture needs no Screen Sharing until the Mac is locked', async (
   assert.equal(mac.watching(), 0);
 });
 
+test('a program that Windows keeps from Dive is said so', async () => {
+  await open({ fast: true, state: { control: true } });
+  await tap('Control your Mac'); await tapable();
+  mac.fast.refused();
+  await see('because it runs as administrator');
+});
+
 test('every reason not to show the Mac says what to do', async () => {
   await open({ fast: true, state: { control: true } });
   await tap('Control your Mac'); await tapable();

@@ -8,6 +8,7 @@ use objc2_core_graphics::{
 };
 
 /// This Mac itself.
+#[derive(Default)]
 pub struct RealDesk;
 
 fn cg_flags(flags: Flags) -> CGEventFlags {
