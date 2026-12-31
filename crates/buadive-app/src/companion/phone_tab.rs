@@ -297,9 +297,8 @@ fn start_tailscale() -> bool {
     return std::process::Command::new("/usr/bin/open").args(["-a", "Tailscale"]).status().is_ok_and(|status| status.success());
     // It keeps running, so nobody waits for it.
     #[cfg(windows)]
-    return std::env::var_os("ProgramFiles").is_some_and(|dir| {
-        std::process::Command::new(std::path::Path::new(&dir).join(r"Tailscale\tailscale-ipn.exe")).spawn().is_ok()
-    });
+    return crate::phone::tailscale_program()
+        .is_some_and(|program| std::process::Command::new(program.with_file_name("tailscale-ipn.exe")).spawn().is_ok());
 }
 
 fn note(line: impl Into<String>) -> El {

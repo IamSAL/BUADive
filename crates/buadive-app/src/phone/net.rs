@@ -244,6 +244,11 @@ fn tailscale_places(program_files: Option<OsString>, path: Option<OsString>) -> 
 }
 
 #[cfg(windows)]
+pub(crate) fn tailscale_program() -> Option<PathBuf> {
+    Machine::this().tailscale.into_iter().find(|p| p.is_file())
+}
+
+#[cfg(windows)]
 pub(super) use super::pc::network;
 
 /// macOS keeps the Wi-Fi's name from apps, so its router stands for it.

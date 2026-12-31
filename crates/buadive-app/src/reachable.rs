@@ -125,7 +125,7 @@ fn windows_restarts(opens_at_login: bool, update_waits: bool) -> Vec<Check> {
         found.push(bad("Windows wants to restart to finish an update. Restart this PC and sign in before you leave."));
     }
     if !opens_at_login {
-        found.push(bad("Dive doesn't open when you sign in to Windows. Turn on Open Dive at login."));
+        found.push(bad("Dive doesn't open when you sign in. Turn on Start with Windows."));
     }
     found
 }

@@ -4,7 +4,6 @@ use buadive_core::{AppConfig, PhoneMode};
 use chrono::Utc;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::LazyLock;
 use std::sync::mpsc::{Sender, channel};
@@ -103,11 +102,9 @@ pub fn checks(config: &AppConfig) -> Vec<Check> {
 
 /// `None` when Tailscale is not installed.
 fn tailscale_status() -> Option<String> {
-    let program = PathBuf::from(std::env::var_os("ProgramFiles")?).join(r"Tailscale\tailscale.exe");
-    program.is_file().then(|| {
-        Command::new(program).args(["status", "--json", "--peers=false"]).creation_flags(CREATE_NO_WINDOW).output()
-            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default()
-    })
+    let program = crate::phone::tailscale_program()?;
+    Some(Command::new(program).args(["status", "--json", "--peers=false"]).creation_flags(CREATE_NO_WINDOW).output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default())
 }
 
 fn has_lid() -> bool {

@@ -36,6 +36,8 @@ mod socket;
 #[cfg(test)]
 mod tests;
 
+#[cfg(windows)]
+pub(crate) use net::tailscale_program;
 use net::{Machine, Route, Via, Wanted};
 use pair::{Access, Visitor};
 
