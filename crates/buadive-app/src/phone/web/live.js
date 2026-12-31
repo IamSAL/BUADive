@@ -4,6 +4,7 @@ import { Fast, plays } from './fast.js';
 import { Fingers, LEFT, RIGHT, far } from './fingers.js';
 import { Trackpad } from './trackpad.js';
 import { device, windows } from './system.js';
+import { ios } from './ui.js';
 
 const SHARING_OFF = 4001;
 const ANSWER_WITHIN = 20_000;
@@ -294,6 +295,7 @@ export class LiveScreen {
   /// Why this is Screen Sharing's slower picture.
   why() {
     if (this.locked && !windows) return '';
+    if (!plays() && windows && ios) return "This phone can't play fast video. Update iOS.";
     if (!plays()) return "This phone's browser can't play fast video. Update Chrome and Android System WebView.";
     if (this.unable) return `This phone couldn't play fast video (${this.unable}).`;
     return this.plain ? 'You chose Screen Sharing.' : "Your Mac hasn't allowed fast video for this phone yet.";

@@ -8,7 +8,7 @@ const PC_MODS = [['⌃', 'Ctrl'], ['⌘', 'Win'], ['⌥', 'Alt'], ['⇧', 'Shift
 const TYPED = [['Space'], ['↩', 'Return']];
 const MOVES = [['Esc'], ['Tab'], ['←', 'Left'], ['↓', 'Down'], ['↑', 'Up'], ['→', 'Right'], ['⌫', 'Delete']];
 const SHORTCUTS = [['Switch app', '⌘ Tab'], ['Spotlight', '⌘ Space'], ['Copy', '⌘ C'], ['Paste', '⌘ V'], ['Close window', '⌘ W'], ['Screenshot', '⇧ ⌘ 5']];
-const PC_SHORTCUTS = [['Copy', '⌃ C'], ['Paste', '⌃ V'], ['Undo', '⌃ Z'], ['Switch app', '⌥ Tab'], ['Start', '⌃ Esc'], ['Desktop', '⌘ D'], ['Close window', '⌥ F4'], ['Screenshot', '⌘ ⇧ S'], ['Task Manager', '⌃ ⇧ Esc']];
+const PC_SHORTCUTS = [['Copy', '⌃ C'], ['Paste', '⌃ V'], ['Undo', '⌃ Z'], ['Switch app', '⌥ Tab'], ['Start', '⌃ Esc'], ['Desktop', '⌘ D'], ['Close window', '⌥ F4'], ['Screenshot', '⌘ ⇧ S']];
 const PC_NAMES = { ...Object.fromEntries(PC_MODS), Return: 'Enter', '⌫': 'Backspace', 'Forward Delete': 'Del' };
 const MORE = [['F1', 'F2', 'F3', 'F4', 'F5', 'F6'], ['F7', 'F8', 'F9', 'F10', 'F11', 'F12'], ['Home', 'End', 'Page Up', 'Page Down'], ['Forward Delete']];
 

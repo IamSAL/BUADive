@@ -495,7 +495,7 @@ test('Space, Return and the other keys go by name, with what is held', async () 
 test('a PC has Windows keys, named on the wire as on a Mac', async () => {
   await open({ system: 'windows' });
   await page.evaluate(() => window.openKeys());
-  assert.deepEqual(await page.locator('.kr button').evaluateAll(all => all.map(b => b.ariaLabel)), ['Ctrl', 'Win', 'Alt', 'Shift', 'Space', 'Enter', 'Del', 'Esc', 'Tab', 'Left', 'Down', 'Up', 'Right', 'Backspace', 'Function keys', 'Copy', 'Paste', 'Undo', 'Switch app', 'Start', 'Desktop', 'Close window', 'Screenshot', 'Task Manager']);
+  assert.deepEqual(await page.locator('.kr button').evaluateAll(all => all.map(b => b.ariaLabel)), ['Ctrl', 'Win', 'Alt', 'Shift', 'Space', 'Enter', 'Del', 'Esc', 'Tab', 'Left', 'Down', 'Up', 'Right', 'Backspace', 'Function keys', 'Copy', 'Paste', 'Undo', 'Switch app', 'Start', 'Desktop', 'Close window', 'Screenshot']);
   const strokes = async (name, ...expected) => { await page.evaluate(() => { seen.sent.length = 0; }); await key(name); assert.deepEqual([await keys(), await page.evaluate(() => seen.sent.at(-1))], expected, name); };
   await strokes('Copy', ['+⌃', '+c', '-c', '-⌃'], 'Ctrl+C');
   await strokes('Paste', ['+⌃', '+v', '-v', '-⌃'], 'Ctrl+V');
@@ -504,7 +504,6 @@ test('a PC has Windows keys, named on the wire as on a Mac', async () => {
   await strokes('Desktop', ['+⌘', '+d', '-d', '-⌘'], 'Win+D');
   await strokes('Close window', ['+⌥', '+F4', '-F4', '-⌥'], 'Alt+F4');
   await strokes('Screenshot', ['+⌘', '+⇧', '+s', '-s', '-⇧', '-⌘'], 'Win+Shift+S');
-  await strokes('Task Manager', ['+⌃', '+⇧', '+Esc', '-Esc', '-⇧', '-⌃'], 'Ctrl+Shift+Esc');
   await strokes('Del', ['+Forward Delete', '-Forward Delete'], 'Del');
   await strokes('Enter', ['+Return', '-Return'], 'Enter');
   await key('Alt'); await touch.send('Input.insertText', { text: 'f' }); await sleep(20);
@@ -518,6 +517,15 @@ test('typed text goes as text, shortcuts as keys', async () => {
   for (const text of ['Hello, World! ', 'Home', 'blåbær 👍🏽 আমার']) { await type(text); assert.deepEqual(await keys(), [text]); }
   await type('one\ntwo');
   assert.deepEqual(await keys(), ['one', '+Return', '-Return', 'two']);
+test('a PC tells an iPhone that is too old to update iOS', async () => {
+  await open({ system: 'windows', start: false, setup: () => {
+    delete window.VideoDecoder;
+    Object.defineProperty(navigator, 'userAgent', { get: () => 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_3 like Mac OS X) AppleWebKit/605.1.15' });
+  } });
+  await call('connect'); await until('unplayable');
+  assert.equal(await page.evaluate(() => seen.status.at(-1).why), "This phone can't play fast video. Update iOS.");
+});
+
   await key('Cmd'); await type('C'); await sleep(20);
   assert.deepEqual(await keys(), ['+⌘', '+c', '-c', '-⌘']);
   await key('Cmd'); await type('+'); await sleep(20);

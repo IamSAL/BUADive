@@ -209,7 +209,7 @@ const views = {
   },
   notif() {
     const on = native.notifications(), a = notifying();
-    part('list', `<div class="list">${on === 'on' ? '' : `<div class="li"><span>Android is blocking notifications<small>Allow them to hear from Dive</small></span>${on === 'blocked' ? btn('phonesettings', 'wb', 'Open settings') : btn('askalerts', 'wb', 'Allow')}</div>`}${toggle('approvals', 'Dive needs approval', 'Allow or deny from the notification', a.approvals)}${toggle('finished', 'Dive finished', "Only when Dive isn't open on this phone", a.finished)}<p class="note">Android also shows a small "Connected to your computer" notice. It keeps the connection open.</p></div>`);
+    part('list', `<div class="list">${on === 'on' ? '' : `<div class="li"><span>Android is blocking notifications<small>Allow them to hear from Dive</small></span>${on === 'blocked' ? btn('phonesettings', 'wb', 'Open settings') : btn('askalerts', 'wb', 'Allow')}</div>`}${toggle('approvals', 'Dive needs approval', 'Allow or deny from the notification', a.approvals)}${toggle('finished', 'Dive finished', "Only when Dive isn't open on this phone", a.finished)}<p class="note">Android also shows a small notice that Dive is connected. It keeps the connection open.</p></div>`);
   },
   perms() {
     const on = native.notifications(), back = native.background(), all = on === 'on' && back;
