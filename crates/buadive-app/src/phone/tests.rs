@@ -729,6 +729,29 @@ async fn phones_never_reach_another_program_on_dives_port() {
 }
 
 #[tokio::test]
+async fn uninstalling_takes_every_phones_access_and_only_dives_tailscale_entry() {
+    let mut mac = Mac::new(PhoneMode::Tailscale);
+    mac._task = JoinSet::new();
+    let machine = Machine {
+        dir: mac.dir.clone(), tailscale: vec![mac.dir.join("tailscale")], tailscale_port: mac.port, ..Machine::this()
+    };
+    let other = served(HOST, 3000).to_string();
+    std::fs::write(mac.dir.join("serve"), &other).unwrap();
+    std::fs::write(mac.dir.join("config.json"), "{}").unwrap();
+    std::fs::write(mac.dir.join("phones.json"), "{}").unwrap();
+    std::fs::create_dir_all(mac.dir.join("phone-certificates")).unwrap();
+    std::fs::write(mac.dir.join("phone-certificates/127.0.0.1.pem"), "key").unwrap();
+    forget_on(&machine).await;
+    assert!(!mac.dir.join("phones.json").exists() && !mac.dir.join("phone-certificates").exists());
+    assert!(mac.dir.join("config.json").exists(), "settings stay");
+    assert_eq!(mac.calls(), "", "another program's entry stays");
+
+    std::fs::write(mac.dir.join("serve"), served(HOST, mac.port).to_string()).unwrap();
+    forget_on(&machine).await;
+    assert_eq!(mac.calls(), "serve --https=8443 off\n");
+}
+
+#[tokio::test]
 async fn tailscale_is_only_changed_when_dives_entry_is_missing() {
     let mut mac = Mac::new(PhoneMode::Tailscale);
     let restart = |mac: &mut Mac| {
