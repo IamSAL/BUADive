@@ -35,8 +35,9 @@ jobs:
             ~/.cargo/git/db
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
+      # One run shows every failure, not only those of the first crate.
       - name: Test workspace
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --no-fail-fast
       - name: Run Dive Arena replay gates
         run: cargo run --locked -p buadive-app --bin buadive -- arena --trials 20
       # Needs a real screen, video encoder and power settings, which GitHub's machine may not have.
@@ -44,7 +45,7 @@ jobs:
         if: ${{ !cancelled() }}
         continue-on-error: true
         timeout-minutes: 20
-        run: cargo test --locked --workspace windows_real -- --ignored --nocapture --test-threads=1
+        run: cargo test --locked --workspace --no-fail-fast windows_real -- --ignored --nocapture --test-threads=1
 
   test-macos:
     name: Test macOS (Apple Silicon)
