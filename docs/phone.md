@@ -70,12 +70,13 @@ A phone never waits for Dive. Each message is taken at once and run in the order
 ```
 State {
   running: bool, activity: "Ready"|"Starting"|"Reading"|"Thinking"|"Acting"|"Watching"|"Verifying"|"Waiting",
-  detail: string|null, locked: bool, thread: Thread,
+  detail: string|null, thread: Thread,
+  locked: bool,                            // on Windows also while a question for permission (UAC) covers the screen
   queue: [{id, you: string|null, state: "hearing"|"waiting"|"failed", reason: "silence"|"stopped"|string|null}],  // oldest first
   control: bool,                           // this phone has signed in to the Mac once
   approval: {id, action, target, detail}|null,
   speech: {id, label, claude: bool, download: {id, percent}|null, error: {id, message}|null},
-  monitors: [{id, main, x, y, w, h}],      // points, same space as the live screen
+  monitors: [{id, main, x, y, w, h}],      // points, on Windows pixels, same space as the live screen
   screen_sharing: bool, android_app: bool, version: string,
   app: { version, build },                       // of the Mac app
   android_version: { version, build } | null     // of the Android app it carries

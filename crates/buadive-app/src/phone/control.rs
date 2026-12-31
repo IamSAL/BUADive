@@ -112,6 +112,8 @@ impl Mac for ThisMac {
         if let Ok(mut child) = std::process::Command::new("/usr/bin/caffeinate").args(["-u", "-t", "2"]).spawn() {
             std::thread::spawn(move || child.wait());
         }
+        #[cfg(windows)]
+        buadive_cursor::remote::wake_display();
         buadive_cursor::remote::watch(view, rate, tell)
     }
 }
