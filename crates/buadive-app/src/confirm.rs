@@ -161,6 +161,7 @@ pub fn classify_voice_approval(transcript: &str) -> Option<ConfirmOutcome> {
 
 /// The question on the card, which a phone may answer too.
 #[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code, reason = "the tests only ask for the answer"))]
 struct ActiveConfirm {
     id: String,
     since: std::time::Instant,
@@ -873,6 +874,9 @@ pub fn request_human_confirmation_live(
     voice: Option<VoiceEngine>,
     hub: Option<SteeringHub>,
 ) -> ConfirmOutcome {
+    // The cards share one state, so an answer to one would close and allow the other too.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock();
     let mut started_mic_temporarily = false;
     let voice_listening = if let Some(ref v) = voice {
         v.set_confirm_intercept(true);
