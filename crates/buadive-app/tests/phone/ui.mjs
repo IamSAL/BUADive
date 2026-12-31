@@ -111,7 +111,7 @@ test('PC: every page says PC', { mock: PC }, async ({ page, mock, see, tap }) =>
   await tap('Clipboard'); await see('Copy from PC'); await page.evaluate(() => T.clip = 'x'); await page.getByText('Paste to PC').click(); await see('Pasted on your PC'); mock.off(); await see("Can't reach your PC"); await noMac(page);
 });
 test('PC: a locked one is unlocked there, not from the phone', { mock: PC }, async ({ page, mock, see, tap, shot }) => {
-  await listen(page); await page.reload(); await see('Control'); mock.set({ locked: true }); await see('Your PC is locked. Unlock it at the PC.'); assert.equal(await page.locator('.pic [data-act=live]').count(), 0); await shot('pc-locked');
+  await listen(page); await page.reload(); await see('Control'); mock.set({ locked: true }); await see('Your PC is locked. Unlock it there, or answer Windows if it asks for permission.'); assert.equal(await page.locator('.pic [data-act=live]').count(), 0); await shot('pc-locked');
   await tap('Hide the screen'); assert.deepEqual(await page.locator('.putaway button').allInnerTexts(), ['Show screen']); mock.set({ locked: false }); await page.getByRole('button', { name: 'Control your PC' }).waitFor(); await tap('Show screen'); await page.getByRole('button', { name: 'Control your PC' }).waitFor(); await noMac(page);
 });
 test('PC: known from the state alone too', { mock: m => { PC(m); m.plain = true; } }, async ({ see, page }) => { await see('Your calendar'); await page.getByRole('button', { name: 'Control your PC' }).waitFor(); });

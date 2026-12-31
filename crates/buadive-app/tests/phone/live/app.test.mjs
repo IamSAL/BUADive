@@ -533,7 +533,7 @@ test('a PC: locked says to unlock it there, and the picture comes back by itself
   await tap('Control your PC'); await tapable();
   await tap('Lock PC');
   mac.fast.refuse = 4004; mac.fast.close(4004);
-  await see('Your PC is locked'); await see('Unlock it at the PC');
+  await see('Your PC is locked'); await see('Unlock it there, or answer Windows');
   assert.equal(await page.locator('.form').count(), 0);
   await tap('Try again'); await see('Your PC is locked');
   mac.fast.refuse = null; mock.set({ locked: false });
