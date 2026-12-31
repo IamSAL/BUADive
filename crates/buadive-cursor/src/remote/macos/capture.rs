@@ -1,6 +1,6 @@
 //! The screen as it changes, through one ScreenCaptureKit stream for each display.
 use super::encode::{Encoder, FPS};
-use super::{Ask, Camera, Shot, Tell, View};
+use crate::remote::{Ask, Camera, Shot, Tell, View};
 use crate::screenshot::{display_filter, forget_filters};
 use anyhow::{Result, anyhow};
 use block2::RcBlock;
