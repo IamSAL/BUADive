@@ -81,24 +81,33 @@ impl Mac for ThisMac {
         buadive_cursor::remote::unused()
     }
 
+    #[cfg(target_os = "macos")]
     fn may_record(&self) -> bool {
         buadive_cursor::screenshot::can_record_screen()
     }
 
+    #[cfg(target_os = "macos")]
     fn may_control(&self) -> bool {
         buadive_uia::ax::trusted()
     }
+
+    /// Windows has no such permissions.
+    #[cfg(windows)]
+    fn may_record(&self) -> bool { true }
+    #[cfg(windows)]
+    fn may_control(&self) -> bool { true }
 
     fn asking(&self) -> Option<Duration> {
         crate::confirm::open_for()
     }
 
     fn desk(&self) -> Box<dyn Desk> {
-        Box::new(buadive_cursor::remote::ThisMac)
+        Box::new(buadive_cursor::remote::RealDesk)
     }
 
     fn watch(&self, view: &View, rate: u32, tell: Tell) -> Result<Box<dyn Camera>> {
         // A sleeping display shows nothing. This counts as someone using the Mac for a moment.
+        #[cfg(target_os = "macos")]
         if let Ok(mut child) = std::process::Command::new("/usr/bin/caffeinate").args(["-u", "-t", "2"]).spawn() {
             std::thread::spawn(move || child.wait());
         }
