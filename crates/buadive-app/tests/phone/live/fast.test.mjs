@@ -17,7 +17,7 @@ before(async () => { browser = await chromium.launch({ executablePath: '/Applica
 after(() => browser.close());
 afterEach(async () => { await context.close(); fast.stop(); mac.stop(); assert.deepEqual(problems, []); });
 
-async function open({ size: [width, height] = [393, 852], control = true, locked = false, pad = true, set = {}, start = true, setup } = {}) {
+async function open({ size: [width, height] = [393, 852], control = true, locked = false, pad = true, set = {}, start = true, setup, system } = {}) {
   mac = new FakeMac();
   fast = mac.fast = Object.assign(new FakeControl(), { delay: 50, speed: 5e6 }, set);
   // The last port may still be closing.
@@ -29,6 +29,7 @@ async function open({ size: [width, height] = [393, 852], control = true, locked
   if (setup) await page.addInitScript(setup);
   await page.goto(mac.url);
   await when(() => window.live);
+  if (system) await page.evaluate(s => import('/assets/system.js').then(m => m.runsOn(s)), system);
   touch = await context.newCDPSession(page);
   await page.evaluate(([monitors, control, locked, pad]) => { live.setMonitors(monitors, 1); live.setTrackpad(pad); live.setControl(control, locked); }, [fast.monitors, control, locked, pad]);
   if (start) { await call('connect'); await until('live'); await sleep(250); }
@@ -489,6 +490,25 @@ test('Space, Return and the other keys go by name, with what is held', async () 
   assert.deepEqual(await keys(), ['+⇧', '+⌘', '+5', '-5', '-⌘', '-⇧']);
   await key('Function keys'); await key('Forward Delete'); await key('Function keys'); await key('Left'); await key('Delete');
   assert.deepEqual(await keys(), ['+Forward Delete', '-Forward Delete', '+←', '-←', '+⌫', '-⌫']);
+});
+
+test('a PC has Windows keys, named on the wire as on a Mac', async () => {
+  await open({ system: 'windows' });
+  await page.evaluate(() => window.openKeys());
+  assert.deepEqual(await page.locator('.kr button').evaluateAll(all => all.map(b => b.ariaLabel)), ['Ctrl', 'Win', 'Alt', 'Shift', 'Space', 'Enter', 'Del', 'Esc', 'Tab', 'Left', 'Down', 'Up', 'Right', 'Backspace', 'Function keys', 'Copy', 'Paste', 'Undo', 'Switch app', 'Start', 'Desktop', 'Close window', 'Screenshot', 'Task Manager']);
+  const strokes = async (name, ...expected) => { await page.evaluate(() => { seen.sent.length = 0; }); await key(name); assert.deepEqual([await keys(), await page.evaluate(() => seen.sent.at(-1))], expected, name); };
+  await strokes('Copy', ['+⌃', '+c', '-c', '-⌃'], 'Ctrl+C');
+  await strokes('Paste', ['+⌃', '+v', '-v', '-⌃'], 'Ctrl+V');
+  await strokes('Undo', ['+⌃', '+z', '-z', '-⌃'], 'Ctrl+Z');
+  await strokes('Switch app', ['+⌥', '+Tab', '-Tab', '-⌥'], 'Alt+Tab');
+  await strokes('Desktop', ['+⌘', '+d', '-d', '-⌘'], 'Win+D');
+  await strokes('Close window', ['+⌥', '+F4', '-F4', '-⌥'], 'Alt+F4');
+  await strokes('Screenshot', ['+⌘', '+⇧', '+s', '-s', '-⇧', '-⌘'], 'Win+Shift+S');
+  await strokes('Task Manager', ['+⌃', '+⇧', '+Esc', '-Esc', '-⇧', '-⌃'], 'Ctrl+Shift+Esc');
+  await strokes('Del', ['+Forward Delete', '-Forward Delete'], 'Del');
+  await strokes('Enter', ['+Return', '-Return'], 'Enter');
+  await key('Alt'); await touch.send('Input.insertText', { text: 'f' }); await sleep(20);
+  assert.deepEqual(await keys(), ['+⌥', '+f', '-f', '-⌥']);
 });
 
 test('typed text goes as text, shortcuts as keys', async () => {

@@ -2,6 +2,8 @@
 
 One web interface, served by the Mac app and shown by a phone browser, a home screen web app, or the thin Android app in `android/`.
 
+On Windows the page is served with `<html data-system="windows">`, so it says PC before the first `State`. It then offers Windows keys and never signs in, unlocks or opens `/api/vnc`: 4003 and 4004 on `/api/control` end in a sentence that says what to do at the PC.
+
 ## Listeners
 
 | Mode | Address | Encryption | Who gets past the listener |

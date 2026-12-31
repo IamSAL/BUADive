@@ -95,6 +95,29 @@ test('Android app: permissions, notifications, disconnect', { setup: false, app:
   await tap('Disconnect this phone'); await see('Disconnect this phone?'); await shot('bye'); await tap('Cancel'); assert.equal(mock.calls('/api/disconnect').length, 0); await tap('Disconnect this phone'); await tap('Disconnect'); await see('Point your camera'); assert.ok(await page.evaluate(() => T.app.includes('forget'))); await tap('Scan the code'); assert.ok(await page.evaluate(() => T.app.includes('scan')));
 });
 
+/* A Windows PC */
+const PC = m => { m.state.system = 'windows'; m.state.screen_sharing = false; m.phone.mac = 'Test PC'; };
+/** Notes every word the page ever shows, also for a moment. */
+const listen = page => page.addInitScript(() => { window.macs = []; const look = () => { for (const e of document.querySelectorAll('#app, #app *')) for (const t of [...e.childNodes].filter(n => n.nodeType === 3).map(n => n.data).concat(['aria-label', 'placeholder'].map(k => e.getAttribute(k) ?? ''))) if (/\bMac\b|macOS|Screen Sharing|⌘|⌥/.test(t) && !macs.includes(t)) macs.push(t); }; new MutationObserver(look).observe(document, { subtree: true, childList: true, characterData: true, attributes: true }); });
+const noMac = async page => assert.deepEqual(await page.evaluate(() => macs), []);
+test('PC: connecting a phone says PC from the first moment', { hash: '#pair=good', mock: m => { PC(m); m.paired = false; } }, async ({ page, mock, base, see, shot }) => {
+  await see('47'); await listen(page); await page.reload(); await see('Click Allow on your PC'); await see('Your PC should show the same number.'); await shot('pc-pair'); mock.pairing.state = 'denied'; await see('Your PC said no'); await page.goto(base); await see('Point your camera at the code on your PC');
+  mock.faults['/api/pair'] = { drop: true }; await page.goto('about:blank'); await page.goto(base + '/#pair=good'); await see('Your PC may also be asleep.'); delete mock.faults['/api/pair'];
+  mock.pairing.state = 'allowed'; await page.goto('about:blank'); await page.goto(base + '/#pair=good'); await see('Your calendar is open.'); await noMac(page); mock.remove(); await see('Someone removed it in Dive on your PC.'); await noMac(page);
+});
+test('PC: every page says PC', { mock: PC }, async ({ page, mock, see, tap }) => {
+  await listen(page); await page.reload(); await see('Your calendar'); await tap('Settings'); await see('Test PC'); await see('BUA Dive on your PC'); assert.equal(await page.getByRole('switch', { name: /Swap/ }).count(), 0);
+  await page.locator('[data-act=model]').click(); await see('Dive uses at the PC'); await tap('Back'); await tap('Disconnect this phone'); await see('a new code at your PC'); await tap('Cancel'); await tap('Back'); await tap('Recent'); await see('said at the PC'); await tap('Back');
+  await tap('Clipboard'); await see('Copy from PC'); await page.evaluate(() => T.clip = 'x'); await page.getByText('Paste to PC').click(); await see('Pasted on your PC'); mock.off(); await see("Can't reach your PC"); await noMac(page);
+});
+test('PC: a locked one is unlocked there, not from the phone', { mock: PC }, async ({ page, mock, see, tap, shot }) => {
+  await listen(page); await page.reload(); await see('Control'); mock.set({ locked: true }); await see('Your PC is locked. Unlock it at the PC.'); assert.equal(await page.locator('.pic [data-act=live]').count(), 0); await shot('pc-locked');
+  await tap('Hide the screen'); assert.deepEqual(await page.locator('.putaway button').allInnerTexts(), ['Show screen']); mock.set({ locked: false }); await page.getByRole('button', { name: 'Control your PC' }).waitFor(); await tap('Show screen'); await page.getByRole('button', { name: 'Control your PC' }).waitFor(); await noMac(page);
+});
+test('PC: known from the state alone too', { mock: m => { PC(m); m.plain = true; } }, async ({ see, page }) => { await see('Your calendar'); await page.getByRole('button', { name: 'Control your PC' }).waitFor(); });
+test('PC: the kept page still knows when the PC is gone', { workers: 'allow', mock: PC }, async ({ page, mock, see }) => { await see('Your calendar'); await page.evaluate(() => navigator.serviceWorker.ready); await until(() => page.evaluate(async () => !!await (await caches.open('dive')).match('/assets/zoom.js') && !!await (await caches.open('dive')).match('/')), 'kept'); await listen(page); mock.off(); await page.reload(); await see("Can't reach your PC"); await noMac(page); });
+test('Mac: said by the state, or by nothing, changes no word', { mock: m => m.state.system = 'mac' }, async ({ page, mock, see, tap }) => { await listen(page); await page.reload(); await page.getByRole('button', { name: 'Control your Mac' }).waitFor(); mock.set({ locked: true }); await page.getByRole('button', { name: 'Unlock your Mac' }).waitFor(); await tap('Settings'); await see('BUA Dive on your Mac'); await see('Swap ⌘ and ⌥'); assert.ok((await page.evaluate(() => macs)).includes('Unlock your Mac')); });
+
 /* Talking */
 test('talk: hold, let go, answer', {}, async ({ page, mock, see, hold, lab, shot }) => {
   await see('Your calendar is open.'); await hold(1300); await shot('hold'); await page.mouse.up(); await see('Chrome is open.'); await shot('answer'); const [v] = mock.calls('/api/voice'); assert.ok(v.id); const n = v.body.length / 2; assert.ok(n > 16000 && n < 40000, n + ' samples');
