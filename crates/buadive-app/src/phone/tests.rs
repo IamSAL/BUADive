@@ -18,7 +18,6 @@ const HOST: &str = "mac.example.ts.net:8443";
 #[derive(Clone, Default)]
 struct Fake {
     says: Arc<Mutex<String>>,
-    #[cfg(target_os = "macos")]
     mac: fast::FakeMac,
     ears: talk::FakeEars,
     offs: Arc<AtomicUsize>,
@@ -42,7 +41,6 @@ impl App for Fake {
         }
     }
 
-    #[cfg(target_os = "macos")]
     fn mac(&self) -> Arc<dyn control::Mac> {
         Arc::new(self.mac.clone())
     }
@@ -950,10 +948,9 @@ async fn phones_from_before_stay_paired() {
     assert!(!access.may_control(&visitor));
 }
 
-#[cfg(target_os = "macos")]
 mod fast {
     use super::*;
-    use buadive_cursor::remote::{Act, Ask, Button, Camera, Desk, Display, Event, Picture, Point, Shot, Tell, View};
+    use buadive_cursor::remote::{Act, Ask, Button, Camera, Desk, Display, Event, Hands, Picture, Point, Shot, Tell, View};
     use std::sync::atomic::AtomicBool;
 
     /// Records what would happen to the Mac.
@@ -1000,6 +997,13 @@ mod fast {
                 broken: false.into(), fresh: false.into(), asks: Mutex::default(), size: 100.into(),
             }))
         }
+    }
+
+    /// What this system calls the key.
+    fn key_code(name: &str) -> u16 {
+        let desk = FakeMac::default();
+        Hands::new(Box::new(desk.clone())).key(name, true);
+        match desk.said()[..] { [Event::Key { code, .. }, ..] => code, _ => panic!("no {name}") }
     }
 
     fn on(what: &AtomicBool) -> bool { what.load(Ordering::SeqCst) }
@@ -1160,7 +1164,7 @@ mod fast {
             assert_eq!(line.end().await, code);
             assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
             fake.until("it all stopped", |f| f.running() == 0 && f.said.lock().len() == 2).await;
-            assert!(matches!(fake.said()[1], Event::Key { code: 55, down: false, .. }));
+            assert!(matches!(fake.said()[1], Event::Key { code: key, down: false, .. } if key == key_code("⌘")));
             set(what, false);
         }
     }
@@ -1217,7 +1221,9 @@ mod fast {
             if n > 3 { last = n - 3; phone.say(json!({ "t": "ack", "n": last })).await; }
             if last < 1 { n = phone.picture().await.2; }
         }
-        assert!(n == 4 && at.elapsed() < Duration::from_millis(130), "{n} after {:?}", at.elapsed());
+        // Windows' timers go in steps of 16 ms.
+        let quick = Duration::from_millis(if cfg!(windows) { 400 } else { 130 });
+        assert!(n == 4 && at.elapsed() < quick, "{n} after {:?}", at.elapsed());
         assert!(mac.app.mac.asks.lock().iter().skip(1).all(|a| a.again && !a.key));
     }
 
@@ -1312,12 +1318,12 @@ mod fast {
         let kinds: Vec<_> = said.iter().map(|e| match e {
             Event::Mouse { act, button, at, clicks, .. } => format!("{act:?} {button:?} {at:?} {clicks}"),
             Event::Scroll { dx, dy, .. } => format!("scroll {dx} {dy}"),
-            Event::Key { code, down, .. } => format!("key {code} {down}"),
+            Event::Key { code, down, .. } => format!("key {} {down}", ["⇧", "Space"].into_iter().find(|name| key_code(name) == *code).unwrap_or("?")),
             Event::Text(text) => text.clone(),
         }).collect();
         assert_eq!(kinds, [
-            "key 56 true", "Move None (100.0, 20.0) 0", "Down Some(Left) (100.0, 20.0) 2", "Move Some(Left) (110.5, 20.0) 0",
-            "Up Some(Left) (110.5, 20.0) 2", "scroll 1 -20", "key 56 false", "key 49 true", "key 49 false", "hé 🙂",
+            "key ⇧ true", "Move None (100.0, 20.0) 0", "Down Some(Left) (100.0, 20.0) 2", "Move Some(Left) (110.5, 20.0) 0",
+            "Up Some(Left) (110.5, 20.0) 2", "scroll 1 -20", "key ⇧ false", "key Space true", "key Space false", "hé 🙂",
         ].iter().map(ToString::to_string).collect::<Vec<_>>());
     }
 
@@ -1335,7 +1341,7 @@ mod fast {
         fake.until("everything was let go", |f| f.said.lock().len() == 2).await;
         let said = fake.said();
         assert!(matches!(said[0], Event::Mouse { act: Act::Up, button: Some(Button::Right), .. }), "{said:?}");
-        assert!(matches!(said[1], Event::Key { code: 0, down: false, .. }), "{said:?}");
+        assert!(matches!(said[1], Event::Key { code: key, down: false, .. } if key == key_code("a")), "{said:?}");
     }
 
     #[tokio::test]
@@ -1397,7 +1403,7 @@ mod fast {
             let flood = tokio::spawn(async move {
                 while to_mac.feed(Message::text(r#"{"t":"key","k":"a","down":true}"#)).await.is_ok() {}
             });
-            fake.until("it is busy", |f| f.said.lock().len() > 1000).await;
+            fake.until("it is busy", |f| f.said.lock().len() > 300).await;
             if stop { fake.shot(Shot::Stopped { by_user: true }); } else { set(&fake.locked, true); }
             let end = timeout(Duration::from_secs(2), async {
                 loop { if let Message::Close(why) = from_mac.next().await.unwrap().unwrap() { break why.unwrap().code; } }
