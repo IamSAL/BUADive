@@ -53,6 +53,8 @@ pub struct Inputs {
     /// Parts of the wheel's smallest turn.
     rest: Point,
     clicked: Option<(Button, (i32, i32), Instant)>,
+    /// Where the phone pressed last, and where the button went down instead.
+    aimed: Option<((i32, i32), (i32, i32))>,
     held: Vec<Input>,
 }
 
@@ -64,7 +66,14 @@ impl Inputs {
                 // At the far edges it ends in .9 of the last pixel.
                 let mut at = (at.0.floor() as i32, at.1.floor() as i32);
                 let press = button.filter(|_| act != Act::Move);
-                if let Some(button) = press && act == Act::Down { at = self.aim(button, at, clicks, pc, now); }
+                if let Some(button) = press && act == Act::Down {
+                    let asked = at;
+                    at = self.aim(button, asked, clicks, pc, now);
+                    self.aimed = Some((asked, at));
+                } else if act == Act::Up && let Some((_, aimed)) = self.aimed.filter(|(asked, _)| *asked == at) {
+                    // Or a click would be a small drag, which selects text.
+                    at = aimed;
+                }
                 let to = Input::Move { x: part(at.0 - pc.left, pc.w), y: part(at.1 - pc.top, pc.h) };
                 [Some(to), press.map(|button| pc.press(button, act == Act::Down))].into_iter().flatten().collect()
             }
@@ -195,6 +204,17 @@ mod tests {
         assert_eq!(down(1400, right, (100., 50.), 1), (100, 50), "much later");
         assert_eq!(down(1500, left, (9., 1439.), 1), (9, 1439));
         assert_eq!(down(1600, left, (9., 1439.), 1), (9, 1435), "not past the edge");
+    }
+
+    #[test]
+    fn a_click_that_is_moved_goes_up_where_it_went_down() {
+        let mut inputs = Inputs::default();
+        let mut at = |act, at, clicks| spot(&inputs.of(&mouse(act, Some(Button::Left), at, clicks), &PC, Instant::now()));
+        let (first, second) = ((100., 0.), (103., 2.));
+        assert_eq!([at(Act::Down, first, 1), at(Act::Up, first, 1)], [(100, 0); 2]);
+        assert_eq!([at(Act::Down, second, 2), at(Act::Up, second, 2)], [(100, 0); 2], "a double click");
+        assert_eq!([at(Act::Down, first, 1), at(Act::Up, first, 1)], [(100, 4); 2], "a new first click");
+        assert_eq!([at(Act::Down, first, 2), at(Act::Up, (300., 50.), 2)], [(100, 4), (300, 50)], "a drag");
     }
 
     #[test]

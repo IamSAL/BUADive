@@ -177,7 +177,10 @@ mod tests {
     }
 
     #[test]
-    fn a_process_knows_its_own_level() {
-        assert!(level(unsafe { GetCurrentProcess() }).unwrap() >= 0x1000);
+    fn the_level_of_a_process_can_be_read_with_the_least_access() {
+        let own = level(unsafe { GetCurrentProcess() }).unwrap();
+        assert!(own >= 0x1000);
+        let opened = unsafe { Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, std::process::id()).unwrap()) };
+        assert_eq!(level(*opened).unwrap(), own);
     }
 }
