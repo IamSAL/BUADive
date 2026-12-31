@@ -48,17 +48,25 @@ impl Out<'_> {
     }
 }
 
+/// Without the 3 that keeps two zeros and a small byte from looking like a start code.
+fn unescape(data: &[u8]) -> Vec<u8> {
+    let (mut raw, mut zeros) = (Vec::with_capacity(data.len()), 0);
+    for &byte in data {
+        if byte == 3 && zeros == 2 { zeros = 0; continue; }
+        raw.push(byte);
+        zeros = if byte == 0 { zeros + 1 } else { 0 };
+    }
+    raw
+}
+
 /// That there is video, not of the full range, in the colours of BT.709.
 const COLOURS: u32 = 0b1_101_0_1 << 24 | 0x01_01_01;
 
 /// Adds to an SPS that no picture comes out of order. Without that, some phones hold pictures back
-/// to put them in order. Names the colours too where they are missing, because phones guess others for
-/// small pictures. `None` when it isn't the kind the encoders make here, or says all that already.
+/// to put them in order. Names the colours too where that is missing or wrong, because phones guess others
+/// for small pictures. `None` when it isn't the kind the encoders make here, or says all that already.
 pub(super) fn in_order(sps: &[u8]) -> Option<Vec<u8>> {
-    let mut raw = Vec::new();
-    for &byte in sps {
-        if !(byte == 3 && raw.ends_with(&[0, 0])) { raw.push(byte); }
-    }
+    let raw = unescape(sps);
     // Baseline and Main.
     if !matches!(raw.get(1), Some(66 | 77)) { return None; }
     let mut bits = Bits { data: &raw, at: 32 };
@@ -88,11 +96,11 @@ pub(super) fn in_order(sps: &[u8]) -> Option<Vec<u8>> {
         if bits.one()? == 1 && bits.take(8)? == 255 { bits.take(32)?; }
         if bits.one()? == 1 { bits.one()?; }
         let colours = bits.at;
-        let named = bits.one()? == 1 && {
+        let named = Bits { data: &raw, at: colours }.take(30) == Some(COLOURS);
+        if bits.one()? == 1 {
             bits.take(4)?;
-            bits.one()? == 1
-        };
-        if named { bits.take(24)?; }
+            if bits.one()? == 1 { bits.take(24)?; }
+        }
         let rest = bits.at;
         if bits.one()? == 1 { bits.number()?; bits.number()?; }
         if bits.one()? == 1 { bits.take(32)?; bits.take(32)?; bits.one()?; }
@@ -108,8 +116,8 @@ pub(super) fn in_order(sps: &[u8]) -> Option<Vec<u8>> {
             for _ in 0..4 { bits.number()?; }
             if named && bits.number()? == 0 && bits.number()? <= references { return None; }
         }
-        out.copy(0, if named { rest } else { colours });
-        if !named { out.add(COLOURS, 30); }
+        out.copy(0, colours);
+        out.add(COLOURS, 30);
         out.copy(rest, end);
     }
     // The flag itself and "motion vectors may point outside", which both read as a 0 number, and the
@@ -157,6 +165,14 @@ mod tests {
         let told = sps(&[(0b100, 3), (0b110101, 6), (0x010101, 24), (0, 5), (0b1111, 4), (12, 7), (12, 7), (1, 1), (0b010, 3)]);
         assert_eq!(in_order(&sps(&[(0, 1)])), Some(told.clone()));
         assert_eq!(in_order(&told), None);
+        // Unknown, as some encoders put it, and with the order there already.
+        let unknown = sps(&[(0b100, 3), (0b110101, 6), (0x020202, 24), (0, 5), (0b1111, 4), (12, 7), (12, 7), (1, 1), (0b010, 3)]);
+        assert_eq!(in_order(&unknown), Some(told));
+    }
+
+    #[test]
+    fn only_the_bytes_that_were_added_go() {
+        assert_eq!(unescape(&[1, 0, 0, 3, 3, 0, 0, 3, 0, 0, 3, 1, 0, 3]), [1, 0, 0, 3, 0, 0, 0, 0, 1, 0, 3]);
     }
 
     #[test]

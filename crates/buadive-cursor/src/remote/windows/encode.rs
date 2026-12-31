@@ -133,7 +133,7 @@ pub(super) struct Encoder {
     last: i64,
     /// Pictures that never came out since the last one that did.
     missed: u32,
-    /// The next one has to be a key frame.
+    /// The phone will never get one that the next ones are made from, so it has to be a key frame.
     restart: bool,
     wait: Duration,
 }
@@ -217,18 +217,23 @@ impl Encoder {
     /// `image` is of the encoder's size. `None` when the encoder left it out.
     pub fn encode(&mut self, image: &Nv12, at: i64, ask: Ask) -> Result<Option<Picture>> {
         self.last = at.max(self.last + 1);
+        self.ready()?;
         if ask.rate != self.rate {
             self.set(&CODECAPI_AVEncCommonMeanBitRate, ask.rate).context("The encoder refused another rate")?;
             self.rate = ask.rate;
         }
         if ask.key || self.restart { self.set(&CODECAPI_AVEncVideoForceKeyFrame, 1u32).context("The encoder refused a key frame")?; }
         self.put(image)?;
-        let picture = self.get()?
-            .and_then(|data| annex_b::picture(&data, &self.header().unwrap_or_default()))
-            // The phone doesn't have what the others are made from.
-            .filter(|(key, _)| *key || !self.restart);
+        let picture = match self.get()? {
+            // One left out to keep to the rate is missed by nobody, and a key frame would only cost more.
+            None => None,
+            Some(data) => {
+                let picture = annex_b::picture(&data, &self.header().unwrap_or_default()).filter(|(key, _)| *key || !self.restart);
+                self.restart = picture.is_none();
+                picture
+            }
+        };
         self.missed = if picture.is_some() { 0 } else { self.missed + 1 };
-        self.restart = picture.is_none();
         if self.missed >= MISSED { bail!("The encoder makes no pictures any more"); }
         Ok(picture.map(|(key, data)| Picture { key, at: self.last as u64, data }))
     }
@@ -243,17 +248,22 @@ impl Encoder {
         }
     }
 
-    fn put(&mut self, image: &Nv12) -> Result<()> {
+    /// Waits until it takes a picture.
+    fn ready(&mut self) -> Result<()> {
         let until = Instant::now() + self.wait;
         while self.events.is_some() && self.takes == 0 {
             match self.hear(until)? {
                 None => bail!("The encoder takes no more pictures"),
                 Some(TAKES) => self.takes += 1,
                 // It is late, and the phone was told not to wait for it.
-                Some(HAS) => _ = self.take()?,
+                Some(HAS) => if let Out::Picture(..) = self.take()? { self.restart = true; },
                 Some(_) => {}
             }
         }
+        Ok(())
+    }
+
+    fn put(&mut self, image: &Nv12) -> Result<()> {
         unsafe {
             let mut info = MFT_INPUT_STREAM_INFO::default();
             self.transform.GetInputStreamInfo(self.input, &mut info)?;
@@ -286,7 +296,8 @@ impl Encoder {
                 }
             }
             match self.take()? {
-                Out::Picture(at, _) if self.missed > 0 && at < self.last * TICKS => {}
+                // From before, and not just rounded.
+                Out::Picture(at, _) if self.missed > 0 && at < (self.last - 1000) * TICKS => self.restart = true,
                 Out::Picture(_, data) => return Ok(Some(data)),
                 Out::Changed => {}
                 Out::Nothing => return Ok(None),

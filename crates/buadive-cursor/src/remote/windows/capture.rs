@@ -121,7 +121,6 @@ struct Watcher {
     desktop: Option<Desktop>,
     /// Since when it can't be captured.
     lost: Option<Instant>,
-    changed: Instant,
 }
 
 struct Watching {
@@ -133,17 +132,14 @@ struct Watching {
 
 impl Watcher {
     fn new(display: u32, words: mpsc::Receiver<Word>) -> Self {
-        Self { display, words, eyes: Vec::new(), desktop: None, lost: None, changed: Instant::now() }
+        Self { display, words, eyes: Vec::new(), desktop: None, lost: None }
     }
 
     fn run(mut self) {
         let mut wait = Duration::ZERO;
         loop {
-            let mut word = self.words.recv_timeout(wait).ok();
-            while let Some(heard) = word {
-                self.hear(heard);
-                word = self.words.try_recv().ok();
-            }
+            let until = Instant::now() + wait;
+            while let Ok(word) = self.words.recv_timeout(until.saturating_duration_since(Instant::now())) { self.hear(word); }
             self.eyes.retain(|w| w.eye.strong_count() > 0);
             if self.eyes.is_empty() {
                 // Nobody new can come while this is held.
@@ -184,18 +180,16 @@ impl Watcher {
         for there in self.eyes.iter_mut().filter_map(|w| w.there.take()) { let _ = there.send(Ok(())); }
     }
 
-    /// Answers with how long to wait for words before the next look.
+    /// Answers with how long to listen before the next look.
     fn look(&mut self) -> Duration {
-        std::thread::sleep(FRAME.saturating_sub(self.changed.elapsed()));
         match self.change() {
             Ok(change) => {
                 self.lost = None;
                 let Some(at) = change else { return Duration::ZERO };
-                self.changed = Instant::now();
                 for w in &self.eyes {
                     if let Some(eye) = w.eye.upgrade() { eye.changed(w.part, at); }
                 }
-                // Whoever was told asks for it at once.
+                // Whoever was told asks for it now.
                 FRAME
             }
             Err(e) => {
@@ -304,10 +298,7 @@ impl Desktop {
         let duplication = self.duplication.clone().context("it is gone")?;
         let (mut about, mut image) = (DXGI_OUTDUPL_FRAME_INFO::default(), None);
         match unsafe { duplication.AcquireNextFrame(LOOK, &mut about, &mut image) } {
-            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                let late = self.doubt.take_if(|since| since.elapsed() >= DOUBT);
-                return Ok(late.map(|_| clock()));
-            }
+            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(self.trusted()),
             acquired => acquired?,
         }
         // Without a time only the pointer moved. That is not in the picture, except on the rare PCs whose
@@ -318,7 +309,12 @@ impl Desktop {
             self.doubt = (!new).then(Instant::now);
         }
         unsafe { duplication.ReleaseFrame()? };
-        Ok(new.then(|| micros(about.LastPresentTime)))
+        Ok(if new { Some(micros(about.LastPresentTime)) } else { self.trusted() })
+    }
+
+    /// Now, when the first picture was in doubt for long enough.
+    fn trusted(&mut self) -> Option<i64> {
+        self.doubt.take_if(|since| since.elapsed() >= DOUBT).map(|_| clock())
     }
 
     /// Copies the picture, because Windows wants its own back.
@@ -508,10 +504,10 @@ mod tests {
 
     #[test]
     fn the_clock_goes_on_in_microseconds() {
-        let (before, started) = (clock(), Instant::now());
+        let (started, before) = (Instant::now(), clock());
         std::thread::sleep(Duration::from_millis(20));
         let passed = clock() - before;
-        assert!((19_000..=started.elapsed().as_micros() as i64 + 1000).contains(&passed), "{passed}");
+        assert!((19_000..=started.elapsed().as_micros() as i64 + 2).contains(&passed), "{passed}");
     }
 
     #[test]
