@@ -30,7 +30,7 @@ mod net;
 mod pair;
 pub mod setup;
 mod socket;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;
 
 use net::{Machine, Route, Via, Wanted};
@@ -267,8 +267,11 @@ async fn accept<A: App>(listener: TcpListener, tls: Option<TlsAcceptor>, site: A
 }
 
 async fn converse<A: App>(mut stream: impl AsyncRead + AsyncWrite + Unpin + Send, from: IpAddr, site: &Site<A>) {
-    if let Err(answer) = answer(&mut stream, from, site).await {
-        let _ = write(&mut stream, answer, &site.route.host).await;
+    match answer(&mut stream, from, site).await {
+        Err(answer) => { let _ = write(&mut stream, answer, &site.route.host).await; }
+        // A reset makes Windows drop what the other side hasn't read yet, like the reason a WebSocket was closed.
+        Ok(()) if cfg!(windows) => { let _ = hang_up(&mut stream).await; }
+        Ok(()) => {}
     }
 }
 
@@ -314,6 +317,10 @@ async fn write(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), Answer { repl
     for part in reply.body.chunks(64 * 1024) {
         timeout(SEND_TIME, stream.write_all(part)).await??;
     }
+    hang_up(stream).await
+}
+
+async fn hang_up(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Result<()> {
     timeout(SEND_TIME, stream.shutdown()).await??;
     // Closing with unread input would reset the connection and could take the answer with it.
     let _ = timeout(Duration::from_secs(2), tokio::io::copy(&mut stream.take(MAX_BODY as u64), &mut tokio::io::sink())).await;
