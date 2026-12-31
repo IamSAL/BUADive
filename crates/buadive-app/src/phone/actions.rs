@@ -205,6 +205,9 @@ fn copied(text: Option<String>) -> Reply {
 fn paste_on_mac(text: String) -> Reply {
     paste(text, mac::locked(), |text| {
         arboard::Clipboard::new()?.set_text(text).with_context(|| format!("The {DEVICE}'s clipboard is busy. Try again."))?;
+        #[cfg(windows)]
+        anyhow::ensure!(!buadive_cursor::remote::Desk::refused(&buadive_cursor::remote::RealDesk::default()),
+            "The text is on your PC's clipboard, but Windows doesn't let Dive paste into the program in front.");
         buadive_cursor::send_hotkey(if cfg!(windows) { "ctrl+v" } else { "cmd+v" })
     })
 }
