@@ -1175,6 +1175,14 @@ mod fast {
             }
         }
 
+        /// The first picture of a new view. A sharper one of the old view may come before it.
+        async fn new_view(&mut self) -> (Value, bool, u32) {
+            loop {
+                let (said, key, n) = self.picture().await;
+                if let Some(view) = said.into_iter().find(|s| s["t"] == "video") { return (view, key, n); }
+            }
+        }
+
         async fn end(&mut self) -> u16 {
             loop {
                 if let Told::Closed(code) = self.hear(1500).await.expect("still open") { return code; }
@@ -1330,12 +1338,12 @@ mod fast {
         let (_, key, _) = phone.picture().await;
         assert!(key, "although the others were never answered");
         phone.say(json!({ "t": "show", "monitor": "all", "max": 1500 })).await;
-        let (said, key, n) = phone.picture().await;
-        assert_eq!((&said[0]["monitor"], &said[0]["w"], &said[0]["x"], &said[0]["pw"], key), (&json!("all"), &json!(1500), &json!(0.), &json!(1500.), true));
+        let (view, key, n) = phone.new_view().await;
+        assert_eq!((&view["monitor"], &view["w"], &view["x"], &view["pw"], key), (&json!("all"), &json!(1500), &json!(0.), &json!(1500.), true));
         phone.say(json!({ "t": "ack", "n": n })).await;
         fake.displays.lock().pop();
-        let (said, key, _) = phone.picture().await;
-        assert_eq!((&said.last().unwrap()["pw"], key), (&json!(1000.), true), "a display was taken away");
+        let (view, key, _) = phone.new_view().await;
+        assert_eq!((&view["pw"], key), (&json!(1000.), true), "a display was taken away");
         assert_eq!(fake.running(), 1);
     }
 
