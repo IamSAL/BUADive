@@ -26,7 +26,9 @@ pub(super) struct Machine {
     pub tailscale: Vec<PathBuf>,
     pub tailscale_port: u16,
     pub wifi_port: u16,
-    pub screen_sharing: SocketAddr,
+    /// Where a phone signs in to get Control. `None` where its user allows that with a switch instead:
+    /// nothing is connected to there, because it would be someone else's program.
+    pub screen_sharing: Option<SocketAddr>,
     pub network: Arc<dyn Fn() -> Option<Network> + Send + Sync>,
     pub published: Mutex<Option<(Instant, Problem)>>,
 }
@@ -39,7 +41,7 @@ impl Machine {
                 .map(PathBuf::from).to_vec(),
             tailscale_port: 8788,
             wifi_port: 8789,
-            screen_sharing: SocketAddr::from(([127, 0, 0, 1], 5900)),
+            screen_sharing: cfg!(target_os = "macos").then(|| SocketAddr::from(([127, 0, 0, 1], 5900))),
             network: Arc::new(network),
             published: Mutex::new(None),
         }

@@ -109,6 +109,11 @@ impl Mac {
     }
 
     fn start(&mut self, screen_sharing: SocketAddr) {
+        self.serve(Some(screen_sharing));
+    }
+
+    /// A PC has no Screen Sharing.
+    fn serve(&mut self, screen_sharing: Option<SocketAddr>) {
         self._task = JoinSet::new();
         let network = Arc::clone(&self.network);
         self._task.spawn(supervise(self.app.clone(), Arc::clone(&self.config), Arc::clone(&self.access), Machine {
@@ -1084,7 +1089,7 @@ mod fast {
     async fn ready(name: &str) -> (Mac, String) {
         let mac = Mac::new(PhoneMode::Tailscale);
         let cookie = mac.pair(name).await;
-        mac.access.let_control(&mac.access.visitor(Some(&format!("dive={cookie}"))).ok().unwrap());
+        mac.access.set_control(&mac.access.visitor(Some(&format!("dive={cookie}"))).ok().unwrap().id, true);
         (mac, cookie)
     }
 
@@ -1125,6 +1130,77 @@ mod fast {
             assert!(matches!(fake.said()[1], Event::Key { code: 55, down: false, .. }));
             set(what, false);
         }
+    }
+
+    /// The code and reason a phone hears right after opening `path`.
+    async fn closed(mac: &Mac, path: &str, cookie: &str) -> (u16, String) {
+        match timeout(Duration::from_secs(1), mac.socket(path, cookie).await.next()).await.unwrap().unwrap().unwrap() {
+            Message::Close(Some(why)) => (why.code.into(), why.reason.to_string()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mac_wants_a_sign_in_and_a_pc_its_switch() {
+        assert_eq!(Machine::this().screen_sharing.map(|a| a.to_string()), cfg!(target_os = "macos").then(|| "127.0.0.1:5900".into()));
+        let mac = Mac::new(PhoneMode::Tailscale);
+        let cookie = mac.pair("OnePlus").await;
+        let (code, reason) = closed(&mac, "/api/control", &cookie).await;
+        assert!(code == 4003 && reason.contains("hasn't signed in to the "), "{code} {reason}");
+
+        let mut mac = Mac::new(PhoneMode::Tailscale);
+        mac.serve(None);
+        let cookie = mac.pair("OnePlus").await;
+        let (code, reason) = closed(&mac, "/api/control", &cookie).await;
+        assert!(code == 4003 && reason.starts_with("Turn on Control for this phone in Dive on the "), "{code} {reason}");
+        assert_eq!(closed(&mac, "/api/vnc", &cookie).await.0, 4001);
+        assert_eq!(mac.app.mac.starts(), 0);
+    }
+
+    #[tokio::test]
+    async fn on_a_pc_only_its_user_gives_and_takes_control() {
+        let mut mac = Mac::new(PhoneMode::Tailscale);
+        mac.serve(None);
+        let sure = json!({ "code": mac.code().await, "name": "Sly", "control": true }).to_string();
+        let asked = mac.call("POST", "/api/pair", "", sure.as_bytes()).await.json()["id"].as_str().unwrap().to_owned();
+        mac.access.answer(&asked, true);
+        let sly = mac.call("GET", &format!("/api/pair/{asked}"), "", b"").await.cookie();
+        let other = mac.pair("Other").await;
+        let id = mac.access.status().devices[0].id.clone();
+        let body = json!({ "id": id, "control": true, "on": true }).to_string();
+        for path in ["/api/control", "/api/phone", "/api/state", "/api/approval", "/api/handoff", "/api/app", "/api/vnc", "/api/events"] {
+            for method in ["POST", "PUT", "PATCH"] { mac.call(method, path, &sly, body.as_bytes()).await; }
+        }
+        closed(&mac, "/api/vnc", &sly).await;
+        let allowed = async |mac: &Mac, cookie: &str| mac.call("GET", "/api/state", cookie, b"").await.json()["control"] == true;
+        assert!(!allowed(&mac, &sly).await && mac.access.status().devices.iter().all(|d| !d.control));
+
+        mac.access.set_control(&id, true);
+        assert!(allowed(&mac, &sly).await && !allowed(&mac, &other).await);
+        assert_eq!(mac.access.status().devices.iter().map(|d| d.control).collect::<Vec<_>>(), [true, false]);
+        assert!(Access::load(&mac.dir).status().devices[0].control, "after a restart");
+        assert_eq!(closed(&mac, "/api/control", &other).await.0, 4003);
+
+        let others = mac.access.status().devices[1].id.clone();
+        mac.access.set_control(&others, true);
+        let mut stays = showing(&mac, &other).await;
+        let mut phone = holding(&mac, &sly).await;
+        let at = Instant::now();
+        mac.access.set_control(&id, false);
+        released(&mac.app.mac).await;
+        assert!(at.elapsed() < Duration::from_millis(200), "{:?}", at.elapsed());
+        assert_eq!(phone.end().await, 4003);
+        mac.app.mac.until("one is left", |f| f.running() == 1).await;
+        stays.say(json!({ "t": "key frame" })).await;
+        assert!(stays.picture().await.1, "the other phone goes on");
+        assert!(!allowed(&mac, &sly).await && !Access::load(&mac.dir).status().devices[0].control);
+        assert_eq!(closed(&mac, "/api/control", &sly).await.0, 4003);
+
+        // The file that still allows it must not come back.
+        std::fs::create_dir_all(mac.dir.join("phones.part/in the way")).unwrap();
+        mac.access.set_control(&others, false);
+        assert_eq!(stays.end().await, 4003);
+        assert!(Access::load(&mac.dir).status().devices.is_empty());
     }
 
     #[tokio::test]
@@ -1451,7 +1527,7 @@ mod fast {
     async fn a_new_session_replaces_the_old_one_of_that_phone_only() {
         let (mac, first) = ready("First").await;
         let second = mac.pair("Second").await;
-        mac.access.let_control(&mac.access.visitor(Some(&format!("dive={second}"))).ok().unwrap());
+        mac.access.set_control(&mac.access.visitor(Some(&format!("dive={second}"))).ok().unwrap().id, true);
         let mut other = showing(&mac, &second).await;
         let mut old = holding(&mac, &first).await;
         let mut new = showing(&mac, &first).await;

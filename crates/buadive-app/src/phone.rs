@@ -206,7 +206,7 @@ struct Site<A> {
     route: Route,
     /// SHA-256 of Dive's own certificate, on Wi-Fi.
     pin: Option<String>,
-    screen_sharing: SocketAddr,
+    screen_sharing: Option<SocketAddr>,
     turns: socket::Phones,
     talking: socket::Phones,
 }

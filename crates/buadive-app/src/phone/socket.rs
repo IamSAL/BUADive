@@ -15,7 +15,7 @@ use tokio::time::timeout;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
-use tokio_tungstenite::tungstenite::{Error, Message};
+use tokio_tungstenite::tungstenite::{Error, Message, Utf8Bytes};
 
 const EVERY: Duration = Duration::from_millis(250);
 const PING: Duration = Duration::from_secs(20);
@@ -53,7 +53,7 @@ impl Phones {
     }
 }
 
-pub(super) fn close(code: u16, reason: &'static str) -> Option<CloseFrame> {
+pub(super) fn close(code: u16, reason: impl Into<Utf8Bytes>) -> Option<CloseFrame> {
     Some(CloseFrame { code: code.into(), reason: reason.into() })
 }
 
@@ -63,10 +63,9 @@ pub(super) async fn open<A: App, S: AsyncRead + AsyncWrite + Unpin + Send>(
 ) -> Result<(), Answer> {
     let accept = accept(request)?;
     let live = request.path == "/api/vnc";
-    let screen = if live {
-        timeout(Duration::from_secs(3), TcpStream::connect(site.screen_sharing)).await.ok().and_then(Result::ok)
-    } else {
-        None
+    let screen = match site.screen_sharing.filter(|_| live) {
+        Some(address) => timeout(Duration::from_secs(3), TcpStream::connect(address)).await.ok().and_then(Result::ok),
+        None => None,
     };
     if let Some(screen) = &screen { let _ = screen.set_nodelay(true); }
     let head = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
@@ -75,10 +74,12 @@ pub(super) async fn open<A: App, S: AsyncRead + AsyncWrite + Unpin + Send>(
     let (mut to_phone, mut from_phone) =
         WebSocketStream::from_partially_read(stream, rest, Role::Server, Some(limits)).await.split();
     if is_control(request) {
-        let allowed = site.access.may_control(visitor);
         let end = tokio::select! {
-            end = control::serve(&mut to_phone, &mut from_phone, &visitor.id, allowed, site.app.mac(), &site.turns) => end,
+            // Nothing of a session may begin before these two had their say.
+            biased;
             () = site.access.gone(visitor) => None,
+            () = site.access.control_over(visitor) => close(control::NOT_ALLOWED, control::how_to_allow(site.screen_sharing.is_some())),
+            end = control::serve(&mut to_phone, &mut from_phone, &visitor.id, site.app.mac(), &site.turns) => end,
         };
         let _ = timeout(Duration::from_secs(1), to_phone.send(Message::Close(end))).await;
         return Ok(());
@@ -108,7 +109,7 @@ pub(super) async fn open<A: App, S: AsyncRead + AsyncWrite + Unpin + Send>(
             let sign_in = Mutex::new(SignIn::new());
             tokio::select! {
                 _ = picture(&mut from_screen, &mut to_phone, |bytes| {
-                    if sign_in.lock().follow(Talker::Mac, bytes) { site.access.let_control(visitor); }
+                    if sign_in.lock().follow(Talker::Mac, bytes) { site.access.set_control(&visitor.id, true); }
                 }) => {}
                 _ = input(&mut from_phone, &mut to_screen, |bytes| { sign_in.lock().follow(Talker::Phone, bytes); }) => {}
                 () = site.access.gone(visitor) => {}
