@@ -148,7 +148,13 @@ pub async fn forget() {
 #[cfg(any(windows, test))]
 async fn forget_on(machine: &Machine) {
     net::withdraw(machine).await;
-    let _ = std::fs::remove_file(machine.dir.join("phones.json"));
+    // Not while some program reads it.
+    for _ in 0..20 {
+        match std::fs::remove_file(machine.dir.join("phones.json")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => tokio::time::sleep(Duration::from_millis(100)).await,
+            _ => break,
+        }
+    }
     let _ = std::fs::remove_dir_all(machine.dir.join("phone-certificates"));
 }
 
@@ -194,6 +200,7 @@ async fn supervise<A: App>(app: A, config: Arc<RwLock<AppConfig>>, access: Arc<A
             let soon = matches!(wanted, Wanted::Wifi(_)) || listening.is_none();
             while checked.elapsed() < Duration::from_secs(if soon || access.watched() { 5 } else { 60 }) {
                 tokio::time::sleep(Duration::from_secs(1)).await;
+                access.retry();
             }
         };
         tokio::select! {

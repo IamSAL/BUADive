@@ -88,6 +88,8 @@ struct Handoff {
 struct Inner {
     book: Book,
     saved_at: i64,
+    /// The file still has what was taken from a phone.
+    stale: bool,
     base: Option<String>,
     problem: Option<Problem>,
     looked: Option<Instant>,
@@ -197,11 +199,24 @@ impl Access {
 
     /// For what is taken from a phone, because the old file would give it back.
     fn save_or_drop(&self, s: &mut Inner, what: &str) {
-        if let Err(e) = self.save(s) {
+        if let Err(e) = self.take_back(s) {
             tracing::error!("{what} was not saved, so every phone has to connect again if Dive restarts now: {e:#}");
-            let _ = std::fs::remove_file(&self.file);
-            s.saved_at = 0;
         }
+    }
+
+    fn take_back(&self, s: &mut Inner) -> Result<()> {
+        let saved = self.save(s);
+        if saved.is_err() {
+            s.saved_at = 0;
+            s.stale = std::fs::remove_file(&self.file).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound);
+        }
+        saved
+    }
+
+    /// Windows neither replaces nor deletes a file while some program reads it, so this is tried until it works.
+    pub fn retry(&self) {
+        let mut s = self.inner.lock();
+        if s.stale { let _ = self.take_back(&mut s); }
     }
 
     /// The paired phone a `Cookie` header belongs to.
@@ -369,6 +384,7 @@ impl Access {
     fn save(&self, s: &mut Inner) -> Result<()> {
         write_private(&self.file, &serde_json::to_vec_pretty(&s.book)?)?;
         s.saved_at = chrono::Utc::now().timestamp_millis();
+        s.stale = false;
         Ok(())
     }
 

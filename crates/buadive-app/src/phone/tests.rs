@@ -396,6 +396,32 @@ async fn a_removed_phone_stays_out_when_the_disk_is_full() {
 }
 
 #[tokio::test]
+async fn a_removed_phone_stays_out_although_its_file_was_in_use() {
+    let mac = Mac::new(PhoneMode::Tailscale);
+    mac.pair("Stolen").await;
+    let known = || Access::load(&mac.dir).status().devices.len();
+    // A backup that reads the file. Elsewhere only the folder can keep a file from being deleted.
+    #[cfg(windows)]
+    let reader = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 1)
+        .open(mac.dir.join("phones.json")).unwrap();
+    #[cfg(unix)]
+    let folder = |mode| std::fs::set_permissions(&mac.dir, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+    #[cfg(unix)]
+    folder(0o500);
+    mac.access.remove(&mac.access.status().devices[0].id);
+    assert_eq!(known(), 1, "the file was in use");
+    #[cfg(windows)]
+    drop(reader);
+    #[cfg(unix)]
+    folder(0o700);
+    for _ in 0..50 {
+        if known() == 0 { return; }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the file still lets the phone in");
+}
+
+#[tokio::test]
 async fn codes_and_questions_run_out_while_the_mac_sleeps() {
     let mac = Mac::new(PhoneMode::Tailscale);
     let cookie = mac.pair("OnePlus").await;
