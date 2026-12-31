@@ -5,7 +5,7 @@
 use super::socket::{LOCKED, Phones, REPLACED, close, send};
 use anyhow::{Context, Result};
 use buadive_core::DEVICE;
-use buadive_cursor::remote::{Ask, Button, Camera, Desk, Display, Flow, Hands, Shot, Tell, View};
+use buadive_cursor::remote::{Ask, Button, Camera, Desk, Display, Flow, Hands, Shot, Tell, Unable, View};
 use futures_util::{Sink, Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -49,6 +49,8 @@ const FAILED: Duration = Duration::from_millis(50);
 /// Asking for a key frame gives up on what is on the way, so not every time.
 const FORGET: Duration = Duration::from_millis(500);
 const RESTARTS: u32 = 5;
+/// A PC takes seconds to find out that it can't show a display, and the page waits 15 for the first picture.
+const GIVE_UP: Duration = Duration::from_secs(8);
 /// Pictures that may wait for a slow line. The phone's own word for what it has shown is not enough.
 const WAITING: u32 = 3;
 /// Someone who was typing or about to click needs this long to see that a question opened on the Mac.
@@ -194,6 +196,11 @@ fn allows(key: &str, windows: bool) -> bool {
     key == "Return" || windows && key.eq_ignore_ascii_case("y")
 }
 
+/// Whether starting the picture once more is no use.
+fn hopeless(starts: u32, trying: Duration, windows: bool) -> bool {
+    starts >= RESTARTS || windows && starts > 0 && trying >= GIVE_UP
+}
+
 struct Session {
     mac: Arc<dyn Mac>,
     out: UnboundedSender<Message>,
@@ -215,9 +222,12 @@ struct Session {
     stale: bool,
     camera: Option<Box<dyn Camera>>,
     shots: UnboundedReceiver<Shot>,
-    /// Starts since the last picture, and when to try the next one.
+    /// Starts since the last picture, when the first of them was, and when to try the next one.
     starts: u32,
+    trying: Instant,
     retry: Option<Instant>,
+    /// Why the last start failed, if the user can do something about it.
+    unable: Option<Unable>,
 
     flow: Flow,
     number: u32,
@@ -247,7 +257,7 @@ impl Session {
         Self {
             hands: Hands::new(mac.desk()), mac, out, written, refused: false, moved: now - SETTLE, heard: now,
             show: None, resting: false, displays: Vec::new(), view: None, starting: None, stale: false, camera: None, shots: unbounded_channel().1,
-            starts: 0, retry: None,
+            starts: 0, trying: now, retry: None, unable: None,
             flow: Flow::new(now), number: 0, encoding: false, want_key: true, announced: false, forgot: now - FORGET,
             sharpen: None, passes: 0, sharpening: false,
             worth: 0, shown: 0, seen: now, got: 0, keeps: u32::MAX, repeats: 0, repeating: false, sent: now,
@@ -268,6 +278,7 @@ impl Session {
                 started = async { self.starting.as_mut().expect("checked").await }, if self.starting.is_some() => {
                     self.starting = None;
                     let started = started.context("the capture crashed").flatten();
+                    self.unable = started.as_ref().err().and_then(|e| e.downcast_ref()).copied();
                     match started {
                         _ if self.stale => {
                             drop(started);
@@ -434,6 +445,7 @@ impl Session {
     fn start(&mut self) {
         self.stop();
         if self.stale { return; }
+        if self.starts == 0 { self.trying = Instant::now(); }
         self.starts += 1;
         self.want_key = true;
         self.announced = false;
@@ -452,7 +464,14 @@ impl Session {
 
     /// Tries again a few times: a display that wakes up or changes can stop a recording.
     fn failed(&mut self) -> Option<CloseFrame> {
-        if self.starts >= RESTARTS { return close(BROKEN, format!("The {DEVICE}'s screen can't be shown")); }
+        if hopeless(self.starts, self.trying.elapsed(), cfg!(windows)) {
+            let why = match self.unable {
+                Some(Unable(why)) => why.into(),
+                None if cfg!(windows) => "Dive couldn't start the video. Try again, or restart the PC.".into(),
+                None => format!("The {DEVICE}'s screen can't be shown"),
+            };
+            return close(BROKEN, why);
+        }
         self.stop();
         self.retry = Some(Instant::now() + CHECK);
         None
@@ -523,6 +542,14 @@ mod tests {
         for (key, mac, pc) in [("Return", true, true), ("y", false, true), ("Y", false, true), ("n", false, false), ("Esc", false, false)] {
             assert_eq!((allows(key, false), allows(key, true)), (mac, pc), "{key}");
         }
+    }
+
+    #[test]
+    fn a_pc_gives_up_before_the_page_does() {
+        let s = Duration::from_secs;
+        assert!(!hopeless(0, s(900), true), "a picture that worked until now");
+        assert!(!hopeless(1, s(5), true) && hopeless(2, s(9), true) && hopeless(5, s(1), true));
+        assert!(!hopeless(4, s(60), false) && hopeless(5, s(1), false), "a Mac only counts");
     }
 
     #[test]

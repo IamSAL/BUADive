@@ -206,7 +206,7 @@ export class LiveScreen {
     if (code === 4003) this.control = false;
     if (code === 4004) this.locked = true;
     if (code === 'unable') this.unable = said || 'no reason given';
-    if (windows) return this.barred(code);
+    if (windows) return this.barred(code, said);
     if (this.rfb?._rfbConnectionState === 'connected') return this.state === 'connecting' && this.ready();
     if (!this.rfb) this.share();
   }
@@ -223,10 +223,10 @@ export class LiveScreen {
   }
 
   /// A PC that doesn't show its screen has no second way, so this says why.
-  barred(code) {
+  barred(code, said) {
     this.drop();
-    const kind = { 4003: 'not-allowed', 4004: 'locked' }[code] ?? 'unplayable';
-    this.status(kind, kind === 'unplayable' && { why: this.why() });
+    const kind = { 1011: 'no-picture', 4003: 'not-allowed', 4004: 'locked' }[code] ?? 'unplayable';
+    this.status(kind, { why: kind === 'unplayable' ? this.why() : said });
   }
 
   // ---- Screen Sharing ----

@@ -16,7 +16,7 @@ Exactly one mode is active. Dive removes its own `tailscale serve` entry when Ta
 On Windows:
 
 - Dive takes its ports with `SO_EXCLUSIVEADDRUSE`, so no other program can share them.
-- "The network" is the router's address and hardware address on the default route of a real Ethernet or Wi-Fi adapter. A PC whose cable or Wi-Fi goes through a Hyper-V external switch has only virtual adapters there, so same Wi-Fi mode finds no network; Tailscale mode works.
+- "The network" is the router's address and hardware address on the default route of a real Ethernet or Wi-Fi adapter. A PC whose cable or Wi-Fi goes through a Hyper-V external switch or a network bridge has only virtual adapters there, so same Wi-Fi mode finds no network; Tailscale mode works.
 - Tailscale mode listens on 127.0.0.1 only and needs nothing from Windows Firewall. In same Wi-Fi mode Windows asks once whether Dive may be reached, when it first listens. Allowing it needs an administrator. Cancel, or any answer of another user, makes a rule that blocks Dive, and Windows never asks again. Dive doesn't change the firewall. It looks at the rules, and when they surely block it the Phone tab says how to allow it.
 
 ## Who may do what
@@ -91,7 +91,7 @@ Thread { id: string|null, turns: [{id, you, dive: string|null, ok: bool|null, at
 
 - `/api/events`: the server sends `State` as JSON on connect and whenever it changes, at most four times a second, and `{"ping":n}` every 20 seconds. The phone sends nothing.
 - `/api/vnc`: binary frames, bytes to and from this Mac's Screen Sharing on `127.0.0.1:5900`; closes with 4001 when Screen Sharing is off. Used to sign in the first time and while the Mac is locked. noVNC signs in with a name and password this Mac accepts for Screen Sharing, which Dive neither keeps nor logs. They pass encrypted, so Dive can't tell which account of this Mac it was: any that may use Screen Sharing lets an already paired phone control the session Dive runs in. Dive only watches the reply: when Screen Sharing accepts the sign-in, the phone is remembered as allowed to control (`control` in `phones.json`, cleared when the phone is removed). On Windows it always closes with 4001, see below.
-- `/api/control`: Dive's own fast picture and input, for a phone with `control`. Closes with 4003 without it, also at the moment it is taken away, 4004 while the Mac is locked, 4005 without Screen Recording permission or when someone stopped the recording from the menu bar, 4006 without Accessibility permission, 4002 when a newer session of the same phone took over, and 1011 when the screen could not be captured.
+- `/api/control`: Dive's own fast picture and input, for a phone with `control`. Closes with 4003 without it, also at the moment it is taken away, 4004 while the Mac is locked, 4005 without Screen Recording permission or when someone stopped the recording from the menu bar, 4006 without Accessibility permission, 4002 when a newer session of the same phone took over, and 1011 when the screen could not be captured. On Windows its reason is a sentence for the user, and the phone doesn't try again by itself.
 
 ### `/api/control`
 
@@ -147,6 +147,7 @@ Dive's question is a card of its own on the PC, and the phone answers it with `P
 - Positions and sizes are pixels of all displays together, not points. The main display starts at 0, 0.
 - `"⌘"` is the Windows key, `"⌥"` is Alt and `"⌃"` is Ctrl. `POST /api/clipboard` presses Ctrl+V.
 - A held key whose release Windows refuses, because the screen was locked or a program with more rights came to the front, is let go as soon as Windows takes it.
+- The picture needs Windows' own video parts. An N edition of Windows only has them with Microsoft's Media Feature Pack. It also needs a monitor that is connected and switched on. The phone says so when one of them is missing.
 
 ### Staying reachable
 

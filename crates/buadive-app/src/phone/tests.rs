@@ -1007,7 +1007,7 @@ async fn phones_from_before_stay_paired() {
 
 mod fast {
     use super::*;
-    use buadive_cursor::remote::{Act, Ask, Button, Camera, Desk, Display, Event, Hands, Picture, Point, Shot, Tell, View};
+    use buadive_cursor::remote::{Act, Ask, Button, Camera, Desk, Display, Event, Hands, Picture, Point, Shot, Tell, Unable, View};
     use std::sync::atomic::AtomicBool;
 
     /// Records what would happen to the Mac.
@@ -1101,7 +1101,7 @@ mod fast {
         fn watch(&self, _: &View, _: u32, tell: Tell) -> Result<Box<dyn Camera>> {
             self.starts.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(50));
-            if on(&self.broken) { anyhow::bail!("broken"); }
+            if on(&self.broken) { return Err(anyhow::anyhow!("broken").context(Unable("Switch the display on."))); }
             self.running.fetch_add(1, Ordering::SeqCst);
             *self.tell.lock() = Some(Arc::clone(&tell));
             self.change();
@@ -1684,10 +1684,10 @@ mod fast {
         let before = fake.starts();
         let mut phone = line(&mac, &cookie).await;
         phone.say(json!({ "t": "show", "monitor": 1 })).await;
-        let code = loop {
-            if let Some(Told::Closed(code)) = phone.hear(6000).await { break code; }
+        let end = loop {
+            if let Message::Close(why) = timeout(Duration::from_secs(6), phone.0.next()).await.unwrap().unwrap().unwrap() { break why.unwrap(); }
         };
-        assert_eq!((code, fake.starts() - before), (1011, 5));
+        assert_eq!((end.code.into(), end.reason.as_str(), fake.starts() - before), (1011, "Switch the display on.", 5));
     }
 }
 

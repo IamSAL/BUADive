@@ -551,6 +551,10 @@ test('a PC: each other reason is told, without a slower way', async () => {
     mac.fast.refuse = null;
     await tap(code === 4002 ? 'Use it here' : 'Try again'); await tapable();
   }
+  mac.fast.why = 'Check that a monitor is connected and switched on.'; mac.fast.refuse = 1011; mac.fast.close(1011);
+  await see("Your PC can't show its screen"); await see(mac.fast.why);
+  if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/pc-no-picture.png` });
+  mac.fast.refuse = null; await tap('Try again'); await tapable();
   await tap('Back'); await see('Your calendar is open.');
   await page.evaluate(() => { window.configure = VideoDecoder.prototype.configure; VideoDecoder.prototype.configure = function () { throw new DOMException('no', 'NotSupportedError'); }; });
   await tap('Control your PC');

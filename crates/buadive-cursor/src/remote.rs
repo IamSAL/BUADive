@@ -56,6 +56,14 @@ pub enum Shot {
 
 pub type Tell = Arc<dyn Fn(Shot) + Send + Sync>;
 
+/// Why `watch` failed, when the user can do something about it. A context of the error, in words for the user.
+#[derive(Debug, Clone, Copy)]
+pub struct Unable(pub &'static str);
+
+impl std::fmt::Display for Unable {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str(self.0) }
+}
+
 /// Dropping it stops the recording.
 pub trait Camera: Send {
     /// Encodes the newest picture. `false` when there is nothing to encode, and then no answer comes.

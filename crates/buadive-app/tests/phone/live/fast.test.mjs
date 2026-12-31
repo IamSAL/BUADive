@@ -127,6 +127,13 @@ test('news of the sign-in that comes before Screen Sharing is ready opens one li
   assert.equal((await status()).at(-1), 'live');
 });
 
+test('a Mac that could not record its screen is asked again', async () => {
+  await open();
+  fast.close(1011);
+  await when(() => seen.status.length === 4);
+  assert.deepEqual(await status(), ['connecting', 'live', 'live weak', 'live']);
+});
+
 test('a removed permission to control asks to sign in again', async () => {
   await open();
   fast.refuse = 4003; fast.close(4003);
@@ -510,13 +517,6 @@ test('a PC has Windows keys, named on the wire as on a Mac', async () => {
   assert.deepEqual(await keys(), ['+⌥', '+f', '-f', '-⌥']);
 });
 
-test('typed text goes as text, shortcuts as keys', async () => {
-  await open();
-  await page.evaluate(() => window.openKeys());
-  const type = text => touch.send('Input.insertText', { text });
-  for (const text of ['Hello, World! ', 'Home', 'blåbær 👍🏽 আমার']) { await type(text); assert.deepEqual(await keys(), [text]); }
-  await type('one\ntwo');
-  assert.deepEqual(await keys(), ['one', '+Return', '-Return', 'two']);
 test('a PC tells an iPhone that is too old to update iOS', async () => {
   await open({ system: 'windows', start: false, setup: () => {
     delete window.VideoDecoder;
@@ -526,6 +526,13 @@ test('a PC tells an iPhone that is too old to update iOS', async () => {
   assert.equal(await page.evaluate(() => seen.status.at(-1).why), "This phone can't play fast video. Update iOS.");
 });
 
+test('typed text goes as text, shortcuts as keys', async () => {
+  await open();
+  await page.evaluate(() => window.openKeys());
+  const type = text => touch.send('Input.insertText', { text });
+  for (const text of ['Hello, World! ', 'Home', 'blåbær 👍🏽 আমার']) { await type(text); assert.deepEqual(await keys(), [text]); }
+  await type('one\ntwo');
+  assert.deepEqual(await keys(), ['one', '+Return', '-Return', 'two']);
   await key('Cmd'); await type('C'); await sleep(20);
   assert.deepEqual(await keys(), ['+⌘', '+c', '-c', '-⌘']);
   await key('Cmd'); await type('+'); await sleep(20);

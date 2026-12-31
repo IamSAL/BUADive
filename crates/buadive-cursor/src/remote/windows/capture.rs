@@ -5,7 +5,7 @@
 //! rest itself. Every camera has a thread too, which puts its displays together and encodes them.
 use super::encode::Encoder;
 use crate::remote::nv12::{Nv12, Pixels, halvings};
-use crate::remote::{Ask, Camera, Part, Picture, Shot, Tell, View, displays};
+use crate::remote::{Ask, Camera, Part, Picture, Shot, Tell, Unable, View, displays};
 use anyhow::{Context, Result, anyhow, bail};
 use parking_lot::Mutex;
 use std::sync::{Arc, LazyLock, Weak, mpsc};
@@ -201,9 +201,13 @@ impl Watcher {
                 }
                 tracing::warn!("Display {} can't be captured: {e:#}", self.display);
                 self.lost = None;
+                let unable = e.downcast_ref::<Unable>().copied();
                 for w in self.eyes.drain(..) {
                     match w.there {
-                        Some(there) => _ = there.send(Err(anyhow!("The screen can't be captured: {e:#}"))),
+                        Some(there) => {
+                            let e = anyhow!("The screen can't be captured: {e:#}");
+                            let _ = there.send(Err(match unable { Some(unable) => e.context(unable), None => e }));
+                        }
                         None => if let Some(eye) = w.eye.upgrade() { (eye.tell)(Shot::Stopped { by_user: false }); },
                     }
                 }
@@ -257,7 +261,7 @@ impl Desktop {
         let place = displays().into_iter().find(|d| d.id == display).context("the display is gone")?;
         let (x, y) = (place.x as i32, place.y as i32);
         let place = RECT { left: x, top: y, right: x + place.w as i32, bottom: y + place.h as i32 };
-        let mut why = anyhow!("no graphics card has the display");
+        let mut why = anyhow!("no graphics card has the display").context(Unable("Check that a monitor is connected and switched on."));
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
             for adapter in (0..).map_while(|n| factory.EnumAdapters1(n).ok()) {

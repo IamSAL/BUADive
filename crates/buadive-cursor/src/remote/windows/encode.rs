@@ -4,7 +4,7 @@
 //! pictures from normal memory, so it need not be on the card that shows them.
 use super::capture::clock;
 use crate::remote::nv12::Nv12;
-use crate::remote::{Ask, Picture, annex_b};
+use crate::remote::{Ask, Picture, Unable, annex_b};
 use anyhow::{Context, Result, anyhow, bail};
 use std::mem::{ManuallyDrop, transmute};
 use std::sync::LazyLock;
@@ -140,7 +140,9 @@ pub(super) struct Encoder {
 
 impl Encoder {
     pub fn new(w: usize, h: usize, rate: u32) -> Result<Self> {
-        let mf = MF.as_ref().map_err(|e| anyhow!("Windows' video parts are missing ({e}). An N edition needs Microsoft's Media Feature Pack"))?;
+        let mf = MF.as_ref().map_err(|e| {
+            anyhow!("mfplat.dll: {e}").context(Unable("Windows' video parts are missing. An N edition needs Microsoft's Media Feature Pack."))
+        })?;
         let mut why = anyhow!("Windows has no H.264 encoder");
         for kind in [MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SYNCMFT] {
             for activate in mf.encoders(kind) {
