@@ -1,8 +1,8 @@
 # Using BUA Dive from a phone
 
-One web interface, served by the Mac app and shown by a phone browser, a home screen web app, or the thin Android app in `android/`.
+One web interface, served by the Mac or Windows app and shown by a phone browser, a home screen web app, or the thin Android app in `android/`.
 
-On Windows the page is served with `<html data-system="windows">`, so it says PC before the first `State`. It then offers Windows keys and never signs in, unlocks or opens `/api/vnc`: 4003 and 4004 on `/api/control` end in a sentence that says what to do at the PC.
+Where this says Mac, it means a PC as well. What is different there is in [On a Windows PC](#on-a-windows-pc).
 
 ## Listeners
 
@@ -76,7 +76,7 @@ State {
   detail: string|null, thread: Thread,
   locked: bool,                            // on Windows also while a question for permission (UAC) covers the screen
   queue: [{id, you: string|null, state: "hearing"|"waiting"|"failed", reason: "silence"|"stopped"|string|null}],  // oldest first
-  control: bool,                           // this phone has signed in to the Mac once
+  control: bool,                           // this phone may use the mouse and keyboard
   approval: {id, action, target, detail}|null,
   speech: {id, label, claude: bool, download: {id, percent}|null, error: {id, message}|null},
   monitors: [{id, main, x, y, w, h}],      // points, on Windows pixels, same space as the live screen
@@ -109,7 +109,6 @@ From the phone, JSON:
 - `{"t":"move","x","y"}`, `{"t":"down"|"up","b":"left"|"right","x","y","clicks":1|2|3}`, `{"t":"scroll","dx","dy"}` in points; positive moves the content right and down, as under a finger. A move with a button down drags.
 - `{"t":"key","k":name,"down":bool}` with the names on the key rows (`"⌘"`, `"⌥"`, `"⌃"`, `"⇧"`, `"Esc"`, `"Tab"`, `"Space"`, `"Return"`, `"←"`, `"F5"`, …) or one character for its key on a US layout; `{"t":"text","s"}` types any text.
 - Everything held is let go when the socket closes, rests, or is silent for five seconds. A phone that connects again presses the keys it still holds once more.
-- On Windows `"⌘"` is the Windows key and `"⌥"` is Alt. A held key whose release Windows refuses, because the screen was locked or such a program came to the front, is let go as soon as Windows takes it. Ctrl+Alt+Delete can't be sent, and nothing can be clicked or typed while Windows asks for an administrator's permission.
 - While an approval is open on the Mac, Return and text with a line break do nothing, because Return would allow it. Neither does a mouse button in its first one and a half seconds. The phone answers with `POST /api/approval`.
 
 - `/api/live`: a phone's hands-free talk while it goes on, described below. Closes with 4004 while the Mac is locked, 4002 when a newer session of the same phone took over, and 1008 for anything but this format or for more sound than two minutes plus the time since it opened.
@@ -129,7 +128,7 @@ Live talk is cut into sentences, and each one becomes an ordinary voice message 
 
 ## On a Windows PC
 
-The interface is the same, and `State.system` is `"windows"`. This is different:
+The interface is the same, and `State.system` is `"windows"`. The page is served with `<html data-system="windows">`, so it says PC before the first `State`. It offers Windows keys and never signs in, unlocks or opens `/api/vnc`: 4003 and 4004 on `/api/control` end in a sentence that says what to do at the PC.
 
 ### Who may control
 
@@ -147,12 +146,18 @@ Dive's question is a card of its own on the PC, and the phone answers it with `P
 
 - Positions and sizes are pixels of all displays together, not points. The main display starts at 0, 0.
 - `"⌘"` is the Windows key, `"⌥"` is Alt and `"⌃"` is Ctrl. `POST /api/clipboard` presses Ctrl+V.
+- A held key whose release Windows refuses, because the screen was locked or a program with more rights came to the front, is let go as soon as Windows takes it.
+
+### Staying reachable
+
+- While `phone_page` and `keep_awake` are on, Dive asks Windows not to sleep, except on battery at 20% or less. The display may turn off. Closing the lid or choosing Sleep still puts the PC to sleep, and a PC on battery may fall asleep all the same.
+- Windows may offer to open Dive again after a crash, if Dive starts with Windows. There is no daily wake.
 
 ### What a phone can't do
 
 - Unlock the PC. While it is locked, `/api/control` closes with 4004 and messages wait as they do on the Mac, but someone has to sign in at the PC. This is also so after a restart, because Dive only starts once its user has signed in.
 - Answer Windows' own question for an administrator's permission (UAC). Windows shows it where no ordinary program can see or click. Until someone answers it at the PC, the PC counts as locked.
-- Click or type in windows of programs that run as administrator, such as Task Manager. They are in the picture, but Windows drops the input without telling Dive. Dive itself doesn't run as administrator.
+- Click or type in windows of programs that run as administrator, such as Task Manager. They are in the picture, but Windows drops the input. Dive notices such a program in front and sends `refused`. Dive itself doesn't run as administrator.
 - Send Ctrl+Alt+Delete or Windows+L, which Windows takes from a real keyboard only. `POST /api/lock` locks the PC.
 
-Waking up every day at a set time, Claude Code's dictation and Voice Isolation exist on the Mac only.
+Claude Code's dictation and Voice Isolation exist on the Mac only.
