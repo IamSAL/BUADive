@@ -5,7 +5,6 @@ use super::*;
 use buadive_core::PhoneMode;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use tokio::net::TcpStream;
@@ -57,6 +56,39 @@ impl App for Fake {
     }
 }
 
+/// What the stand-in for Tailscale is called, and what it does. The files next to it are its memory:
+/// `slow` makes it hang once, and `broken` makes it fail to share anything.
+#[cfg(unix)]
+const TAILSCALE: (&str, &str) = ("tailscale", r#"#!/bin/sh
+[ "$TAILSCALE_BE_CLI" = true ] || exit 1
+cd "$(dirname "$0")"
+[ -f slow ] && rm slow && exec sleep 9
+case "$*" in
+'status --json') cat status;;
+'serve status --json') cat serve;;
+*' off') echo "$*" >> calls; echo '{}' > serve;;
+*) echo "$*" >> calls; [ -f broken ] && exit 1; cp served serve;;
+esac
+"#);
+#[cfg(windows)]
+const TAILSCALE: (&str, &str) = ("tailscale.cmd", r#"@echo off
+cd /d "%~dp0"
+if exist slow (del slow & ping -n 10 127.0.0.1 >nul)
+if "%~1"=="status" (type status & exit 0)
+if "%~2"=="status" (type serve & exit 0)
+if "%~3"=="off" (>>calls echo %~1 %~2 %~3& >serve echo {}& exit 0)
+>>calls echo %~1 %~2 %~3 %~4
+if exist broken exit 1
+copy /y served serve >nul
+"#);
+const CURL: &str = if cfg!(windows) { r"C:\Windows\System32\curl.exe" } else { "/usr/bin/curl" };
+
+/// On Windows the folder keeps other users out.
+fn assert_private(_file: &std::path::Path) {
+    #[cfg(unix)]
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(_file).unwrap().permissions()) & 0o777, 0o600);
+}
+
 struct Mac {
     app: Fake,
     access: Arc<Access>,
@@ -95,10 +127,10 @@ impl Mac {
         }).to_string()).unwrap();
         std::fs::write(dir.join("serve"), "{}").unwrap();
         std::fs::write(dir.join("served"), served(HOST, port).to_string()).unwrap();
-        let program = dir.join("tailscale");
-        std::fs::write(&program, "#!/bin/sh\n[ \"$TAILSCALE_BE_CLI\" = true ] || exit 1\ncd \"$(dirname \"$0\")\"\ncase \"$*\" in\n'status --json') cat status;;\n\
-            'serve status --json') cat serve;;\n*' off') echo \"$*\" >> calls; echo '{}' > serve;;\n*) echo \"$*\" >> calls; [ -f broken ] && exit 1; cp served serve;;\nesac\n").unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let program = dir.join(TAILSCALE.0);
+        std::fs::write(&program, TAILSCALE.1.replace('\n', if cfg!(windows) { "\r\n" } else { "\n" })).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let config = AppConfig { phone_page: true, phone_mode: mode, phone_wifi_network: Some("home".into()), ..Default::default() };
         let mut mac = Self {
             app: Fake::default(), access: Arc::new(Access::load(&dir)), config: Arc::new(RwLock::new(config)),
@@ -112,7 +144,7 @@ impl Mac {
         self._task = JoinSet::new();
         let network = Arc::clone(&self.network);
         self._task.spawn(supervise(self.app.clone(), Arc::clone(&self.config), Arc::clone(&self.access), Machine {
-            dir: self.dir.clone(), tailscale: vec![self.dir.join("tailscale")], tailscale_port: self.port, wifi_port: self.wifi,
+            dir: self.dir.clone(), tailscale: vec![self.dir.join(TAILSCALE.0)], tailscale_port: self.port, wifi_port: self.wifi,
             screen_sharing, network: Arc::new(move || network.lock().clone()), published: Mutex::new(None),
         }));
     }
@@ -157,7 +189,7 @@ impl Mac {
     }
 
     fn calls(&self) -> String {
-        std::fs::read_to_string(self.dir.join("calls")).unwrap_or_default()
+        std::fs::read_to_string(self.dir.join("calls")).unwrap_or_default().replace("\r\n", "\n")
     }
 }
 
@@ -234,7 +266,7 @@ async fn a_phone_is_let_in_once_and_can_be_removed() {
     assert_eq!(mac.call("GET", "/api/state", &cookie[1..], b"").await.status, 401);
 
     let file = mac.dir.join("phones.json");
-    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_private(&file);
     assert!(!std::fs::read_to_string(&file).unwrap().contains(&cookie));
 
     mac.access = Arc::new(Access::load(&mac.dir));
@@ -406,10 +438,8 @@ async fn one_slow_answer_from_tailscale_disconnects_nobody() {
     let mut events = mac.socket("/api/events", &cookie).await;
     assert!(events.next().await.unwrap().unwrap().is_text());
     let asked = mac.ask(&mac.code().await, "Second").await.json();
-    let (program, slow) = (mac.dir.join("tailscale"), mac.dir.join("slow"));
-    let script = std::fs::read_to_string(&program).unwrap();
+    let slow = mac.dir.join("slow");
     std::fs::write(&slow, "").unwrap();
-    std::fs::write(&program, script.replace("case ", "[ -f slow ] && rm slow && exec sleep 9\ncase ")).unwrap();
     while slow.exists() {
         mac.access.status();
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -455,6 +485,7 @@ async fn only_the_owner_gets_in_and_only_the_page_can_send() {
         ("GET /api/events", format!("{host}{login}{socket}{}", origin(&format!("http://{HOST}"))), 403),
         ("GET /api/vnc", format!("{host}{login}{socket}{own}"), 101),
     ] {
+        if cfg!(windows) && path == "GET /api/vnc" { continue; }
         let raw = format!("{path} HTTP/1.1\r\n{headers}Cookie: dive={cookie}\r\n\r\n");
         assert_eq!(send(mac.connect().await, raw.as_bytes()).await.status, status, "{raw}");
     }
@@ -575,6 +606,7 @@ async fn events_follow_the_state_and_end_with_the_phone() {
     panic!("what phones still wanted is not dropped");
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn the_live_screen_says_when_screen_sharing_is_off() {
     let mut mac = Mac::new(PhoneMode::Tailscale);
@@ -587,6 +619,7 @@ async fn the_live_screen_says_when_screen_sharing_is_off() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn the_live_screen_passes_through_unchanged() {
     let screen = TcpListener::bind(("127.0.0.1", port())).await.unwrap();
@@ -627,11 +660,14 @@ async fn wifi_uses_its_own_certificate_on_the_agreed_network_only() {
     let host = format!("127.0.0.1:{}", mac.wifi);
     let code = status.code.unwrap().url.strip_prefix(&format!("https://{host}/#pair=")).unwrap().to_owned();
     let pem = mac.dir.join("phone-certificates/127.0.0.1.pem");
-    assert_eq!(std::fs::metadata(&pem).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_private(&pem);
 
     let curl = |args: &[&str]| {
-        let mut command = tokio::process::Command::new("/usr/bin/curl");
-        command.args(["-sS", "-m", "10", "--cacert"]).arg(&pem).args(args);
+        let mut command = tokio::process::Command::new(CURL);
+        command.args(["-sS", "-m", "10"]);
+        // Windows' own check wants a certificate authority. Below, rustls checks the certificate on both.
+        if cfg!(windows) { command.arg("-k"); } else { command.arg("--cacert").arg(&pem); }
+        command.args(args);
         async move {
             let output = command.output().await.unwrap();
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -640,7 +676,7 @@ async fn wifi_uses_its_own_certificate_on_the_agreed_network_only() {
     };
     let url = |path: &str| format!("https://{host}{path}");
     assert!(curl(&[&url("/")]).await.contains("BUA Dive"));
-    assert_eq!(curl(&["-o", "/dev/null", "-w", "%{http_code}", &url("/api/state")]).await, "401");
+    assert_eq!(curl(&["-o", if cfg!(windows) { "NUL" } else { "/dev/null" }, "-w", "%{http_code}", &url("/api/state")]).await, "401");
     let body = json!({ "code": code, "name": "Pixel" }).to_string();
     let asked: Value = serde_json::from_str(&curl(&["-H", "X-Dive: 1", "-d", &body, &url("/api/pair")]).await).unwrap();
     let id = asked["id"].as_str().unwrap();
@@ -769,12 +805,13 @@ async fn tailscale_is_only_changed_when_dives_entry_is_missing() {
     std::fs::write(mac.dir.join("status"), json!({ "BackendState": "Stopped" }).to_string()).unwrap();
     restart(&mut mac);
     mac.until(|s| s.problem == Some(Problem::TailscaleOff)).await;
-    std::fs::remove_file(mac.dir.join("tailscale")).unwrap();
+    std::fs::remove_file(mac.dir.join(TAILSCALE.0)).unwrap();
     restart(&mut mac);
     mac.until(|s| s.problem == Some(Problem::NoTailscale)).await;
 }
 
 /// What Screen Sharing and a phone say while signing in. `answer` is the Mac's last word.
+#[cfg(target_os = "macos")]
 fn sign_in(version: &[u8], kinds: &[u8], kind: u8, answer: u32) -> Vec<(bool, Vec<u8>)> {
     const KEY: usize = 128;
     let (mac, phone) = (true, false);
@@ -841,6 +878,7 @@ async fn a_mac_unlocked_from_a_phone_stays_unlocked() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn signing_in_to_the_mac_once_allows_control() {
     let screen = TcpListener::bind(("127.0.0.1", port())).await.unwrap();

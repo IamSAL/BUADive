@@ -746,9 +746,11 @@ mod tests {
         let left = || std::fs::read_dir(std::env::temp_dir()).unwrap().flatten()
             .filter(|f| f.metadata().is_ok_and(|m| m.len() == 3_840_001)).count();
         let mut sound = keep(&vec![7; 3_840_001]).unwrap();
-        assert_eq!(left(), 0);
+        if cfg!(unix) { assert_eq!(left(), 0); }
         let mut read = Vec::new();
         std::io::Read::read_to_end(&mut sound, &mut read).unwrap();
         assert_eq!(read, vec![7; 3_840_001]);
+        drop(sound);
+        assert_eq!(left(), 0);
     }
 }

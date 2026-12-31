@@ -354,11 +354,13 @@ impl Access {
 
     #[cfg(test)]
     pub fn age(&self, by: Duration) {
+        // On Windows no `Instant` is older than the last start of the PC.
+        let age = |until: &mut Until| until.0 = until.0.checked_sub(by).unwrap_or_else(Instant::now);
         let mut s = self.inner.lock();
-        if let Some((_, until)) = &mut s.code { until.0 -= by; }
-        for ask in &mut s.asks { ask.until.0 -= by; }
-        for handoff in &mut s.handoffs { handoff.until.0 -= by; }
-        for download in &mut s.downloads { download.until.0 -= by; }
+        if let Some((_, until)) = &mut s.code { age(until); }
+        for ask in &mut s.asks { age(&mut ask.until); }
+        for handoff in &mut s.handoffs { age(&mut handoff.until); }
+        for download in &mut s.downloads { age(&mut download.until); }
         for (_, since) in s.wrong.values_mut() { *since -= by; }
     }
 
