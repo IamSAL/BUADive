@@ -747,6 +747,8 @@ async fn wifi_uses_its_own_certificate_on_the_agreed_network_only() {
     mac.until(|s| s.problem == Some(Problem::OtherNetwork) && s.code.is_none()).await;
     let end = timeout(Duration::from_secs(2), events.next()).await.unwrap();
     assert!(!matches!(end, Some(Ok(Message::Text(_)))));
+    // Windows gives the port to Dive again only once every connection to it is closed.
+    drop(events);
     assert!(TcpStream::connect(&host).await.is_err());
     *mac.network.lock() = None;
     mac.until(|s| s.problem == Some(Problem::NoNetwork)).await;
