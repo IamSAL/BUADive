@@ -228,7 +228,14 @@ impl CompanionState {
     }
 
     fn toggle_phone_control(&mut self, id: &str) {
+        let busy = self.deps.as_ref().map_or(self.live_status.running, |deps| deps.harness.live_status.read().running);
         let Some(device) = self.phone.status.devices.iter_mut().find(|device| device.id == id) else { return };
+        // Any phone may give Dive a task and open this window, so the task itself could be using the switch.
+        if busy && !device.control {
+            self.phone.error = Some("Dive is working on a task. Stop it, then turn on Control.".into());
+            return;
+        }
+        self.phone.error = None;
         device.control = !device.control;
         if self.deps.is_some() { setup::set_control(id, device.control); }
     }
@@ -840,6 +847,14 @@ mod tests {
         click(&mut rt, "phone-control-1");
         assert_eq!(on(&rt), [false, true, false, false, false]);
         assert_eq!(CompanionState::preview_demo().phone.control_switches, cfg!(windows));
+
+        rt.update(|s, _| s.live_status.running = true);
+        settle(&mut rt);
+        click(&mut rt, "phone-control-0");
+        assert!(shows(&rt, "Dive is working on a task"));
+        assert_eq!(on(&rt), [false, true, false, false, false], "a phone's task can't turn it on");
+        click(&mut rt, "phone-control-1");
+        assert_eq!(on(&rt), [false; 5], "turning it off always works");
     }
 
     #[test]

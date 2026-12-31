@@ -122,7 +122,7 @@ The interface is the same, and `State.system` is `"windows"`. This is different:
 ### Who may control
 
 - Windows has no Screen Sharing to sign in to. Each phone has a switch, Control, in Dive on the PC, under Settings, Phone. It is off until the user turns it on, and a phone that was removed and connected again starts with it off.
-- It is `control` in `phones.json` and in `State`. Nothing a phone can send changes it. Turning it off takes effect at once: a running `/api/control` lets go of every key and button and closes with 4003. If that can't be saved, `phones.json` is deleted, so every phone has to connect again after Dive restarts.
+- It is `control` in `phones.json` and in `State`. Nothing a phone can send changes it. It can't be turned on while Dive works on a task, because any phone can give Dive one, and the task could click the switch. Turning it off takes effect at once: a running `/api/control` lets go of every key and button and closes with 4003. If that can't be saved, `phones.json` is deleted, so every phone has to connect again after Dive restarts.
 - As on the Mac, giving Dive tasks, looking at still pictures, pasting and Lock only need a paired phone, not Control.
 - `/api/vnc` closes with 4001 at once. Dive never connects to port 5900 there, because a VNC server on a PC is some other program, and signing in to it means nothing. `screen_sharing` is always false.
 - Windows has no permissions like Screen Recording and Accessibility, so 4006 doesn't occur.
