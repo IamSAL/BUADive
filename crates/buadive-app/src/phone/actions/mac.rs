@@ -1,6 +1,7 @@
-//! The Mac itself: its screens, whether it is locked, and locking it.
+//! The Mac or PC itself: its screens, whether it is locked, and locking it.
 use anyhow::{Result, anyhow};
 use base64::Engine;
+use buadive_core::DEVICE;
 use buadive_cursor::screenshot::{ScreenResolution, ScreenshotScope, capture_screen_jpeg, capture_screenshot};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -9,7 +10,7 @@ use std::time::{Duration, Instant};
 struct Monitor {
     id: u32,
     main: bool,
-    /// Global points: `x`, `y`, `w`, `h`. The main display starts at 0, 0.
+    /// Global points, on Windows pixels: `x`, `y`, `w`, `h`. The main display starts at 0, 0.
     bounds: (i32, i32, i32, i32),
 }
 
@@ -67,7 +68,8 @@ fn displays() -> Vec<Monitor> {
 
 #[cfg(not(target_os = "macos"))]
 fn displays() -> Vec<Monitor> {
-    Vec::new()
+    buadive_cursor::remote::displays().into_iter()
+        .map(|d| Monitor { id: d.id, main: d.main, bounds: (d.x as i32, d.y as i32, d.w as i32, d.h as i32) }).collect()
 }
 
 pub fn screen_sharing() -> bool {
@@ -108,8 +110,9 @@ async fn recent(kept: &mut Pictures, max: Option<u32>, take: impl Future<Output 
 
 /// The display with the front window, because that is where Dive works.
 pub async fn screen(max: Option<u32>) -> Result<Vec<u8>> {
-    if locked() { return Err(anyhow!("Your Mac is locked.")); }
+    if locked() { return Err(anyhow!("Your {DEVICE} is locked.")); }
     static KEPT: tokio::sync::Mutex<Pictures> = tokio::sync::Mutex::const_new(Vec::new());
+    let asleep = || anyhow!("Your {DEVICE}'s screen didn't answer. It may be asleep.");
     recent(&mut *KEPT.lock().await, max, async {
         let shot = tokio::task::spawn_blocking(move || match max {
             Some(max) => capture_screen_jpeg(max),
@@ -118,32 +121,46 @@ pub async fn screen(max: Option<u32>) -> Result<Vec<u8>> {
                 Ok(base64::engine::general_purpose::STANDARD.decode(shot.base64_data)?)
             }
         });
-        tokio::time::timeout(Duration::from_secs(5), shot).await
-            .map_err(|_| anyhow!("Your Mac's screen didn't answer. It may be asleep."))??
+        let shot = tokio::time::timeout(Duration::from_secs(5), shot).await.map_err(|_| asleep())??;
+        // Only the Mac's reasons are written for the user.
+        #[cfg(windows)]
+        let shot = shot.map_err(|e| {
+            tracing::warn!("No picture for a phone: {e:#}");
+            asleep()
+        });
+        shot
     }).await
 }
 
-/// Counts as someone using the Mac for a moment, so the display is on for the task.
+/// Counts as someone using this computer for a moment, so the display is on for the task.
 pub fn wake_display() {
     #[cfg(all(target_os = "macos", not(test)))]
     if let Ok(mut child) = std::process::Command::new("/usr/bin/caffeinate").args(["-u", "-t", "30"]).spawn() {
         std::thread::spawn(move || child.wait());
     }
+    #[cfg(all(windows, not(test)))]
+    buadive_cursor::remote::wake_display();
 }
 
-/// Locks at once and waits until macOS says so.
+/// Locks at once and waits until the system says so.
 pub async fn lock() -> Result<()> {
+    // `locked` also means that Windows covers the screen or doesn't answer, which must not pass for this.
+    #[cfg(windows)]
+    let locked = || buadive_cursor::remote::session_locked() == Some(true);
     if locked() { return Ok(()); }
     #[cfg(target_os = "macos")]
     {
         let lock = lock_function().ok_or_else(|| anyhow!("This version of macOS doesn't let Dive lock the screen."))?;
         unsafe { lock() };
-        for _ in 0..30 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if locked() { return Ok(()); }
-        }
     }
-    Err(anyhow!("Your Mac didn't lock. Lock it over the live screen instead."))
+    #[cfg(windows)]
+    if let Err(e) = unsafe { windows::Win32::System::Shutdown::LockWorkStation() } { tracing::warn!("Windows didn't lock: {e}"); }
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if locked() { return Ok(()); }
+    }
+    // The live screen can't press Windows+L: Windows takes it from a real keyboard only.
+    Err(anyhow!(if cfg!(windows) { "Your PC didn't lock. Its settings may not allow it." } else { "Your Mac didn't lock. Lock it over the live screen instead." }))
 }
 
 /// What the Lock Screen item in the Apple menu uses. It needs no permission, unlike pressing ⌃⌘Q,
@@ -181,7 +198,7 @@ pub fn locked() -> bool {
 
 #[cfg(not(target_os = "macos"))]
 pub fn locked() -> bool {
-    false
+    buadive_cursor::remote::locked()
 }
 
 #[cfg(test)]
@@ -244,9 +261,8 @@ mod tests {
         assert_eq!(kept.len(), 1, "old pictures are let go");
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
-    #[ignore = "takes pictures of this Mac's screen, which needs Screen Recording permission"]
+    #[ignore = "takes pictures of this computer's screen, which needs Screen Recording permission on a Mac"]
     async fn a_larger_picture_never_has_more_than_the_display() {
         let size = |jpeg: &[u8]| {
             let at = jpeg.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
