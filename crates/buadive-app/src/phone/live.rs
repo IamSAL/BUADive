@@ -27,8 +27,13 @@ const REFUSED: u16 = 1008;
 const RATE: u64 = 16_000;
 /// What the voice detector looks at in one go, 32 ms.
 const FRAME: usize = 512;
-/// This much quiet ends a sentence. Less cuts people off who look for a word.
+/// This much quiet ends a sentence when its words don't tell. Less cuts people off who look for a word.
 const PAUSE: u64 = 26 * FRAME as u64;
+/// The same after words that sound finished, and after ones that can't be the end.
+const SHORT_PAUSE: u64 = 16 * FRAME as u64;
+const LONG_PAUSE: u64 = 35 * FRAME as u64;
+/// This much may lie between two sentences of someone who goes on talking.
+const BREATH: u64 = 6 * FRAME as u64;
 /// Kept after the last voiced frame, because the detector misses soft word ends.
 const TAIL: u64 = 10 * FRAME as u64;
 /// Kept before the first one.
@@ -43,8 +48,10 @@ const KEPT: usize = MAX_BODY / 2;
 /// phone's answer to arrive in.
 const LONGEST: u64 = 110 * RATE;
 /// Speech models make words up when they hear less.
-const SHORTEST_PREVIEW: u64 = RATE;
-const REST: Duration = Duration::from_millis(400);
+const SHORTEST_PREVIEW: u64 = RATE * 4 / 5;
+const REST: Duration = Duration::from_millis(250);
+/// A slower speech model would still be busy with a breath when the sentence is over.
+const QUICK: Duration = Duration::from_millis(120);
 const CHECK: Duration = Duration::from_millis(500);
 const PING: Duration = Duration::from_secs(20);
 
@@ -81,7 +88,43 @@ impl Ears for Phone {
     }
 }
 
+/// What the end of a part sounds like.
+#[derive(Clone, Copy, PartialEq)]
+enum End { Talking, Breath, Over }
+
 struct Frame { voiced: bool, sure: bool, loud: f32 }
+
+/// Nobody ends a sentence with these.
+const UNFINISHED: &[&str] = &[
+    "a", "an", "and", "as", "at", "because", "but", "except", "for", "from", "if", "into", "its", "my", "of", "or", "our", "than", "the",
+    "their", "to", "uh", "um", "when", "which", "while", "who", "with", "your",
+];
+/// "Turn it on." is a sentence, and "turn it on the" is not.
+const EITHER: &[&str] = &["about", "are", "by", "called", "her", "his", "i", "in", "is", "on", "so", "that", "then", "this", "was"];
+/// After these the speaker may still mean the sentence before, even when the speech model ended it.
+const GOES_ON: &[&str] = &[
+    "and", "as", "at", "because", "but", "by", "called", "except", "for", "from", "if", "in", "of", "on", "or", "so", "than", "that", "then",
+    "to", "unless", "until", "when", "which", "while", "who", "with", "without",
+];
+
+fn bare(word: &str) -> String { word.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase() }
+fn ends_sentence(word: &str) -> bool { word.ends_with(['.', '?', '!', '。', '？', '！', '।', '؟']) && !word.ends_with("..") }
+
+/// How long to wait for more after these words.
+fn patience(words: &str) -> u64 {
+    let Some(last) = words.split_whitespace().next_back() else { return PAUSE };
+    let (word, ended) = (bare(last), ends_sentence(last));
+    let among = |list: &[&str]| list.contains(&word.as_str());
+    if last.ends_with(['…', ',', '-', ':']) || last.ends_with("..") || among(UNFINISHED) || !ended && among(EITHER) { return LONG_PAUSE; }
+    if ended && !among(EITHER) { SHORT_PAUSE } else { PAUSE }
+}
+
+/// The sentence in `all` that ended where `before` did, once the speaker went on with another one.
+fn first_of(before: &str, all: &str) -> Option<String> {
+    let (count, all) = (before.split_whitespace().count(), all.split_whitespace().collect::<Vec<_>>());
+    let [end, next, _, ..] = all.get(count.checked_sub(1)?..)? else { return None };
+    (ends_sentence(end) && !GOES_ON.contains(&bare(next).as_str())).then(|| all[..count].join(" "))
+}
 
 /// Voiced sound since the last cut.
 struct Speech {
@@ -105,11 +148,15 @@ struct Ear {
     lost: u64,
     /// The speech model found no words here.
     empty: Option<Range<u64>>,
+    /// What it understood when the sentence last seemed to be over, and where that was.
+    so_far: Option<(Range<u64>, String)>,
+    /// Where else the words sounded finished since the last cut, although the speaker went on.
+    maybe: Vec<(u64, String)>,
 }
 
 impl Ear {
     fn new(detector: VadEngine, begin: u64) -> Self {
-        Self { detector, begin, sound: VecDeque::new(), frames: VecDeque::new(), cut: begin, lost: begin, empty: None }
+        Self { detector, begin, sound: VecDeque::new(), frames: VecDeque::new(), cut: begin, lost: begin, empty: None, so_far: None, maybe: Vec::new() }
     }
 
     fn end(&self) -> u64 { self.begin + self.sound.len() as u64 }
@@ -126,15 +173,38 @@ impl Ear {
             let frame: Vec<f32> = self.sound.range(at..at + FRAME).map(|&s| f32::from(s) / 32768.).collect();
             let (voiced, loud, certain, _) = self.detector.process(&frame);
             self.frames.push_back(Frame { voiced, sure: voiced && certain >= SURE, loud });
-            if let Some(end) = self.finished() {
-                self.cut = end;
-                ends.push(end);
-            }
+            ends.extend(self.finish());
         }
         while self.sound.len() > KEPT {
             if self.drop_frame() { self.lost = self.begin; }
         }
         ends
+    }
+
+    fn finish(&mut self) -> Option<u64> {
+        let end = self.finished()?;
+        self.cut_at(end);
+        Some(end)
+    }
+
+    fn cut_at(&mut self, end: u64) {
+        self.cut = end;
+        self.so_far = None;
+        self.maybe.clear();
+    }
+
+    /// Brings the words of a part that begins after the last cut. Answers with the sentence that ended, if they show it.
+    fn understood(&mut self, part: &Range<u64>, end: End, words: &str) -> Option<(u64, String)> {
+        let went_on = |(at, before): &(u64, String)| first_of(before, words).filter(|_| *at < part.end).map(|sentence| (*at, sentence));
+        if let Some((at, sentence)) = self.maybe.iter().rev().find_map(went_on) {
+            self.cut_at(at);
+            return Some((at, sentence));
+        }
+        if end != End::Talking && patience(words) == SHORT_PAUSE { self.maybe.push((part.end, words.into())); }
+        if end != End::Over { return None; }
+        if words.is_empty() { self.empty = Some(part.clone()); }
+        self.so_far = Some((part.clone(), words.into()));
+        self.finish().map(|at| (at, words.into()))
     }
 
     /// Whether it was voiced.
@@ -158,8 +228,9 @@ impl Ear {
     fn finished(&mut self) -> Option<u64> {
         let speech = self.speech(self.cut)?;
         let now = self.judged();
-        if now - speech.last >= PAUSE {
-            let end = speech.last + TAIL;
+        let end = speech.last + TAIL;
+        let wait = self.so_far.as_ref().filter(|(part, _)| *part == (speech.start..end)).map_or(PAUSE, |(_, words)| patience(words));
+        if now - speech.last >= wait {
             if speech.real && self.empty != Some(speech.start..end) { return Some(end); }
             let from = self.frame(self.cut);
             for frame in self.frames.iter_mut().skip(from) { frame.voiced = false; }
@@ -178,11 +249,15 @@ impl Ear {
         self.position(from + best + WINDOW / 2)
     }
 
-    /// The part of the sentence being said that is worth writing down, and whether it seems to be over.
-    fn sentence(&self) -> Option<(Range<u64>, bool)> {
+    /// The part of the sentence being said that is worth writing down.
+    fn sentence(&self) -> Option<(Range<u64>, End)> {
         let speech = self.speech(self.cut).filter(|s| s.real)?;
-        let over = self.judged() - speech.last >= TAIL;
-        Some((speech.start..if over { speech.last + TAIL } else { self.judged() }, over))
+        let (to, end) = match self.judged() - speech.last {
+            TAIL.. => (speech.last + TAIL, End::Over),
+            BREATH.. => (speech.last + BREATH, End::Breath),
+            _ => (self.judged(), End::Talking),
+        };
+        Some((speech.start..to, end))
     }
 
     /// The same sound without the quiet before its first word, unless all of it is `wanted`. `None` when
@@ -202,7 +277,7 @@ impl Ear {
     fn forget(&mut self, to: u64) {
         while !self.frames.is_empty() && self.begin + FRAME as u64 <= to { self.drop_frame(); }
         self.lost = self.lost.max(to);
-        self.cut = self.cut.max(to);
+        if to > self.cut { self.cut_at(to); }
     }
 }
 
@@ -235,7 +310,7 @@ pub(super) async fn serve(
 /// What was last given to the speech model.
 struct Preview {
     part: Range<u64>,
-    over: bool,
+    end: End,
     /// Where its sentence begins, for the phone.
     from: u64,
     known: Option<mpsc::Receiver<String>>,
@@ -250,6 +325,8 @@ struct Talk {
     held: bool,
     listening: Option<JoinHandle<Option<String>>>,
     preview: Option<Preview>,
+    /// The speech model was last done within [`QUICK`].
+    quick: bool,
     /// When the speech model may be asked again.
     again: Instant,
     /// The words the phone shows, and for which sentence.
@@ -258,7 +335,7 @@ struct Talk {
 
 impl Talk {
     fn new(ears: Arc<dyn Ears>, phone: &str, held: bool) -> Self {
-        Self { phone: phone.into(), ears, held, listening: None, preview: None, again: Instant::now(), shown: (0, String::new()) }
+        Self { phone: phone.into(), ears, held, listening: None, preview: None, quick: false, again: Instant::now(), shown: (0, String::new()) }
     }
 
     async fn run(
@@ -332,14 +409,14 @@ impl Talk {
     /// Asks the speech model for the words so far when there is something new and nothing better to do.
     fn listen(&mut self, ear: &Ear) {
         if self.held { return; }
-        let Some((part, over)) = ear.sentence().filter(|_| self.listening.is_none()) else { return };
+        let Some((part, end)) = ear.sentence().filter(|_| self.listening.is_none()) else { return };
         if self.preview.as_ref().is_some_and(|p| p.part == part) { return; }
-        // Once it seems to be over these may be the final words, so they are worth having at once.
-        if !over && (self.again > Instant::now() || part.end - part.start < SHORTEST_PREVIEW) { return; }
+        // In a pause these may be the final words, so they are worth having at once.
+        if (end == End::Talking || end == End::Breath && !self.quick) && (self.again > Instant::now() || part.end - part.start < SHORTEST_PREVIEW) { return; }
         if self.ears.busy() { return; }
         let (tell, known) = mpsc::channel();
         let (ears, pcm) = (Arc::clone(&self.ears), ear.pcm(&part));
-        self.preview = Some(Preview { part, over, from: ear.cut, known: Some(known), started: Instant::now() });
+        self.preview = Some(Preview { part, end, from: ear.cut, known: Some(known), started: Instant::now() });
         self.listening = Some(spawn_blocking(move || {
             let words = ears.preview(&pcm)?;
             let _ = tell.send(words.clone());
@@ -347,16 +424,23 @@ impl Talk {
         }));
     }
 
-    fn understood(&mut self, ear: &mut Ear, words: Option<String>) -> Option<serde_json::Value> {
-        let preview = self.preview.as_ref()?;
+    fn understood(&mut self, ear: &mut Ear, words: Option<String>) -> Vec<serde_json::Value> {
+        let Some(preview) = &self.preview else { return Vec::new() };
         // The Mac's own microphone needs the speech model as well.
-        self.again = Instant::now() + (preview.started.elapsed() * 3 / 2).max(REST);
-        let words = words?.trim().to_owned();
-        if preview.over && words.is_empty() { ear.empty = Some(preview.part.clone()); }
-        if self.shown.0 != ear.cut { self.shown = (ear.cut, String::new()); }
-        if preview.from != ear.cut || words == self.shown.1 { return None; }
-        self.shown.1.clone_from(&words);
-        Some(json!({ "t": "words", "from": ear.cut, "text": words }))
+        let took = preview.started.elapsed();
+        self.quick = took <= QUICK;
+        self.again = Instant::now() + (took * 3 / 2).max(REST);
+        let Some(words) = words.filter(|_| preview.from == ear.cut) else { return Vec::new() };
+        let (from, words) = (ear.cut, words.trim());
+        let ended = ear.understood(&preview.part, preview.end, words);
+        let (words, mut say) = (ended.as_ref().map_or(words, |(_, sentence)| sentence), Vec::new());
+        if self.shown.0 != from { self.shown = (from, String::new()); }
+        if words != self.shown.1 {
+            self.shown.1 = words.into();
+            say.push(json!({ "t": "words", "from": from, "text": words }));
+        }
+        say.extend(ended.as_ref().map(|(at, _)| json!({ "t": "pause", "at": at })));
+        say
     }
 }
 
@@ -410,6 +494,56 @@ mod tests {
         let part = ear.part(0, ear.cut, false).unwrap();
         assert!(part.start > at(199.) && part.end - part.start < at(3.), "{part:?}");
         assert!(ear.part(0, ear.cut, true).is_none(), "but not when all of it is wanted");
+    }
+
+    #[test]
+    fn how_long_to_wait_follows_from_the_words() {
+        for (words, wait) in [
+            ("Open the calendar.", SHORT_PAUSE), ("Stop!", SHORT_PAUSE), ("কাজটা করো।", SHORT_PAUSE), ("", PAUSE), ("open the calendar", PAUSE),
+            ("Turn it on.", PAUSE), ("turn it on", LONG_PAUSE), ("Open the...", LONG_PAUSE), ("Open the calendar…", LONG_PAUSE),
+            ("Milk, eggs,", LONG_PAUSE), ("Remind me to call the.", LONG_PAUSE), ("Open Safari and", LONG_PAUSE),
+        ] { assert_eq!(patience(words), wait, "{words}"); }
+    }
+
+    #[test]
+    fn a_sentence_ends_while_the_speaker_goes_on() {
+        assert_eq!(first_of("Check my email.", "Check my email. There should").as_deref(), Some("Check my email."));
+        assert_eq!(first_of("From the bang.", "From the bank. Save the").as_deref(), Some("From the bank."), "with more to go by the model corrects itself");
+        for (before, all) in [
+            ("Check my email.", "Check my email."), ("Check my email.", "Check my email. There"), ("Open Safari.", "Open Safari. And search for"),
+            ("Buy milk.", "Buy milk, eggs and bread."), ("Check.", "Check... my email"), ("", "Check my email."), ("One two three.", "One."),
+        ] { assert_eq!(first_of(before, all), None, "{all}"); }
+    }
+
+    /// One piece after the other, each with what is understood once it was said.
+    fn told(said: &[(f64, i16, &str)]) -> Vec<(u64, String)> {
+        let (mut ear, mut told) = (ear(), Vec::new());
+        for (seconds, loud, words) in said {
+            told.extend(ear.hear(&noise(*seconds, *loud)).into_iter().map(|at| (at, "pause".into())));
+            if let Some((part, end)) = ear.sentence().filter(|_| !words.is_empty()) { told.extend(ear.understood(&part, end, words)); }
+        }
+        told
+    }
+
+    #[test]
+    fn words_that_sound_finished_need_a_shorter_pause() {
+        let at = |told: &[(u64, String)]| told.iter().map(|(at, _)| *at as f64 / RATE as f64).collect::<Vec<_>>();
+        let done = told(&[(1., 3000, ""), (0.4, 1, "Open it now."), (0.2, 1, "")]);
+        assert!(done.len() == 1 && (1.3..1.4).contains(&at(&done)[0]), "{done:?}");
+        assert_eq!(told(&[(1., 3000, ""), (0.4, 1, "Open the..."), (0.6, 1, "")]), []);
+        assert_eq!(told(&[(1., 3000, ""), (0.4, 1, "Open the..."), (0.8, 1, "")]).len(), 1, "but not without end");
+        assert_eq!(told(&[(1., 3000, ""), (0.6, 1, "")]), [], "nobody has said yet what it was");
+        assert_eq!(told(&[(1., 3000, ""), (0.7, 1, "Open it now.")]), [(done[0].0, "Open it now.".into())], "the words came late");
+    }
+
+    #[test]
+    fn a_short_gap_ends_a_sentence_once_another_one_follows() {
+        for gap in [0.25, 0.4] {
+            let on = told(&[(1., 3000, ""), (gap, 1, "Check my email."), (0.8, 3000, "Check my email. There should"), (0.5, 3000, "There should be a")]);
+            assert!(on.len() == 1 && on[0].1 == "Check my email." && (1.15..1. + gap + 0.04).contains(&(on[0].0 as f64 / RATE as f64)), "{on:?}");
+            assert_eq!(told(&[(1., 3000, ""), (gap, 1, "Open Safari."), (0.8, 3000, "Open Safari and search for")]), []);
+        }
+        assert_eq!(told(&[(1., 3000, ""), (0.1, 1, "Check my email."), (0.8, 3000, "Check my email. There should")]), [], "no gap to cut at");
     }
 
     struct Deaf;

@@ -2189,6 +2189,8 @@ mod talk {
         full: AtomicBool,
         /// The speech model finds no words.
         silent: AtomicBool,
+        /// Or always these.
+        words: Mutex<Option<String>>,
         /// How long the speech model takes, in milliseconds.
         slow: AtomicUsize,
         asked: Mutex<Vec<Vec<u8>>>,
@@ -2223,7 +2225,7 @@ mod talk {
             let words = match &mut *self.model.lock() {
                 Some(model) => model.transcribe(&floats(pcm)).ok(),
                 None if self.silent.load(Ordering::SeqCst) => Some(String::new()),
-                None => Some(format!(" {} bytes ", pcm.len())),
+                None => self.words.lock().clone().or_else(|| Some(format!(" {} bytes ", pcm.len()))),
             };
             self.at_once.fetch_sub(1, Ordering::SeqCst);
             words
@@ -2380,6 +2382,32 @@ mod talk {
         drop(phone);
         let words = tokio::task::spawn_blocking(move || taken.known.unwrap().recv()).await.unwrap();
         assert_eq!(words.unwrap().trim(), format!("{} bytes", taken.pcm.len() - 2), "one sample more is no other sentence, also when the phone leaves");
+    }
+
+    #[tokio::test]
+    async fn a_sentence_is_sent_while_the_next_one_is_said() {
+        let (mac, cookie, ears) = ready().await;
+        let mut phone = Line::open(&mac, &cookie).await;
+        *ears.words.lock() = Some("Check my email.".into());
+        phone.sound(&sound(1., 3000)).await;
+        phone.sound(&sound(0.4, 1)).await;
+        assert_eq!(phone.next("words").await["text"], "Check my email.");
+        assert_eq!(phone.hear(600).await, None);
+        *ears.words.lock() = Some("Check my email. There should be".into());
+        phone.sound(&sound(0.9, 3000)).await;
+        // The phone never shows the next sentence as part of this one.
+        let at = phone.hear(2000).await.unwrap();
+        assert_eq!(at["t"], "pause", "{at}");
+        let at = at["at"].as_u64().unwrap();
+        assert!((16_000..16_000 + 6400).contains(&at), "{at}");
+        assert_eq!(phone.take("a", 0, at).await["t"], "taken");
+        *ears.words.lock() = Some("There should be one.".into());
+        phone.sound(&sound(0.3, 3000)).await;
+        let next = phone.next("words").await;
+        assert_eq!((&next["from"], &next["text"]), (&json!(at), &json!("There should be one.")));
+        phone.sound(&sound(0.6, 1)).await;
+        assert!(phone.next("pause").await["at"].as_u64().unwrap() > at);
+        assert_eq!(ears.taken.lock()[0].pcm.len() as u64, at * 2, "nothing is lost between them");
     }
 
     #[tokio::test]
