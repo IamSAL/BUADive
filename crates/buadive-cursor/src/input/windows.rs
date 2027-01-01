@@ -939,17 +939,24 @@ fn character_inputs(ch: char) -> Vec<INPUT> {
     }
 }
 
-/// Types any Unicode text, one character at a time.
-pub fn type_unicode_text(text: &str) -> Result<()> {
-    type_unicode_text_cancellable(text, || false)
+/// The longest text that is typed. It takes two thirds of a second, and Stop waits for it.
+const TYPED_CHARS: usize = 40;
+
+/// What to paste instead of typing. An app that stalls for a moment garbles typed text at any pace, but
+/// short text stays off the clipboard, where a password would end up too.
+fn pasted(text: &str) -> Option<String> {
+    (text.chars().count() > TYPED_CHARS).then(|| text.replace("\r\n", "\n").replace('\n', "\r\n"))
 }
 
-/// A long text takes seconds, so Stop has to work in the middle of it.
-pub fn type_unicode_text_cancellable(text: &str, cancelled: impl Fn() -> bool) -> Result<()> {
+pub fn type_unicode_text(text: &str) -> Result<()> {
+    if let Some(text) = pasted(text) {
+        crate::clipboard_write_text(&text)?;
+        send_hotkey("ctrl+v")?;
+        // The app reads the clipboard a moment later, and the next step may write to it.
+        std::thread::sleep(Duration::from_millis(100));
+        return Ok(());
+    }
     for ch in text.chars() {
-        if cancelled() {
-            return Err(anyhow!("Cancelled by user"));
-        }
         send_inputs(&character_inputs(ch))?;
         std::thread::sleep(TYPING_PACE);
     }
@@ -1250,8 +1257,11 @@ mod tests {
     }
 
     #[test]
-    fn stop_ends_typing_before_the_next_character() {
-        assert!(type_unicode_text_cancellable("never typed", || true).is_err());
+    fn only_long_text_goes_through_the_clipboard() {
+        assert_eq!(pasted("milk\neggs\nbread"), None);
+        assert_eq!(pasted(&"আ".repeat(40)), None);
+        let line = "a".repeat(30);
+        assert_eq!(pasted(&format!("{line}\n{line}\r\n")), Some(format!("{line}\r\n{line}\r\n")));
     }
 
     #[test]
