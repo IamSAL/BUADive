@@ -17,7 +17,7 @@ export class Mock {
     /** How long writing down, the step from the queue to the conversation, and a task take. With a `tick` phones only hear the newest state that often, as from the real Mac. */
     this.hearing = 60; this.gap = 0; this.lag = 0; this.tick = 0; this.work = 300; this.taken = new Set(); clearTimeout(this.finishing); this.slow = null;
     /** Live: whether it is offered, says where pauses are, answers `take` (or with `{ status, error }`), how late it answers, and what it has understood after a number of seconds. */
-    this.live = { open: true, pauses: true, answer: true, late: 0, words: null, takes: [], lines: [] };
+    this.plain = false; this.live = { open: true, pauses: true, answer: true, late: 0, words: null, takes: [], lines: [] };
     this.paired = true; this.why = 'unpaired'; this.faults = {}; this.log = []; this.pairing = { code: 'good', number: '47', state: 'waiting' }; this.down = this.hang = false; this.sockets_down = false; this.auto = true;
     this.heard = 'Open Chrome'; this.reply = 'Chrome is open.'; this.clipboard = 'From the Mac'; this.saved = ['Open my calendar', 'Mute the sound', 'Show my downloads', 'Close all Finder windows'];
     this.models = [['cohere', 'Cohere Transcribe 2 Nano', '14 languages. Fast.', 300, true], ['whisper', 'Whisper v3', 'English. Slower, hears the whole sentence.', 1500, true], ['gigaam', 'GigaAM v4', 'Russian and English.', 220, false]].map(([id, label, about, mb, installed]) => ({ id, label, about, mb, installed, active: id === 'cohere' }));
@@ -26,6 +26,7 @@ export class Mock {
       speech: { id: 'cohere', label: 'Cohere Transcribe 2 Nano', claude: false, download: null, error: null }, monitors: [{ id: 1, main: true, x: 0, y: 0, w: 1440, h: 900 }], screen_sharing: true, app: { version: '4.0.0', build: 640 }, android_version: { version: '4.0.0', build: 638 }, android_app: true, version: '1' };
     this.past = [{ id: 'p1', title: 'Rename the photos on my desktop', count: 3, at: Date.now() - 20 * 60000, turns: [turn('Rename the photos on my desktop', 'Renamed 12 photos.')] }, { id: 'p2', title: 'Turn on Do Not Disturb', count: 1, at: Date.now() - 3600000, turns: [turn('Turn on Do Not Disturb', 'Done.')] }];
   }
+  get device() { return this.state.system === 'windows' ? 'PC' : 'Mac'; }
   /** Takes the first free port from `port` on, and says which. */
   async listen(port) { for (;; port++) try { await new Promise((done, fail) => this.server.once('error', fail).listen(port, '127.0.0.1', done)); return port; } catch (e) { if (e.code !== 'EADDRINUSE') throw e; } }
   close() { this.lines.forEach(s => s.destroy()); return new Promise(done => this.server.close(done)); }
@@ -96,7 +97,7 @@ export class Mock {
     this.live.takes.push({ t, id, from, to, line: l }); if (!this.live.answer) return;
     // What keeps a recording from being sent keeps it from being taken.
     const fault = this.faults['/api/voice']; if (fault?.wait) { await new Promise(done => setTimeout(done, fault.wait)); if (l.socket.destroyed) return; } if (fault?.drop) return l.socket.destroy();
-    const no = this.live.answer.status ? this.live.answer : fault?.status ? { status: fault.status, error: fault.error } : this.state.locked ? { status: 423, error: 'Your Mac is locked. Unlock it, then ask again.' } : this.full(id) ? { status: 429, error: '50 messages are already waiting.' } : from >= to || to * 2 > l.sound.length ? { status: 410, error: 'Your Mac no longer has this part.' } : null;
+    const no = this.live.answer.status ? this.live.answer : fault?.status ? { status: fault.status, error: fault.error } : this.state.locked ? { status: 423, error: `Your ${this.device} is locked. Unlock it, then ask again.` } : this.full(id) ? { status: 429, error: '50 messages are already waiting.' } : from >= to || to * 2 > l.sound.length ? { status: 410, error: `Your ${this.device} no longer has this part.` } : null;
     if (no) return tell({ t: 'refused', id, ...no }); const body = l.sound.subarray(from * 2, to * 2); if (!this.taken.has(id)) { this.log.push({ path: 'take', id, body }); this.take({ id, you: null, state: 'hearing' }); this.write(id, body); } tell({ t: 'taken', id });
   }
   async answer(q, r) {
@@ -106,6 +107,7 @@ export class Mock {
     const file = f => { try { send(200, fs.readFileSync(path.join(WEB, f)), TYPES[f.split('.').at(-1)]); } catch { send(404, { error: 'Not found.' }); } };
     /** Files whose sending takes a while, by name. */
     const late = this.slow?.[p.split('/').at(-1)]; if (late) await new Promise(done => setTimeout(done, late));
+    if (p === '/' && this.device === 'PC' && !this.plain) return send(200, Buffer.from(fs.readFileSync(path.join(WEB, 'index.html'), 'utf8').replace('<html lang="en">', '<html lang="en" data-system="windows">')), TYPES.html);
     if (p === '/') return file('index.html'); if (p === '/sw.js' || p === '/manifest.webmanifest') return file(p.slice(1)); if (/^\/assets\/[\w./-]+$/.test(p)) return file(p.slice(8));
     this.log.push({ path: p, query: url.search, method: q.method, body, id: url.searchParams.get('id'), json: q.headers['content-type'] === 'application/json' ? json() : null });
     if (q.method === 'POST' && q.headers['x-dive'] !== '1') return send(403, { error: 'Missing X-Dive.' });
@@ -116,10 +118,10 @@ export class Mock {
     }
     if (p.startsWith('/api/pair/')) { if (this.pairing.state === 'allowed') { this.paired = true; return send(200, { state: 'allowed' }, undefined, { 'Set-Cookie': 'dive=1; HttpOnly; SameSite=Strict; Path=/' }); } return send(200, { state: this.pairing.state }); }
     if (!this.paired) return send(401, { error: 'This phone is not connected.', reason: this.why });
-    const locked = () => this.state.locked && send(423, { error: 'Your Mac is locked. Unlock it, then ask again.' }), full = id => this.full(id) && send(429, { error: '50 messages are already waiting.' });
+    const locked = () => this.state.locked && send(423, { error: `Your ${this.device} is locked. Unlock it, then ask again.` }), full = id => this.full(id) && send(429, { error: '50 messages are already waiting.' });
     switch (`${q.method} ${p}`) {
       case 'GET /api/state': return send(200, this.state);
-      case 'GET /api/screen.jpg': return this.state.locked ? send(503, { error: 'Your Mac is locked.' }) : send(200, this.picture ?? PICTURE, 'image/jpeg');
+      case 'GET /api/screen.jpg': return this.state.locked ? send(503, { error: `Your ${this.device} is locked.` }) : send(200, this.picture ?? PICTURE, 'image/jpeg');
       case 'POST /api/text': {
         const { id, text } = json(); if (locked() || full(id)) return; if (this.taken.has(id)) return send(200, { state: this.state.queue.some(q => q.id === id) ? 'waiting' : 'running' });
         this.take({ id, you: text, state: 'waiting' }); this.next(); return send(200, { state: this.state.queue.some(q => q.id === id) ? 'waiting' : 'running' });
@@ -135,7 +137,7 @@ export class Mock {
       case 'POST /api/approval': if (!this.state.approval || this.state.approval.id !== json().id) return send(409, { error: 'Already answered.' }); this.finish(json().allow ? 'The email is sent.' : 'Stopped. Nothing was sent.'); return send(200, {});
       case 'GET /api/saved': return send(200, { items: this.saved });
       case 'POST /api/saved': this.saved = json().items; return send(200, { items: this.saved });
-      case 'GET /api/clipboard': return this.clipboard ? send(200, { text: this.clipboard }) : send(404, { error: 'There is no copied text on your Mac.' });
+      case 'GET /api/clipboard': return this.clipboard ? send(200, { text: this.clipboard }) : send(404, { error: `There is no copied text on your ${this.device}.` });
       case 'POST /api/clipboard': return locked() || (this.pasted = json().text, send(200, {}));
       case 'GET /api/models': return send(200, { models: this.models });
       case 'POST /api/model': { const m = this.models.find(x => x.id === json().id); if (m.installed) { this.models.forEach(x => x.active = x === m); this.set({ speech: { ...this.state.speech, id: m.id, label: m.label, download: null, error: null } }); } else this.set({ speech: { ...this.state.speech, download: { id: m.id, percent: 40 }, error: null } }); return send(200, {}); }

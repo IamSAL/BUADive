@@ -488,6 +488,13 @@ test('the fast picture needs no Screen Sharing until the Mac is locked', async (
   assert.equal(mac.watching(), 0);
 });
 
+test('a program that Windows keeps from Dive is said so', async () => {
+  await open({ fast: true, state: { control: true } });
+  await tap('Control your Mac'); await tapable();
+  mac.fast.refused();
+  await see('because it runs as administrator');
+});
+
 test('every reason not to show the Mac says what to do', async () => {
   await open({ fast: true, state: { control: true } });
   await tap('Control your Mac'); await tapable();
@@ -501,6 +508,60 @@ test('every reason not to show the Mac says what to do', async () => {
   await tap('Use Screen Sharing for now');
   await see('Sign in with the name'); await signIn(); await tapable();
   assert.equal(await page.locator('.vnc-video').count(), 0);
+});
+
+const PC = { system: 'windows', screen_sharing: false };
+test('a PC: Control is switched on there, and then opens by itself or when asked', async () => {
+  await open({ fast: true, state: { ...PC, control: false } });
+  mac.fast.refuse = 4003;
+  await tap('Control your PC');
+  await see('Control is off for this phone');
+  await see('Turn on Control for this phone in Dive on your PC, under Settings, Phone.');
+  if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/pc-not-allowed.png` });
+  await tap('Try again'); await see('Control is off for this phone');
+  mac.fast.refuse = null; mock.set({ control: true });
+  await tapable(); await page.locator('.vnc-video').waitFor();
+  // The phone can ask before it has heard of the switch.
+  mock.state.control = false; mac.fast.refuse = 4003; mac.fast.close(4003);
+  await see('Control is off for this phone');
+  mac.fast.refuse = null; await tap('Try again'); await tapable();
+  assert.equal(mac.pipes.length, 0, 'never asks for Screen Sharing');
+});
+
+test('a PC: locked says to unlock it there, and the picture comes back by itself', async () => {
+  await open({ fast: true, state: { ...PC, control: true } });
+  await tap('Control your PC'); await tapable();
+  await tap('Lock PC');
+  mac.fast.refuse = 4004; mac.fast.close(4004);
+  await see('Your PC is locked'); await see('Unlock it there, or answer Windows');
+  assert.equal(await page.locator('.form').count(), 0);
+  await tap('Try again'); await see('Your PC is locked');
+  mac.fast.refuse = null; mock.set({ locked: false });
+  await tapable(); await page.locator('.vnc-video').waitFor();
+  assert.equal(mac.pipes.length, 0);
+});
+
+test('a PC: each other reason is told, without a slower way', async () => {
+  await open({ fast: true, state: { ...PC, control: true } });
+  await tap('Control your PC'); await tapable();
+  for (const [code, title] of [[4005, "Dive can't see your screen"], [4006, "Dive can't use your mouse and keyboard"], [4002, 'Control is open somewhere else']]) {
+    mac.fast.refuse = code; mac.fast.close(code);
+    await see(title);
+    assert.doesNotMatch(await page.locator('.view').innerText(), /Mac|Screen Sharing|System Settings/);
+    mac.fast.refuse = null;
+    await tap(code === 4002 ? 'Use it here' : 'Try again'); await tapable();
+  }
+  mac.fast.why = 'Check that a monitor is connected and switched on.'; mac.fast.refuse = 1011; mac.fast.close(1011);
+  await see("Your PC can't show its screen"); await see(mac.fast.why);
+  if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/pc-no-picture.png` });
+  mac.fast.refuse = null; await tap('Try again'); await tapable();
+  await tap('Back'); await see('Your calendar is open.');
+  await page.evaluate(() => { window.configure = VideoDecoder.prototype.configure; VideoDecoder.prototype.configure = function () { throw new DOMException('no', 'NotSupportedError'); }; });
+  await tap('Control your PC');
+  await see("This phone can't show the live screen"); await see("couldn't play fast video (no)");
+  await page.evaluate(() => { VideoDecoder.prototype.configure = window.configure; });
+  await tap('Try again'); await tapable();
+  assert.equal(mac.pipes.length, 0);
 });
 
 test('trackpad or Touch: says how, and this phone remembers', async () => {
@@ -518,9 +579,9 @@ test('trackpad or Touch: says how, and this phone remembers', async () => {
   assert.deepEqual([x, y], [756, 491], 'where the cursor is, not the finger');
 });
 
-for (const [w, h] of [[320, 568], [393, 852], [844, 390], [768, 1024]]) test(`the tools and keys fit ${w}x${h}`, async () => {
-  await open({ size: [w, h], fast: true, state: { control: true } });
-  await tap('Control your Mac'); await tapable();
+for (const [w, h] of [[320, 568], [393, 852], [844, 390], [768, 1024]]) for (const device of ['Mac', 'PC']) test(`the tools and keys of a ${device} fit ${w}x${h}`, async () => {
+  await open({ size: [w, h], fast: true, state: { ...device === 'PC' && PC, control: true } });
+  await tap('Control your ' + device); await tapable();
   const check = async (q, least) => {
     const boxes = await page.locator(q).evaluateAll(all => all.filter(b => b.offsetWidth).map(b => { const r = b.getBoundingClientRect(), t = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); return { name: b.ariaLabel ?? b.textContent, x: r.x, y: r.y, r: r.right, b: r.bottom, mine: b.contains(t) }; }));
     assert.ok(boxes.length > 5);
@@ -529,6 +590,8 @@ for (const [w, h] of [[320, 568], [393, 852], [844, 390], [768, 1024]]) test(`th
   await check('.dock button', 35);
   await tap('Keys');
   await check('.kr:not(.sc) button', 32);
+  assert.deepEqual(await page.locator('.kr button').evaluateAll(all => all.filter(b => b.scrollWidth > b.clientWidth).map(b => b.textContent)), []);
+  if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/keys-${device}-${w}x${h}.png` });
 });
 
 test('no class is styled by both style sheets', async () => {

@@ -1,8 +1,9 @@
-//! Settings, Phone: connects phones, lists them, and keeps this Mac reachable while its user is away.
+//! Settings, Phone: connects phones, lists them, and keeps this computer reachable while its user is away.
 use super::*;
+use super::settings::model::content_key;
 use crate::phone::setup::{self, Asking, Device, Problem, Status};
 use crate::reachable::{self, Check};
-use buadive_core::PhoneMode;
+use buadive_core::{DEVICE, PhoneMode};
 use buadive_cursor::apps::AppCatalog;
 use rune::Pixels;
 use rune_kit::{Select, SelectAppearance, SelectState, State};
@@ -37,6 +38,8 @@ fn amber() -> Color { Color::srgb(0xFBBF24) }
 pub(super) struct PhoneTab {
     pub(super) status: Status,
     pub(super) checks: Vec<Check>,
+    /// Each phone gets Control from a switch here, because there is no Screen Sharing to sign in to.
+    control_switches: bool,
     /// Kept here while the daily wake is off, when the settings have no time.
     wake_time: String,
     wake_picker: SelectState,
@@ -53,6 +56,7 @@ impl Default for PhoneTab {
         Self {
             status: Status::default(),
             checks: Vec::new(),
+            control_switches: cfg!(windows),
             wake_time: "08:00".into(),
             wake_picker: SelectState::default(),
             waking: false,
@@ -64,7 +68,7 @@ impl Default for PhoneTab {
 }
 
 pub(super) fn note_shown(s: &CompanionState) {
-    let shown = s.setup_page.is_none() && s.tab == ActiveTab::Models && s.settings_page == PAGE_PHONE;
+    let shown = s.setup_page.is_none() && !s.menu_open && s.tab == ActiveTab::Models && s.settings_page == PAGE_PHONE;
     SHOWN.store(shown, Ordering::Relaxed);
 }
 
@@ -119,7 +123,7 @@ impl Watch {
             if asks { self.handle.open(); }
             self.handle.update(move |s, tx| {
                 s.show_phone_status(status, asks);
-                if asks { tx.scroll_to_y("settings", 0.0); }
+                if asks { tx.scroll_to_y(content_key(PAGE_PHONE), 0.0); }
             });
         }
         self.checks_stale |= changed || !shown || self.checked.is_none_or(|at| at.elapsed() >= CHECK_EVERY);
@@ -141,6 +145,7 @@ impl CompanionState {
         self.phone.status = status;
         if asks {
             self.setup_page = None;
+            self.menu_open = false;
             self.tab = ActiveTab::Models;
             self.settings_page = PAGE_PHONE;
         }
@@ -167,8 +172,8 @@ impl CompanionState {
 
     fn open_tailscale(&mut self) {
         self.phone.error = None;
-        self.off_thread(|| std::process::Command::new("/usr/bin/open").args(["-a", "Tailscale"]).status(), |s, result| {
-            if !result.is_ok_and(|status| status.success()) {
+        self.off_thread(start_tailscale, |s, started| {
+            if !started {
                 s.phone.error = Some("Couldn't open Tailscale. Open it yourself and sign in.".into());
             }
         });
@@ -212,7 +217,7 @@ impl CompanionState {
                 self.cfg_snapshot.phone_wifi_network = network;
                 self.phone_config_changed();
             }
-            None => self.phone.error = Some("This Mac isn't on a network. Connect it to Wi-Fi first.".into()),
+            None => self.phone.error = Some(format!("This {DEVICE} isn't on a network. Connect it to Wi-Fi first.")),
         }
     }
 
@@ -225,6 +230,19 @@ impl CompanionState {
     fn remove_phone(&mut self, id: &str) {
         self.phone.status.devices.retain(|device| device.id != id);
         if self.deps.is_some() { setup::remove(id); }
+    }
+
+    fn toggle_phone_control(&mut self, id: &str) {
+        let busy = self.deps.as_ref().map_or(self.live_status.running, |deps| deps.harness.live_status.read().running);
+        let Some(device) = self.phone.status.devices.iter_mut().find(|device| device.id == id) else { return };
+        // Any phone may give Dive a task and open this window, so the task itself could be using the switch.
+        if busy && !device.control {
+            self.phone.error = Some("Dive is working on a task. Stop it, then turn on Control.".into());
+            return;
+        }
+        self.phone.error = None;
+        device.control = !device.control;
+        if self.deps.is_some() { setup::set_control(id, device.control); }
     }
 
     fn toggle_open_at_login(&mut self) {
@@ -302,6 +320,17 @@ impl CompanionState {
     }
 }
 
+fn start_tailscale() -> bool {
+    #[cfg(target_os = "macos")]
+    return std::process::Command::new("/usr/bin/open").args(["-a", "Tailscale"]).status().is_ok_and(|status| status.success());
+    // It keeps running, so nobody waits for it.
+    #[cfg(windows)]
+    return crate::phone::tailscale_program()
+        .is_some_and(|program| std::process::Command::new(program.with_file_name("tailscale-ipn.exe")).spawn().is_ok());
+    #[cfg(target_os = "linux")]
+    return false;
+}
+
 fn note(line: impl Into<String>) -> El {
     text(line.into()).font(inter_style(12.0, 400.0).lh(17.0)).color(text_muted()).wrap()
 }
@@ -321,7 +350,7 @@ fn button(label: &str, key: &'static str, main: bool, k: &Kit, press: impl Fn(&m
 
 /// Offered once on the Timeline.
 pub(super) fn tip(s: &CompanionState, k: &Kit) -> Option<El> {
-    if !cfg!(target_os = "macos") || s.cfg_snapshot.phone_tip_seen || s.cfg_snapshot.phone_page {
+    if cfg!(target_os = "linux") || s.cfg_snapshot.phone_tip_seen || s.cfg_snapshot.phone_page {
         return None;
     }
     Some(row().w_full().px(24.0).pt(16.0).child(
@@ -330,7 +359,7 @@ pub(super) fn tip(s: &CompanionState, k: &Kit) -> Option<El> {
             .child(logo(40.0))
             .child(col().grow(1.0).shrink().min_w(0.0).gap(2.0)
                 .child(strong("Use Dive from your phone"))
-                .child(note("Talk to Dive and control this Mac when you're away from it.")))
+                .child(note(format!("Talk to Dive and control this {DEVICE} when you're away from it."))))
             .child(button("Set up", "phone-tip-setup", true, k, |s| s.close_phone_tip(true)))
             .child(button("Not now", "phone-tip-later", false, k, |s| s.close_phone_tip(false))),
     ))
@@ -369,7 +398,7 @@ fn connect(s: &CompanionState, k: &Kit) -> El {
     let wifi = s.cfg_snapshot.phone_mode == PhoneMode::Wifi;
     let side = col().gap(16.0).child(toggle_row(
         "Use Dive from your phone",
-        "Talk to Dive and control this Mac from iPhone or Android.",
+        &format!("Talk to Dive and control this {DEVICE} from iPhone or Android."),
         s.cfg_snapshot.phone_page,
         "sw-phone-page",
         |s: &mut CompanionState| s.toggle_phone_page(),
@@ -394,14 +423,14 @@ fn connect(s: &CompanionState, k: &Kit) -> El {
     }
     let steps: &[(&str, &str)] = if wifi {
         &[
-            ("Connect your phone to the same Wi-Fi as this Mac", ""),
+            (&format!("Connect your phone to the same Wi-Fi as this {DEVICE}"), ""),
             ("Scan the code with your phone's camera", ""),
-            ("Accept the security warning", "It appears because this Mac made its own certificate."),
+            ("Accept the security warning", &format!("It appears because this {DEVICE} made its own certificate.")),
             ("Click Allow here when your phone shows up", ""),
         ]
     } else {
         &[
-            ("Install Tailscale on your phone", "Sign in with the same account as this Mac."),
+            ("Install Tailscale on your phone", &format!("Sign in with the same account as this {DEVICE}.")),
             ("Scan the code with your phone's camera", ""),
             ("Click Allow here when your phone shows up", ""),
         ]
@@ -414,15 +443,16 @@ fn connect(s: &CompanionState, k: &Kit) -> El {
                 .child(text(*step).font(inter_style(13.0, 450.0).lh(18.0)).color(text_primary()).wrap())
                 .children((!detail.is_empty()).then(|| note(*detail))))
     })))
-    .children(wifi.then(|| note("Page not loading? A work firewall may block it.")))
+    .children(wifi.then(|| note(if cfg!(windows) { "Page not loading? Windows Firewall or a work firewall may block it." }
+        else { "Page not loading? A work firewall may block it." })))
 }
 
-/// Shown until the user accepts what same Wi-Fi means, for the network this Mac is on now.
+/// Shown until the user accepts what same Wi-Fi means, for the network this computer is on now.
 fn risk(k: &Kit) -> El {
     let ink = Color::srgb(0xFDE68A);
     let points = [
         "Everyone on this Wi-Fi can reach Dive's connection page. They still can't get in unless you click Allow.",
-        "Your phone will show a security warning, because this Mac makes its own certificate.",
+        &format!("Your phone will show a security warning, because this {DEVICE} makes its own certificate."),
         "Use it only on Wi-Fi you trust, never in a cafe, hotel or shared office.",
     ];
     col().w_full().px(14.0).py(14.0).gap(10.0).radius(10.0).fill(Color::srgb(0x241B08)).border(1.0, Color::srgb(0x6B4A0E))
@@ -438,37 +468,41 @@ fn risk(k: &Kit) -> El {
 }
 
 fn blocked(problem: &Problem, wifi: bool, k: &Kit) -> El {
-    let get = |main| button("Get Tailscale", "get-tailscale", main, k, |s| s.open_link("https://tailscale.com/download/mac"));
+    let get = |main| button("Get Tailscale", "get-tailscale", main, k, |s| {
+        s.open_link(if cfg!(windows) { "https://tailscale.com/download/windows" } else { "https://tailscale.com/download/mac" });
+    });
     let open = |main| button("Open Tailscale", "open-tailscale", main, k, |s| s.open_tailscale());
     let switch = |main| button("Use Tailscale", "use-tailscale", main, k, |s| s.use_tailscale());
     let allow = |label, main| button(label, "allow-network", main, k, |s| s.allow_this_network());
     let network = || button("Open Wi-Fi settings", "wifi-settings", true, k, |s| {
-        s.open_link("x-apple.systempreferences:com.apple.wifi-settings-extension");
+        s.open_link(if cfg!(windows) { "ms-settings:network-wifi" }
+            else { "x-apple.systempreferences:com.apple.wifi-settings-extension" });
     });
     let (title, body, actions) = match problem {
         Problem::NoTailscale => (
-            "Tailscale isn't on this Mac",
-            "It connects your phone and Mac privately, from any network. Install it and sign in, then come back.".to_owned(),
+            format!("Tailscale isn't on this {DEVICE}"),
+            format!("It connects your phone and {DEVICE} privately, from any network. Install it and sign in, then come back."),
             vec![get(true)],
         ),
         Problem::TailscaleOff => (
-            "Tailscale isn't running on this Mac",
-            "It connects your phone and Mac privately, from any network. Open it and sign in, then come back.".to_owned(),
+            format!("Tailscale isn't running on this {DEVICE}"),
+            format!("It connects your phone and {DEVICE} privately, from any network. Open it and sign in{}, then come back.",
+                if cfg!(windows) { " from its icon in the tray" } else { "" }),
             vec![open(true), get(false)],
         ),
         Problem::WifiNotAgreed => return risk(k),
         Problem::OtherNetwork => (
-            "Paused on this network",
-            "This Mac left the Wi-Fi you allowed. Phones can't connect here.".to_owned(),
+            "Paused on this network".to_owned(),
+            format!("This {DEVICE} left the Wi-Fi you allowed. Phones can't connect here."),
             vec![allow("Allow on this network", false), switch(true)],
         ),
         Problem::NoNetwork => (
-            "This Mac isn't connected",
+            format!("This {DEVICE} isn't connected"),
             "Join a Wi-Fi network, then come back.".to_owned(),
             if wifi { vec![network(), switch(false)] } else { vec![network()] },
         ),
         Problem::Failed(reason) => (
-            "Phones can't connect right now",
+            "Phones can't connect right now".to_owned(),
             format!("{reason}\nDive keeps trying."),
             vec![if wifi { switch(true) } else { open(true) }],
         ),
@@ -555,19 +589,36 @@ fn phones(s: &CompanionState, k: &Kit) -> El {
                 .child(text(device.name.clone()).font(inter_style(13.0, 500.0).lh(17.0)).color(text_primary())
                     .wrap_anywhere().max_lines(2))
                 .child(note(used(device, chrono::Utc::now().timestamp_millis()))))
+            .children(s.phone.control_switches.then(|| control_switch(device, k)))
             .child(Button::new("Remove").variant(ButtonVariant::Neutral)
                 .on_press(move |s: &mut CompanionState| s.remove_phone(&id))
                 .build(k).key(format!("phone-remove-{}", device.id)).label(format!("Remove {}", device.name))));
     }
     let checks = Some(&s.phone.checks).filter(|checks| s.cfg_snapshot.phone_page && !checks.is_empty());
     let title = if devices.len() > 2 { format!("Allowed phones  ·  {}", devices.len()) } else { "Allowed phones".into() };
-    section_card(&title, list).children(checks.into_iter().flat_map(|checks| {
+    let about = s.phone.control_switches && !devices.is_empty();
+    let card = section_card(&title, list)
+        .children(about.then(|| note(format!("Control lets a phone use this {DEVICE}'s mouse and keyboard."))));
+    card.children(checks.into_iter().flat_map(|checks| {
         std::iter::once(strong("Before you leave").pt(6.0)).chain(checks.iter().map(|check| if check.ok {
             mark(&ICON_CHECK, &check.text, text_muted(), text_primary())
         } else {
             warning(&check.text)
         }))
     }))
+}
+
+fn control_switch(device: &Device, k: &Kit) -> El {
+    let id = device.id.clone();
+    row().gap(8.0).items_center()
+        .child(note("Control"))
+        .child(Switch::new(device.control)
+            .key(format!("phone-control-{}", device.id))
+            .label(format!("Let {} control this {DEVICE}", device.name))
+            .hide_label()
+            .track_on_color(text_primary())
+            .on_toggle(move |s: &mut CompanionState| s.toggle_phone_control(&id))
+            .build(k))
 }
 
 fn warning(line: &str) -> El {
@@ -599,11 +650,11 @@ fn used(device: &Device, now: i64) -> String {
     format!("{verb} {when}")
 }
 
-fn away(s: &CompanionState, k: &Kit, overlays: &mut Vec<El>) -> El {
+fn wake(s: &CompanionState, k: &Kit, overlays: &mut Vec<El>) -> El {
     let hours: Vec<String> = (0..24).map(|hour| format!("{hour:02}:00")).collect();
     let time = s.wake_time();
     let state = if s.phone.waking { State::Disabled } else { State::Rest };
-    let wake = row().w_full().py(4.0).gap(12.0).items_center()
+    row().w_full().py(4.0).gap(12.0).items_center()
         .child(col().grow(1.0).shrink().min_w(0.0).gap(2.0)
             .child(text("Wake every day").font(inter_style(13.0, 500.0).lh(16.0)).color(text_primary()))
             .child(text(if s.phone.waking { "Waiting for your password" } else { "In case it fell asleep." })
@@ -628,8 +679,13 @@ fn away(s: &CompanionState, k: &Kit, overlays: &mut Vec<El>) -> El {
                 let time = s.cfg_snapshot.daily_wake.is_none().then(|| s.wake_time().to_owned());
                 s.set_wake(time);
             })
-            .build(k));
-    let stays = s.cfg_snapshot.stay_unlocked;
+            .build(k))
+}
+
+fn away(s: &CompanionState, k: &Kit, overlays: &mut Vec<El>) -> El {
+    let (login, about) = if cfg!(windows) { ("Start with Windows", "Phones can connect once you have signed in.") }
+        else { ("Open Dive at login", "And reopen it if it stops.") };
+    let stays = cfg!(target_os = "macos") && s.cfg_snapshot.stay_unlocked;
     let lid = stays.then(|| row().w_full().py(4.0).gap(12.0).items_center().flex_wrap()
         .child(col().grow(1.0).shrink().min_w(0.0).gap(2.0)
             .child(text("With the lid closed").font(inter_style(13.0, 500.0).lh(16.0)).color(text_primary()))
@@ -642,7 +698,7 @@ fn away(s: &CompanionState, k: &Kit, overlays: &mut Vec<El>) -> El {
             }).build(k)));
     section_card("While you're away", col().w_full().gap(10.0)
         .child(toggle_row(
-            "Keep this Mac awake",
+            &format!("Keep this {DEVICE} awake"),
             if stays { "Also when no phone is connected. Then the screen still turns off and locks." }
                 else { "The screen still turns off and locks. The lid must stay open." },
             s.cfg_snapshot.keep_awake,
@@ -653,7 +709,7 @@ fn away(s: &CompanionState, k: &Kit, overlays: &mut Vec<El>) -> El {
             },
             k,
         ))
-        .child(toggle_row(
+        .children(cfg!(target_os = "macos").then(|| toggle_row(
             "Stay unlocked while a phone is connected",
             if s.phone.allowing { "Waiting for your password" }
                 else if stays { "Anyone at this Mac can use it meanwhile." }
@@ -662,17 +718,17 @@ fn away(s: &CompanionState, k: &Kit, overlays: &mut Vec<El>) -> El {
             "sw-stay-unlocked",
             |s: &mut CompanionState| s.toggle_stay_unlocked(),
             k,
-        ))
+        )))
         .children(lid)
         .child(toggle_row(
-            "Open Dive at login",
-            "And reopen it if it stops.",
+            login,
+            about,
             s.cfg_snapshot.launch_at_startup,
             "sw-open-at-login",
             |s: &mut CompanionState| s.toggle_open_at_login(),
             k,
         ))
-        .child(wake))
+        .children(cfg!(target_os = "macos").then(|| wake(s, k, overlays))))
 }
 
 /// Sample states for `--snap`.
@@ -683,7 +739,7 @@ pub(super) fn preview(s: &mut CompanionState, state: &str) {
     s.cfg_snapshot.phone_page = true;
     let day = 24 * 60 * 60 * 1000;
     let now = chrono::Utc::now().timestamp_millis();
-    let phone = |id: usize, name: &str, used: Option<i64>| Device { id: id.to_string(), name: name.into(), added: if used.is_some() { 0 } else { now }, last_used: used };
+    let phone = |id: usize, name: &str, used: Option<i64>| Device { id: id.to_string(), name: name.into(), added: if used.is_some() { 0 } else { now }, last_used: used, control: id == 0 };
     let code = |url: &str| Some(setup::Code { url: url.into(), left: Duration::from_secs(272) });
     s.phone.status.code = code("https://my-mac.tail1234.ts.net:8443/#pair=Yb7kQ2mVx9LpRt4sWc8NfA");
     let problem = |s: &mut CompanionState, problem| { s.phone.status.code = None; s.phone.status.problem = Some(problem); };
@@ -704,7 +760,7 @@ pub(super) fn preview(s: &mut CompanionState, state: &str) {
         "offline" => { wifi(s); problem(s, Problem::NoNetwork); }
         "missing" => problem(s, Problem::NoTailscale),
         "stopped" => problem(s, Problem::TailscaleOff),
-        "failed" => problem(s, Problem::Failed("Another program on this Mac already uses port 8788.".into())),
+        "failed" => problem(s, Problem::Failed(format!("Another program on this {DEVICE} already uses port 8788."))),
         "picker" => s.phone.wake_picker.open(),
         "waking" => s.phone.waking = true,
         "unlocked" => s.cfg_snapshot.stay_unlocked = true,
@@ -716,7 +772,7 @@ pub(super) fn preview(s: &mut CompanionState, state: &str) {
             s.cfg_snapshot.daily_wake = Some("07:00".into());
             s.phone.error = Some("The wake time didn't change. The administrator password wasn't given.".into());
             s.phone.checks = vec![
-                Check { ok: false, text: "Tailscale signs out in 7 days. Turn off key expiry for this Mac.".into() },
+                Check { ok: false, text: format!("Tailscale signs out in 7 days. Turn off key expiry for this {DEVICE}.") },
                 Check { ok: false, text: "On battery. Plug in to stay reachable.".into() },
                 Check { ok: true, text: "Screen Sharing is on".into() },
             ];
@@ -770,9 +826,25 @@ mod tests {
     fn nothing_spills_out_at_any_window_size() {
         for state in STATES {
             for size in [(390.0, 700.0), (600.0, 500.0), (780.0, 520.0), (999.0, 700.0), (1000.0, 700.0), (1140.0, 720.0), (1900.0, 1100.0)] {
-                let spills = window(state, size).overflow_warnings();
-                assert!(spills.is_empty(), "{state} at {size:?}: {spills:?}");
+                for switches in [false, true] {
+                    let mut rt = window(state, size);
+                    rt.update(|s, _| s.phone.control_switches = switches);
+                    settle(&mut rt);
+                    let spills = rt.overflow_warnings();
+                    assert!(spills.is_empty(), "{state} at {size:?}, switches: {switches}: {spills:?}");
+                }
             }
+        }
+    }
+
+    #[test]
+    fn the_tab_is_in_the_settings_and_never_names_the_other_kind_of_computer() {
+        let other = if cfg!(target_os = "macos") { "PC" } else { "Mac" };
+        for state in STATES {
+            let rt = window(state, (1140.0, 900.0));
+            assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Phone")) && shows(&rt, &format!("Keep this {DEVICE} awake")), "{state}");
+            let wrong: Vec<_> = rt.elements().iter().filter_map(|e| e.text.clone()).filter(|text| text.contains(other)).collect();
+            assert!(wrong.is_empty(), "{state}: {wrong:?}");
         }
     }
 
@@ -798,7 +870,7 @@ mod tests {
     #[test]
     fn a_question_brings_the_tab_forward_and_can_be_answered() {
         let mut rt = window("", (780.0, 520.0));
-        rt.update(|s, _| { s.tab = ActiveTab::Timeline; s.setup_page = Some(1); });
+        rt.update(|s, _| { s.tab = ActiveTab::Timeline; s.setup_page = Some(1); s.menu_open = true; });
         settle(&mut rt);
         let asking = Asking { id: "a".into(), name: "Phone".into(), number: 4 };
         rt.update(|s, _| s.show_phone_status(Status { asking: Some(asking), ..Status::default() }, true));
@@ -817,11 +889,9 @@ mod tests {
             let mut rt = window("off", (1140.0, 720.0));
             rt.update(|s, _| s.tab = ActiveTab::Timeline);
             settle(&mut rt);
-            if cfg!(target_os = "macos") {
-                click(&mut rt, key);
-                assert!(rt.state.cfg_snapshot.phone_tip_seen && rt.state.tab == tab);
-                assert!(!rt.state.cfg_snapshot.phone_page, "setting up starts with everything off");
-            }
+            click(&mut rt, key);
+            assert!(rt.state.cfg_snapshot.phone_tip_seen && rt.state.tab == tab);
+            assert!(!rt.state.cfg_snapshot.phone_page, "setting up starts with everything off");
             rt.update(|s, _| s.tab = ActiveTab::Timeline);
             settle(&mut rt);
             assert!(rt.find("phone-tip").is_none());
@@ -840,12 +910,39 @@ mod tests {
         assert!(rt.state.cfg_snapshot.phone_page && rt.state.cfg_snapshot.keep_awake);
         click(&mut rt, "phone-remove-0");
         assert!(rt.state.phone.status.devices.is_empty() && shows(&rt, "None yet."));
+        if !cfg!(target_os = "macos") { return assert!(!shows(&rt, "Wake every day")); }
         click(&mut rt, "wake-time-trigger");
         click(&mut rt, "option5");
         assert_eq!(rt.state.wake_time(), "05:00");
         assert_eq!(rt.state.cfg_snapshot.daily_wake, None, "picking a time doesn't turn it on");
     }
 
+    #[test]
+    fn only_a_pc_has_a_control_switch_for_each_phone() {
+        let mut rt = window("full", (1140.0, 900.0));
+        rt.update(|s, _| s.phone.control_switches = false);
+        settle(&mut rt);
+        assert!(rt.find("phone-remove-0").is_some() && rt.find("phone-control-0").is_none() && !shows(&rt, "Control lets"));
+        rt.update(|s, _| s.phone.control_switches = true);
+        settle(&mut rt);
+        assert!(shows(&rt, "Control lets a phone"));
+        let on = |rt: &rune::Runtime<CompanionState>| rt.state.phone.status.devices.iter().map(|d| d.control).collect::<Vec<_>>();
+        assert_eq!(on(&rt), [true, false, false, false, false]);
+        click(&mut rt, "phone-control-0");
+        click(&mut rt, "phone-control-1");
+        assert_eq!(on(&rt), [false, true, false, false, false]);
+        assert_eq!(CompanionState::preview_demo().phone.control_switches, cfg!(windows));
+
+        rt.update(|s, _| s.live_status.running = true);
+        settle(&mut rt);
+        click(&mut rt, "phone-control-0");
+        assert!(shows(&rt, "Dive is working on a task"));
+        assert_eq!(on(&rt), [false, true, false, false, false], "a phone's task can't turn it on");
+        click(&mut rt, "phone-control-1");
+        assert_eq!(on(&rt), [false; 5], "turning it off always works");
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn staying_unlocked_waits_for_the_password_and_then_offers_the_lid() {
         let mut rt = window("", (1140.0, 1100.0));
@@ -897,14 +994,14 @@ mod tests {
         let (status, asks) = follow.read(true, start + Duration::from_secs(2), missing).expect("the window hears it again");
         rt.update(|s, _| s.show_phone_status(status, asks));
         settle(&mut rt);
-        assert!(!asks && shows(&rt, "Tailscale isn't on this Mac"));
+        assert!(!asks && shows(&rt, &format!("Tailscale isn't on this {DEVICE}")));
         assert!(follow.read(false, start + Duration::from_secs(9), || panic!("nobody is looking")).is_none());
     }
 
     #[test]
     fn last_use_reads_as_a_day() {
         let now = 1_750_000_000_000;
-        let phone = |added, last_used| Device { id: String::new(), name: String::new(), added, last_used };
+        let phone = |added, last_used| Device { id: String::new(), name: String::new(), added, last_used, control: false };
         assert_eq!(used(&phone(now, None), now), "Added just now");
         assert_eq!(used(&phone(now, Some(now)), now), "Added just now");
         assert_eq!(used(&phone(0, Some(now - 3 * 86_400_000)), now), "Last used 3 days ago");

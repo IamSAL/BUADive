@@ -3,6 +3,8 @@ import { Keys } from './keys.js';
 import { Fast, plays } from './fast.js';
 import { Fingers, LEFT, RIGHT, far } from './fingers.js';
 import { Trackpad } from './trackpad.js';
+import { device, windows } from './system.js';
+import { ios } from './ui.js';
 
 const SHARING_OFF = 4001;
 const ANSWER_WITHIN = 20_000;
@@ -28,13 +30,14 @@ const ARROW = '<svg viewBox="0 0 14 20" aria-hidden="true"><path d="M1 1v15.2l3.
 const clamp = (v, low, high) => Math.max(low, Math.min(high, v));
 
 export class LiveScreen {
-  constructor(view, { onstatus, onsent, onzoom }) {
+  constructor(view, { onstatus, onsent, onzoom, onrefused }) {
     this.onstatus = onstatus;
+    this.onrefused = onrefused;
     this.onzoom = onzoom;
     this.host = document.createElement('div');
     this.host.className = 'vnc';
     this.host.tabIndex = -1;
-    this.host.setAttribute('aria-label', 'Your Mac\'s screen');
+    this.host.setAttribute('aria-label', `Your ${device}'s screen`);
     this.stage = document.createElement('div');
     this.stage.className = 'vnc-stage';
     this.pointer = document.createElement('canvas');
@@ -83,23 +86,25 @@ export class LiveScreen {
 
   // ---- the connection ----
 
-  /// The fast picture when this phone and the Mac can, Screen Sharing otherwise or when `plain`.
+  /// The fast picture when this phone and the Mac can, Screen Sharing otherwise or when `plain`. A PC has only
+  /// the fast one, so it is always asked: who may control it can have changed a moment ago.
   connect(plain = false) {
     this.drop();
     this.left = null;
     this.plain = plain;
+    if (windows) this.unable = null;
     this.status('connecting');
-    if (this.swift()) this.speed(); else this.share();
+    if (this.swift(windows)) this.speed(); else this.share();
   }
 
-  swift() { return this.control && !this.locked && !this.plain && !this.unable && plays(); }
+  swift(ask) { return (ask || this.control && !this.locked) && !this.plain && !this.unable && plays(); }
 
   /// What the Mac says about this phone and its lock. Only news counts: the fast line can know better.
   setControl(control, locked) {
     if (this.told === `${control} ${locked}`) return;
     this.told = `${control} ${locked}`;
     Object.assign(this, { control, locked });
-    if (this.state && !this.fast && !['elsewhere', 'no-recording', 'no-access'].includes(this.state) && this.swift()) this.speed();
+    if (this.state && !this.fast && !['elsewhere', 'no-recording', 'no-access'].includes(this.state) && this.swift()) windows ? this.connect() : this.speed();
   }
 
   // ---- the fast picture ----
@@ -111,6 +116,7 @@ export class LiveScreen {
       video: () => { if (this.rfb && this.state === 'connecting') this.unshare(); },
       shown: video => this.shows(video),
       cursor: at => this.nudged(at),
+      refused: () => this.onrefused(),
       // The Mac let go of every key when the line broke, and these are still held here.
       opened: () => { if (this.video) for (const { keysym } of this.keys.down.values()) this.fast.input({ t: 'key', k: keysym, down: true }); },
       waiting: () => this.waits(),
@@ -200,6 +206,7 @@ export class LiveScreen {
     if (code === 4003) this.control = false;
     if (code === 4004) this.locked = true;
     if (code === 'unable') this.unable = said || 'no reason given';
+    if (windows) return this.barred(code, said);
     if (this.rfb?._rfbConnectionState === 'connected') return this.state === 'connecting' && this.ready();
     if (!this.rfb) this.share();
   }
@@ -215,9 +222,17 @@ export class LiveScreen {
     this.fast.want(this.choice, this.zoomed() ? Math.max(max, now) : max);
   }
 
+  /// A PC that doesn't show its screen has no second way, so this says why.
+  barred(code, said) {
+    this.drop();
+    const kind = { 1011: 'no-picture', 4003: 'not-allowed', 4004: 'locked' }[code] ?? 'unplayable';
+    this.status(kind, { why: kind === 'unplayable' ? this.why() : said });
+  }
+
   // ---- Screen Sharing ----
 
   share() {
+    if (windows) return this.barred();
     const socket = new WebSocket(`${location.protocol === 'http:' ? 'ws' : 'wss'}://${location.host}/api/vnc`);
     const rfb = this.rfb = new RFB(this.stage, socket, { credentials: { ...this.login } });
     this.asked = !!this.login;
@@ -279,7 +294,8 @@ export class LiveScreen {
 
   /// Why this is Screen Sharing's slower picture.
   why() {
-    if (this.locked) return '';
+    if (this.locked && !windows) return '';
+    if (!plays() && windows && ios) return "This phone can't play fast video. Update iOS.";
     if (!plays()) return "This phone's browser can't play fast video. Update Chrome and Android System WebView.";
     if (this.unable) return `This phone couldn't play fast video (${this.unable}).`;
     return this.plain ? 'You chose Screen Sharing.' : "Your Mac hasn't allowed fast video for this phone yet.";

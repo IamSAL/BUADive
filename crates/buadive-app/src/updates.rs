@@ -23,7 +23,8 @@ use std::{
 };
 use tokio::io::AsyncWriteExt;
 
-const REPO: &str = "AliSharjeell/BUADive";
+/// Windows releases of the original project can't be used from a phone, so an update from there would take that away.
+const REPO: &str = if cfg!(windows) { "IamSAL/BUADive" } else { "AliSharjeell/BUADive" };
 const LIMIT: u64 = 128 * 1024 * 1024;
 const SIG_LIMIT: u64 = 4096;
 #[cfg(windows)]

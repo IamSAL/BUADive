@@ -163,6 +163,13 @@ enum Commands {
         #[arg(long)]
         live: bool,
     },
+    /// Remove the installed app from this PC, as Windows' list of installed apps does
+    #[cfg(windows)]
+    Uninstall {
+        /// Don't ask first
+        #[arg(long)]
+        quiet: bool,
+    },
     /// Probe internet reachability & latency to distinguish weak Wi-Fi from slow AI providers
     NetCheck,
     /// Internal: run the out-of-process UIA helper bound to a supervisor job
@@ -247,7 +254,7 @@ fn main() -> Result<()> {
         }
     }
     #[cfg(windows)]
-    if matches!(&cli.command, None | Some(Commands::Gui { .. })) {
+    if matches!(&cli.command, None | Some(Commands::Gui { .. } | Commands::Uninstall { .. })) {
         // Explorer creates a private console for console-subsystem executables.
         // Keep CLI output and any terminal the user actually launched from.
         use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
@@ -352,6 +359,12 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        #[cfg(windows)]
+        Commands::Uninstall { quiet } => {
+            let result = package::uninstall(&rt, quiet);
+            if !quiet && let Err(e) = &result { package::report_error(e); }
+            result
+        }
         Commands::NetCheck => rt.block_on(async {
             let mon = NetworkMonitor::new();
             let snap = mon.probe(true).await;
@@ -443,6 +456,8 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let Some(instance) = instance::claim(&AppConfig::config_path()).map(Arc::new) else {
         return Ok(());
     };
+    #[cfg(windows)]
+    if let Err(e) = package::refresh() { tracing::warn!("Could not complete the installation: {e:#}"); }
     updates::cleanup_stale();
     // Both calls show the system prompt once. The timeline reports a missing permission.
     #[cfg(target_os = "macos")]

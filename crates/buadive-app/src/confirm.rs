@@ -34,14 +34,14 @@ use windows::Win32::Graphics::Gdi::{
 #[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 #[cfg(windows)]
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, SetCapture, VK_ESCAPE};
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetSystemMetrics, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor,
     SetTimer, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW,
     CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, SM_CXSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SETCURSOR,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SETCURSOR,
     WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -205,18 +205,59 @@ impl SpokenAnswer {
     }
 }
 
-#[cfg(windows)]
+/// The question on the card, which a phone may answer too.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code, reason = "the tests only ask for the answer"))]
 struct ActiveConfirm {
+    id: String,
+    since: std::time::Instant,
     req: ConfirmRequest,
     lang: UiLanguage,
     scale: f32,
     hover: HitBtn,
+    /// Where the mouse button went down.
+    pressed: HitBtn,
     outcome: Option<ConfirmOutcome>,
     voice_listening: bool,
     heard: String,
     answer: SpokenAnswer,
     voice: Option<VoiceEngine>,
     hub: Option<SteeringHub>,
+}
+
+#[cfg(any(windows, test))]
+impl ActiveConfirm {
+    fn button_at(&self, x: f32, y: f32) -> HitBtn {
+        hit_test(x / self.scale, y / self.scale)
+    }
+
+    /// The first answer counts. `false` for a later one.
+    fn decide(&mut self, outcome: ConfirmOutcome) -> bool {
+        let first = self.outcome.is_none();
+        if first { self.outcome = Some(outcome); }
+        first
+    }
+
+    /// Only a click that also began on the button counts: the card can open under a drag.
+    fn release(&mut self, x: f32, y: f32) -> bool {
+        let button = self.button_at(x, y);
+        if button != std::mem::replace(&mut self.pressed, HitBtn::None) { return false; }
+        match button {
+            HitBtn::Allow => self.decide(ConfirmOutcome::Approved),
+            HitBtn::Deny => self.decide(ConfirmOutcome::Denied),
+            HitBtn::BypassAll => self.decide(ConfirmOutcome::BypassAll),
+            HitBtn::None => false,
+        }
+    }
+
+    fn waiting(&self) -> Option<(String, ConfirmRequest)> {
+        self.outcome.is_none().then(|| (self.id.clone(), self.req.clone()))
+    }
+
+    /// From a phone.
+    fn answer(&mut self, id: &str, allow: bool) -> bool {
+        self.id == id && self.decide(if allow { ConfirmOutcome::Approved } else { ConfirmOutcome::Denied })
+    }
 }
 
 #[cfg(windows)]
@@ -652,7 +693,7 @@ unsafe extern "system" fn confirm_wnd_proc(
             let changed = {
                 let mut g = state_slot().lock();
                 if let Some(st) = g.as_mut() {
-                    let next = hit_test(x / st.scale, y / st.scale);
+                    let next = st.button_at(x, y);
                     if next != st.hover {
                         st.hover = next;
                         true
@@ -681,28 +722,22 @@ unsafe extern "system" fn confirm_wnd_proc(
             }
             LRESULT(1)
         }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            if let Some(st) = state_slot().lock().as_mut() {
+                st.pressed = st.button_at(x, y);
+            }
+            // The button may come up outside the card.
+            unsafe { SetCapture(hwnd); }
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            let picked = {
-                let mut g = state_slot().lock();
-                if let Some(st) = g.as_mut() {
-                    let btn = hit_test(x / st.scale, y / st.scale);
-                    let out = match btn {
-                        HitBtn::Allow => Some(ConfirmOutcome::Approved),
-                        HitBtn::Deny => Some(ConfirmOutcome::Denied),
-                        HitBtn::BypassAll => Some(ConfirmOutcome::BypassAll),
-                        HitBtn::None => None,
-                    };
-                    if out.is_some() {
-                        st.outcome = out;
-                    }
-                    out
-                } else {
-                    None
-                }
-            };
-            if picked.is_some() {
+            let _ = unsafe { ReleaseCapture() };
+            let picked = state_slot().lock().as_mut().is_some_and(|st| st.release(x, y));
+            if picked {
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -720,7 +755,7 @@ unsafe extern "system" fn confirm_wnd_proc(
             };
             if let Some(dec) = out {
                 if let Some(st) = state_slot().lock().as_mut() {
-                    st.outcome = Some(dec);
+                    st.decide(dec);
                 }
                 unsafe {
                     let _ = DestroyWindow(hwnd);
@@ -737,7 +772,10 @@ unsafe extern "system" fn confirm_wnd_proc(
             {
                 let mut g = state_slot().lock();
                 if let Some(st) = g.as_mut() {
-                    if esc_down || st.hub.as_ref().is_some_and(|h| h.is_cancelled()) {
+                    if st.outcome.is_some() {
+                        // From a phone.
+                        should_close = true;
+                    } else if esc_down || st.hub.as_ref().is_some_and(|h| h.is_cancelled()) {
                         st.outcome = Some(ConfirmOutcome::Denied);
                         should_close = true;
                     } else if let Some(ref v) = st.voice {
@@ -774,6 +812,7 @@ unsafe extern "system" fn confirm_wnd_proc(
 }
 
 /// A question on the screen that a phone may answer too.
+#[cfg(not(windows))]
 struct Pending {
     id: String,
     request: ConfirmRequest,
@@ -783,20 +822,33 @@ struct Pending {
     answer: Option<bool>,
 }
 
+#[cfg(not(windows))]
 static PENDING: parking_lot::Mutex<Vec<Pending>> = parking_lot::Mutex::new(Vec::new());
 
 /// The question the user is being asked right now, with its id.
 pub fn waiting() -> Option<(String, ConfirmRequest)> {
+    #[cfg(windows)]
+    return state_slot().lock().as_ref()?.waiting();
+    #[cfg(not(windows))]
     PENDING.lock().iter().find(|p| p.answer.is_none()).map(|p| (p.id.clone(), p.request.clone()))
 }
 
 /// How long the newest question has been on the screen.
-#[cfg(target_os = "macos")]
 pub fn open_for() -> Option<std::time::Duration> {
+    #[cfg(windows)]
+    return state_slot().lock().as_ref().map(|st| st.since.elapsed());
+    #[cfg(not(windows))]
     PENDING.lock().iter().map(|p| p.since.elapsed()).min()
 }
 
 /// Answers from a phone. `false` when the question is gone or was already answered.
+#[cfg(windows)]
+pub fn answer(id: &str, allow: bool) -> bool {
+    state_slot().lock().as_mut().is_some_and(|st| st.answer(id, allow))
+}
+
+/// Answers from a phone. `false` when the question is gone or was already answered.
+#[cfg(not(windows))]
 pub fn answer(id: &str, allow: bool) -> bool {
     let mut pending = PENDING.lock();
     let Some(asked) = pending.iter_mut().find(|p| p.id == id && p.answer.is_none()) else { return false };
@@ -914,6 +966,9 @@ pub fn request_human_confirmation_live_with_lang(
     hub: Option<SteeringHub>,
     lang: UiLanguage,
 ) -> ConfirmOutcome {
+    // The cards share one state, so an answer to one would close and allow the other too.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock();
     let mut started_mic_temporarily = false;
     let voice_listening = if let Some(ref v) = voice {
         v.set_confirm_intercept(true);
@@ -972,10 +1027,13 @@ pub fn request_human_confirmation_live_with_lang(
         let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as f32 / 96.0;
         let scale = dpi.clamp(1.0, 2.5);
         *state_slot().lock() = Some(ActiveConfirm {
+            id: buadive_core::Uuid::new_v4().to_string(),
+            since: std::time::Instant::now(),
             req: req.clone(),
             lang,
             scale,
             hover: HitBtn::None,
+            pressed: HitBtn::None,
             outcome: None,
             voice_listening,
             heard: String::new(),
@@ -1159,6 +1217,39 @@ mod tests {
             assert_eq!(buadive_cursor::confirm_dialog_hwnd(), 0x7777);
         }
         assert_eq!(buadive_cursor::confirm_dialog_hwnd(), 0);
+    }
+
+    #[test]
+    fn the_card_takes_one_answer_from_a_whole_click_or_a_phone() {
+        let card = || ActiveConfirm {
+            id: "q".into(), since: std::time::Instant::now(),
+            req: ConfirmRequest { action: "Send".into(), target: "Mail".into(), detail: String::new() },
+            lang: UiLanguage::English, scale: 1.5, hover: HitBtn::None, pressed: HitBtn::None, outcome: None,
+            voice_listening: false, heard: String::new(), answer: SpokenAnswer::default(), voice: None, hub: None,
+        };
+        let middle = |(x, y, w, h): (f32, f32, f32, f32)| ((x + w / 2.0) * 1.5, (y + h / 2.0) * 1.5);
+        let (bypass, deny, allow) = btn_rects();
+        let click = |card: &mut ActiveConfirm, from: (f32, f32), to: (f32, f32)| {
+            card.pressed = card.button_at(from.0, from.1);
+            card.release(to.0, to.1)
+        };
+        for (button, outcome) in [(bypass, ConfirmOutcome::BypassAll), (deny, ConfirmOutcome::Denied), (allow, ConfirmOutcome::Approved)] {
+            let mut card = card();
+            assert!(!card.release(middle(button).0, middle(button).1), "the button went down before the card opened");
+            assert!(!click(&mut card, (5.0, 5.0), middle(button)) && !click(&mut card, middle(button), (5.0, 5.0)));
+            assert_eq!(card.waiting(), Some(("q".into(), card.req.clone())));
+            assert!(click(&mut card, middle(button), middle(button)));
+            assert_eq!((card.outcome, card.waiting()), (Some(outcome), None));
+            assert!(!card.answer("q", true), "answered at the PC first");
+            assert_eq!(card.outcome, Some(outcome));
+        }
+        for (allow, outcome) in [(true, ConfirmOutcome::Approved), (false, ConfirmOutcome::Denied)] {
+            let mut card = card();
+            assert!(!card.answer("another question", allow) && card.outcome.is_none());
+            assert!(card.answer("q", allow) && !card.answer("q", !allow), "only once");
+            assert!(!click(&mut card, middle(bypass), middle(bypass)));
+            assert_eq!(card.outcome, Some(outcome));
+        }
     }
 
     #[cfg(target_os = "macos")]

@@ -5,7 +5,6 @@ use super::*;
 use buadive_core::PhoneMode;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use tokio::net::TcpStream;
@@ -19,7 +18,6 @@ const HOST: &str = "mac.example.ts.net:8443";
 #[derive(Clone, Default)]
 struct Fake {
     says: Arc<Mutex<String>>,
-    #[cfg(target_os = "macos")]
     mac: fast::FakeMac,
     ears: talk::FakeEars,
     offs: Arc<AtomicUsize>,
@@ -43,7 +41,6 @@ impl App for Fake {
         }
     }
 
-    #[cfg(target_os = "macos")]
     fn mac(&self) -> Arc<dyn control::Mac> {
         Arc::new(self.mac.clone())
     }
@@ -55,6 +52,39 @@ impl App for Fake {
     fn off(&self) {
         self.offs.fetch_add(1, Ordering::SeqCst);
     }
+}
+
+/// What the stand-in for Tailscale is called, and what it does. The files next to it are its memory:
+/// `slow` makes it hang once, and `broken` makes it fail to share anything.
+#[cfg(unix)]
+const TAILSCALE: (&str, &str) = ("tailscale", r#"#!/bin/sh
+[ "$TAILSCALE_BE_CLI" = true ] || exit 1
+cd "$(dirname "$0")"
+[ -f slow ] && rm slow && exec sleep 9
+case "$*" in
+'status --json') cat status;;
+'serve status --json') cat serve;;
+*' off') echo "$*" >> calls; echo '{}' > serve;;
+*) echo "$*" >> calls; [ -f broken ] && exit 1; cp served serve;;
+esac
+"#);
+#[cfg(windows)]
+const TAILSCALE: (&str, &str) = ("tailscale.cmd", r#"@echo off
+cd /d "%~dp0"
+if exist slow (del slow & ping -n 10 127.0.0.1 >nul)
+if "%~1"=="status" (type status & exit 0)
+if "%~2"=="status" (type serve & exit 0)
+if "%~3"=="off" (>>calls echo %~1 %~2 %~3& >serve echo {}& exit 0)
+>>calls echo %~1 %~2 %~3 %~4
+if exist broken exit 1
+copy /y served serve >nul
+"#);
+const CURL: &str = if cfg!(windows) { r"C:\Windows\System32\curl.exe" } else { "/usr/bin/curl" };
+
+/// On Windows the folder keeps other users out.
+fn assert_private(_file: &std::path::Path) {
+    #[cfg(unix)]
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(_file).unwrap().permissions()) & 0o777, 0o600);
 }
 
 struct Mac {
@@ -95,10 +125,10 @@ impl Mac {
         }).to_string()).unwrap();
         std::fs::write(dir.join("serve"), "{}").unwrap();
         std::fs::write(dir.join("served"), served(HOST, port).to_string()).unwrap();
-        let program = dir.join("tailscale");
-        std::fs::write(&program, "#!/bin/sh\n[ \"$TAILSCALE_BE_CLI\" = true ] || exit 1\ncd \"$(dirname \"$0\")\"\ncase \"$*\" in\n'status --json') cat status;;\n\
-            'serve status --json') cat serve;;\n*' off') echo \"$*\" >> calls; echo '{}' > serve;;\n*) echo \"$*\" >> calls; [ -f broken ] && exit 1; cp served serve;;\nesac\n").unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let program = dir.join(TAILSCALE.0);
+        std::fs::write(&program, TAILSCALE.1.replace('\n', if cfg!(windows) { "\r\n" } else { "\n" })).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let config = AppConfig { phone_page: true, phone_mode: mode, phone_wifi_network: Some("home".into()), ..Default::default() };
         let mut mac = Self {
             app: Fake::default(), access: Arc::new(Access::load(&dir)), config: Arc::new(RwLock::new(config)),
@@ -109,10 +139,15 @@ impl Mac {
     }
 
     fn start(&mut self, screen_sharing: SocketAddr) {
+        self.serve(Some(screen_sharing));
+    }
+
+    /// A PC has no Screen Sharing.
+    fn serve(&mut self, screen_sharing: Option<SocketAddr>) {
         self._task = JoinSet::new();
         let network = Arc::clone(&self.network);
         self._task.spawn(supervise(self.app.clone(), Arc::clone(&self.config), Arc::clone(&self.access), Machine {
-            dir: self.dir.clone(), tailscale: vec![self.dir.join("tailscale")], tailscale_port: self.port, wifi_port: self.wifi,
+            dir: self.dir.clone(), tailscale: vec![self.dir.join(TAILSCALE.0)], tailscale_port: self.port, wifi_port: self.wifi,
             screen_sharing, network: Arc::new(move || network.lock().clone()), published: Mutex::new(None),
         }));
     }
@@ -157,7 +192,7 @@ impl Mac {
     }
 
     fn calls(&self) -> String {
-        std::fs::read_to_string(self.dir.join("calls")).unwrap_or_default()
+        std::fs::read_to_string(self.dir.join("calls")).unwrap_or_default().replace("\r\n", "\n")
     }
 }
 
@@ -234,7 +269,7 @@ async fn a_phone_is_let_in_once_and_can_be_removed() {
     assert_eq!(mac.call("GET", "/api/state", &cookie[1..], b"").await.status, 401);
 
     let file = mac.dir.join("phones.json");
-    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_private(&file);
     assert!(!std::fs::read_to_string(&file).unwrap().contains(&cookie));
 
     mac.access = Arc::new(Access::load(&mac.dir));
@@ -361,6 +396,32 @@ async fn a_removed_phone_stays_out_when_the_disk_is_full() {
 }
 
 #[tokio::test]
+async fn a_removed_phone_stays_out_although_its_file_was_in_use() {
+    let mac = Mac::new(PhoneMode::Tailscale);
+    mac.pair("Stolen").await;
+    let known = || Access::load(&mac.dir).status().devices.len();
+    // A backup that reads the file. Elsewhere only the folder can keep a file from being deleted.
+    #[cfg(windows)]
+    let reader = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 1)
+        .open(mac.dir.join("phones.json")).unwrap();
+    #[cfg(unix)]
+    let folder = |mode| std::fs::set_permissions(&mac.dir, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+    #[cfg(unix)]
+    folder(0o500);
+    mac.access.remove(&mac.access.status().devices[0].id);
+    assert_eq!(known(), 1, "the file was in use");
+    #[cfg(windows)]
+    drop(reader);
+    #[cfg(unix)]
+    folder(0o700);
+    for _ in 0..50 {
+        if known() == 0 { return; }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the file still lets the phone in");
+}
+
+#[tokio::test]
 async fn codes_and_questions_run_out_while_the_mac_sleeps() {
     let mac = Mac::new(PhoneMode::Tailscale);
     let cookie = mac.pair("OnePlus").await;
@@ -406,10 +467,8 @@ async fn one_slow_answer_from_tailscale_disconnects_nobody() {
     let mut events = mac.socket("/api/events", &cookie).await;
     assert!(events.next().await.unwrap().unwrap().is_text());
     let asked = mac.ask(&mac.code().await, "Second").await.json();
-    let (program, slow) = (mac.dir.join("tailscale"), mac.dir.join("slow"));
-    let script = std::fs::read_to_string(&program).unwrap();
+    let slow = mac.dir.join("slow");
     std::fs::write(&slow, "").unwrap();
-    std::fs::write(&program, script.replace("case ", "[ -f slow ] && rm slow && exec sleep 9\ncase ")).unwrap();
     while slow.exists() {
         mac.access.status();
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -455,6 +514,7 @@ async fn only_the_owner_gets_in_and_only_the_page_can_send() {
         ("GET /api/events", format!("{host}{login}{socket}{}", origin(&format!("http://{HOST}"))), 403),
         ("GET /api/vnc", format!("{host}{login}{socket}{own}"), 101),
     ] {
+        if cfg!(windows) && path == "GET /api/vnc" { continue; }
         let raw = format!("{path} HTTP/1.1\r\n{headers}Cookie: dive={cookie}\r\n\r\n");
         assert_eq!(send(mac.connect().await, raw.as_bytes()).await.status, status, "{raw}");
     }
@@ -575,6 +635,7 @@ async fn events_follow_the_state_and_end_with_the_phone() {
     panic!("what phones still wanted is not dropped");
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn the_live_screen_says_when_screen_sharing_is_off() {
     let mut mac = Mac::new(PhoneMode::Tailscale);
@@ -587,6 +648,7 @@ async fn the_live_screen_says_when_screen_sharing_is_off() {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn the_live_screen_passes_through_unchanged() {
     let screen = TcpListener::bind(("127.0.0.1", port())).await.unwrap();
@@ -627,11 +689,14 @@ async fn wifi_uses_its_own_certificate_on_the_agreed_network_only() {
     let host = format!("127.0.0.1:{}", mac.wifi);
     let code = status.code.unwrap().url.strip_prefix(&format!("https://{host}/#pair=")).unwrap().to_owned();
     let pem = mac.dir.join("phone-certificates/127.0.0.1.pem");
-    assert_eq!(std::fs::metadata(&pem).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_private(&pem);
 
     let curl = |args: &[&str]| {
-        let mut command = tokio::process::Command::new("/usr/bin/curl");
-        command.args(["-sS", "-m", "10", "--cacert"]).arg(&pem).args(args);
+        let mut command = tokio::process::Command::new(CURL);
+        command.args(["-sS", "-m", "10"]);
+        // Windows' own check wants a certificate authority. Below, rustls checks the certificate on both.
+        if cfg!(windows) { command.arg("-k"); } else { command.arg("--cacert").arg(&pem); }
+        command.args(args);
         async move {
             let output = command.output().await.unwrap();
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -640,7 +705,7 @@ async fn wifi_uses_its_own_certificate_on_the_agreed_network_only() {
     };
     let url = |path: &str| format!("https://{host}{path}");
     assert!(curl(&[&url("/")]).await.contains("BUA Dive"));
-    assert_eq!(curl(&["-o", "/dev/null", "-w", "%{http_code}", &url("/api/state")]).await, "401");
+    assert_eq!(curl(&["-o", if cfg!(windows) { "NUL" } else { "/dev/null" }, "-w", "%{http_code}", &url("/api/state")]).await, "401");
     let body = json!({ "code": code, "name": "Pixel" }).to_string();
     let asked: Value = serde_json::from_str(&curl(&["-H", "X-Dive: 1", "-d", &body, &url("/api/pair")]).await).unwrap();
     let id = asked["id"].as_str().unwrap();
@@ -668,20 +733,22 @@ async fn wifi_uses_its_own_certificate_on_the_agreed_network_only() {
     assert!(events.next().await.unwrap().unwrap().is_text());
 
     let mut hold = Vec::new();
-    for _ in 0..40 { hold.push(TcpStream::connect(&host).await.unwrap()); }
+    for _ in 0..MAX_CONNECTIONS_EACH + 16 { hold.push(TcpStream::connect(&host).await.unwrap()); }
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut dropped = 0;
     for stream in &hold {
         let mut byte = [0];
         if matches!(timeout(Duration::from_millis(20), stream.readable()).await, Ok(Ok(()))) && stream.try_read(&mut byte).is_ok_and(|n| n == 0) { dropped += 1; }
     }
-    assert_eq!(dropped, 40 - (MAX_CONNECTIONS_EACH - 1), "the open events count too");
+    assert_eq!(dropped, 17, "the open events count too");
     drop(hold);
 
     *mac.network.lock() = Some(home("café"));
     mac.until(|s| s.problem == Some(Problem::OtherNetwork) && s.code.is_none()).await;
     let end = timeout(Duration::from_secs(2), events.next()).await.unwrap();
     assert!(!matches!(end, Some(Ok(Message::Text(_)))));
+    // Windows gives the port to Dive again only once every connection to it is closed.
+    drop(events);
     assert!(TcpStream::connect(&host).await.is_err());
     *mac.network.lock() = None;
     mac.until(|s| s.problem == Some(Problem::NoNetwork)).await;
@@ -696,6 +763,17 @@ async fn wifi_uses_its_own_certificate_on_the_agreed_network_only() {
     assert!(status.code.unwrap().url.starts_with(&format!("https://{HOST}/#pair=")));
     assert!(TcpStream::connect(&host).await.is_err(), "one mode at a time");
     assert_eq!(mac.call("GET", "/api/phone", &cookie, b"").await.json()["pin"], Value::Null);
+}
+
+/// One that is refused keeps the live screen from opening.
+#[test]
+fn a_phone_may_load_every_script_of_the_page_at_once() {
+    fn scripts(folder: &std::path::Path) -> usize {
+        std::fs::read_dir(folder).unwrap().map(|file| file.unwrap().path())
+            .map(|path| if path.is_dir() { scripts(&path) } else { path.extension().is_some_and(|e| e == "js").into() }).sum()
+    }
+    let all = scripts(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/phone/web"));
+    assert!((20..MAX_CONNECTIONS_EACH - 10).contains(&all), "{all}");
 }
 
 #[tokio::test]
@@ -726,6 +804,30 @@ async fn phones_never_reach_another_program_on_dives_port() {
     assert_eq!(mac.calls(), format!("{added}{removed}{removed}"));
     drop(taken);
     mac.code().await;
+}
+
+#[tokio::test]
+async fn uninstalling_takes_every_phones_access_and_only_dives_tailscale_entry() {
+    let mut mac = Mac::new(PhoneMode::Tailscale);
+    mac._task = JoinSet::new();
+    let machine = Machine {
+        dir: mac.dir.clone(), tailscale: ["tailscale", "tailscale.cmd"].map(|name| mac.dir.join(name)).to_vec(),
+        tailscale_port: mac.port, ..Machine::this()
+    };
+    let other = served(HOST, 3000).to_string();
+    std::fs::write(mac.dir.join("serve"), &other).unwrap();
+    std::fs::write(mac.dir.join("config.json"), "{}").unwrap();
+    std::fs::write(mac.dir.join("phones.json"), "{}").unwrap();
+    std::fs::create_dir_all(mac.dir.join("phone-certificates")).unwrap();
+    std::fs::write(mac.dir.join("phone-certificates/127.0.0.1.pem"), "key").unwrap();
+    forget_on(&machine).await;
+    assert!(!mac.dir.join("phones.json").exists() && !mac.dir.join("phone-certificates").exists());
+    assert!(mac.dir.join("config.json").exists(), "settings stay");
+    assert_eq!(mac.calls(), "", "another program's entry stays");
+
+    std::fs::write(mac.dir.join("serve"), served(HOST, mac.port).to_string()).unwrap();
+    forget_on(&machine).await;
+    assert_eq!(mac.calls(), "serve --https=8443 off\n");
 }
 
 #[tokio::test]
@@ -769,12 +871,13 @@ async fn tailscale_is_only_changed_when_dives_entry_is_missing() {
     std::fs::write(mac.dir.join("status"), json!({ "BackendState": "Stopped" }).to_string()).unwrap();
     restart(&mut mac);
     mac.until(|s| s.problem == Some(Problem::TailscaleOff)).await;
-    std::fs::remove_file(mac.dir.join("tailscale")).unwrap();
+    std::fs::remove_file(mac.dir.join(TAILSCALE.0)).unwrap();
     restart(&mut mac);
     mac.until(|s| s.problem == Some(Problem::NoTailscale)).await;
 }
 
 /// What Screen Sharing and a phone say while signing in. `answer` is the Mac's last word.
+#[cfg(target_os = "macos")]
 fn sign_in(version: &[u8], kinds: &[u8], kind: u8, answer: u32) -> Vec<(bool, Vec<u8>)> {
     const KEY: usize = 128;
     let (mac, phone) = (true, false);
@@ -881,6 +984,7 @@ async fn a_short_drop_still_counts_as_connected() {
     assert!(!access.stays_unlocked(), "gone for good");
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn signing_in_to_the_mac_once_allows_control() {
     let screen = TcpListener::bind(("127.0.0.1", port())).await.unwrap();
@@ -952,10 +1056,9 @@ async fn phones_from_before_stay_paired() {
     assert!(!access.may_control(&visitor));
 }
 
-#[cfg(target_os = "macos")]
 mod fast {
     use super::*;
-    use buadive_cursor::remote::{Act, Ask, Button, Camera, Desk, Display, Event, Picture, Point, Shot, Tell, View};
+    use buadive_cursor::remote::{Act, Ask, Button, Camera, Desk, Display, Event, Hands, Picture, Point, Shot, Tell, Unable, View};
     use std::sync::atomic::AtomicBool;
 
     /// Records what would happen to the Mac.
@@ -966,6 +1069,7 @@ mod fast {
         no_access: AtomicBool,
         asking: Mutex<Option<Duration>>,
         lock_when_typed: AtomicBool,
+        refused: AtomicBool,
         /// Events take as long as on a real Mac.
         slow: AtomicBool,
         displays: Mutex<Vec<Display>>,
@@ -996,12 +1100,19 @@ mod fast {
     impl Default for FakeMac {
         fn default() -> Self {
             Self(Arc::new(Facts {
-                locked: false.into(), abandoned: false.into(), no_recording: false.into(), no_access: false.into(), asking: Mutex::default(), lock_when_typed: false.into(), slow: false.into(),
+                locked: false.into(), abandoned: false.into(), no_recording: false.into(), no_access: false.into(), asking: Mutex::default(), lock_when_typed: false.into(), refused: false.into(), slow: false.into(),
                 displays: Mutex::new(vec![display(1, 0., 1000.), display(2, -500., 500.)]),
                 cursor: Mutex::new((10., 10.)), said: Mutex::default(), tell: Mutex::default(), running: 0.into(), starts: 0.into(),
                 broken: false.into(), fresh: false.into(), asks: Mutex::default(), size: 100.into(),
             }))
         }
+    }
+
+    /// What this system calls the key.
+    fn key_code(name: &str) -> u16 {
+        let desk = FakeMac::default();
+        Hands::new(Box::new(desk.clone())).key(name, true);
+        match desk.said()[..] { [Event::Key { code, .. }, ..] => code, _ => panic!("no {name}") }
     }
 
     fn on(what: &AtomicBool) -> bool { what.load(Ordering::SeqCst) }
@@ -1041,7 +1152,7 @@ mod fast {
         fn watch(&self, _: &View, _: u32, tell: Tell) -> Result<Box<dyn Camera>> {
             self.starts.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(50));
-            if on(&self.broken) { anyhow::bail!("broken"); }
+            if on(&self.broken) { return Err(anyhow::anyhow!("broken").context(Unable("Switch the display on."))); }
             self.running.fetch_add(1, Ordering::SeqCst);
             *self.tell.lock() = Some(Arc::clone(&tell));
             self.change();
@@ -1058,6 +1169,7 @@ mod fast {
         }
         fn cursor(&self) -> Option<Point> { Some(*self.cursor.lock()) }
         fn displays(&self) -> Vec<Display> { self.displays.lock().clone() }
+        fn refused(&self) -> bool { on(&self.refused) }
     }
 
     struct FakeCamera(FakeMac, Tell, u64);
@@ -1114,6 +1226,14 @@ mod fast {
             }
         }
 
+        /// The first picture of a new view. A sharper one of the old view may come before it.
+        async fn new_view(&mut self) -> (Value, bool, u32) {
+            loop {
+                let (said, key, n) = self.picture().await;
+                if let Some(view) = said.into_iter().find(|s| s["t"] == "video") { return (view, key, n); }
+            }
+        }
+
         async fn end(&mut self) -> u16 {
             loop {
                 if let Told::Closed(code) = self.hear(1500).await.expect("still open") { return code; }
@@ -1124,7 +1244,7 @@ mod fast {
     async fn ready(name: &str) -> (Mac, String) {
         let mac = Mac::new(PhoneMode::Tailscale);
         let cookie = mac.pair(name).await;
-        mac.access.let_control(&mac.access.visitor(Some(&format!("dive={cookie}"))).ok().unwrap());
+        mac.access.set_control(&mac.access.visitor(Some(&format!("dive={cookie}"))).ok().unwrap().id, true);
         (mac, cookie)
     }
 
@@ -1162,9 +1282,80 @@ mod fast {
             assert_eq!(line.end().await, code);
             assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
             fake.until("it all stopped", |f| f.running() == 0 && f.said.lock().len() == 2).await;
-            assert!(matches!(fake.said()[1], Event::Key { code: 55, down: false, .. }));
+            assert!(matches!(fake.said()[1], Event::Key { code: key, down: false, .. } if key == key_code("⌘")));
             set(what, false);
         }
+    }
+
+    /// The code and reason a phone hears right after opening `path`.
+    async fn closed(mac: &Mac, path: &str, cookie: &str) -> (u16, String) {
+        match timeout(Duration::from_secs(1), mac.socket(path, cookie).await.next()).await.unwrap().unwrap().unwrap() {
+            Message::Close(Some(why)) => (why.code.into(), why.reason.to_string()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mac_wants_a_sign_in_and_a_pc_its_switch() {
+        assert_eq!(Machine::this().screen_sharing.map(|a| a.to_string()), cfg!(target_os = "macos").then(|| "127.0.0.1:5900".into()));
+        let mac = Mac::new(PhoneMode::Tailscale);
+        let cookie = mac.pair("OnePlus").await;
+        let (code, reason) = closed(&mac, "/api/control", &cookie).await;
+        assert!(code == 4003 && reason.contains("hasn't signed in to the "), "{code} {reason}");
+
+        let mut mac = Mac::new(PhoneMode::Tailscale);
+        mac.serve(None);
+        let cookie = mac.pair("OnePlus").await;
+        let (code, reason) = closed(&mac, "/api/control", &cookie).await;
+        assert!(code == 4003 && reason.starts_with("Turn on Control for this phone in Dive on the "), "{code} {reason}");
+        assert_eq!(closed(&mac, "/api/vnc", &cookie).await.0, 4001);
+        assert_eq!(mac.app.mac.starts(), 0);
+    }
+
+    #[tokio::test]
+    async fn on_a_pc_only_its_user_gives_and_takes_control() {
+        let mut mac = Mac::new(PhoneMode::Tailscale);
+        mac.serve(None);
+        let sure = json!({ "code": mac.code().await, "name": "Sly", "control": true }).to_string();
+        let asked = mac.call("POST", "/api/pair", "", sure.as_bytes()).await.json()["id"].as_str().unwrap().to_owned();
+        mac.access.answer(&asked, true);
+        let sly = mac.call("GET", &format!("/api/pair/{asked}"), "", b"").await.cookie();
+        let other = mac.pair("Other").await;
+        let id = mac.access.status().devices[0].id.clone();
+        let body = json!({ "id": id, "control": true, "on": true }).to_string();
+        for path in ["/api/control", "/api/phone", "/api/state", "/api/approval", "/api/handoff", "/api/app", "/api/vnc", "/api/events"] {
+            for method in ["POST", "PUT", "PATCH"] { mac.call(method, path, &sly, body.as_bytes()).await; }
+        }
+        closed(&mac, "/api/vnc", &sly).await;
+        let allowed = async |mac: &Mac, cookie: &str| mac.call("GET", "/api/state", cookie, b"").await.json()["control"] == true;
+        assert!(!allowed(&mac, &sly).await && mac.access.status().devices.iter().all(|d| !d.control));
+
+        mac.access.set_control(&id, true);
+        assert!(allowed(&mac, &sly).await && !allowed(&mac, &other).await);
+        assert_eq!(mac.access.status().devices.iter().map(|d| d.control).collect::<Vec<_>>(), [true, false]);
+        assert!(Access::load(&mac.dir).status().devices[0].control, "after a restart");
+        assert_eq!(closed(&mac, "/api/control", &other).await.0, 4003);
+
+        let others = mac.access.status().devices[1].id.clone();
+        mac.access.set_control(&others, true);
+        let mut stays = showing(&mac, &other).await;
+        let mut phone = holding(&mac, &sly).await;
+        let at = Instant::now();
+        mac.access.set_control(&id, false);
+        released(&mac.app.mac).await;
+        assert!(at.elapsed() < Duration::from_millis(200), "{:?}", at.elapsed());
+        assert_eq!(phone.end().await, 4003);
+        mac.app.mac.until("one is left", |f| f.running() == 1).await;
+        stays.say(json!({ "t": "key frame" })).await;
+        assert!(stays.picture().await.1, "the other phone goes on");
+        assert!(!allowed(&mac, &sly).await && !Access::load(&mac.dir).status().devices[0].control);
+        assert_eq!(closed(&mac, "/api/control", &sly).await.0, 4003);
+
+        // The file that still allows it must not come back.
+        std::fs::create_dir_all(mac.dir.join("phones.part/in the way")).unwrap();
+        mac.access.set_control(&others, false);
+        assert_eq!(stays.end().await, 4003);
+        assert!(Access::load(&mac.dir).status().devices.is_empty());
     }
 
     #[tokio::test]
@@ -1198,12 +1389,12 @@ mod fast {
         let (_, key, _) = phone.picture().await;
         assert!(key, "although the others were never answered");
         phone.say(json!({ "t": "show", "monitor": "all", "max": 1500 })).await;
-        let (said, key, n) = phone.picture().await;
-        assert_eq!((&said[0]["monitor"], &said[0]["w"], &said[0]["x"], &said[0]["pw"], key), (&json!("all"), &json!(1500), &json!(0.), &json!(1500.), true));
+        let (view, key, n) = phone.new_view().await;
+        assert_eq!((&view["monitor"], &view["w"], &view["x"], &view["pw"], key), (&json!("all"), &json!(1500), &json!(0.), &json!(1500.), true));
         phone.say(json!({ "t": "ack", "n": n })).await;
         fake.displays.lock().pop();
-        let (said, key, _) = phone.picture().await;
-        assert_eq!((&said.last().unwrap()["pw"], key), (&json!(1000.), true), "a display was taken away");
+        let (view, key, _) = phone.new_view().await;
+        assert_eq!((&view["pw"], key), (&json!(1000.), true), "a display was taken away");
         assert_eq!(fake.running(), 1);
     }
 
@@ -1219,7 +1410,9 @@ mod fast {
             if n > 3 { last = n - 3; phone.say(json!({ "t": "ack", "n": last })).await; }
             if last < 1 { n = phone.picture().await.2; }
         }
-        assert!(n == 4 && at.elapsed() < Duration::from_millis(130), "{n} after {:?}", at.elapsed());
+        // Windows' timers go in steps of 16 ms.
+        let quick = Duration::from_millis(if cfg!(windows) { 400 } else { 130 });
+        assert!(n == 4 && at.elapsed() < quick, "{n} after {:?}", at.elapsed());
         assert!(mac.app.mac.asks.lock().iter().skip(1).all(|a| a.again && !a.key));
     }
 
@@ -1314,13 +1507,30 @@ mod fast {
         let kinds: Vec<_> = said.iter().map(|e| match e {
             Event::Mouse { act, button, at, clicks, .. } => format!("{act:?} {button:?} {at:?} {clicks}"),
             Event::Scroll { dx, dy, .. } => format!("scroll {dx} {dy}"),
-            Event::Key { code, down, .. } => format!("key {code} {down}"),
+            Event::Key { code, down, .. } => format!("key {} {down}", ["⇧", "Space"].into_iter().find(|name| key_code(name) == *code).unwrap_or("?")),
             Event::Text(text) => text.clone(),
         }).collect();
         assert_eq!(kinds, [
-            "key 56 true", "Move None (100.0, 20.0) 0", "Down Some(Left) (100.0, 20.0) 2", "Move Some(Left) (110.5, 20.0) 0",
-            "Up Some(Left) (110.5, 20.0) 2", "scroll 1 -20", "key 56 false", "key 49 true", "key 49 false", "hé 🙂",
+            "key ⇧ true", "Move None (100.0, 20.0) 0", "Down Some(Left) (100.0, 20.0) 2", "Move Some(Left) (110.5, 20.0) 0",
+            "Up Some(Left) (110.5, 20.0) 2", "scroll 1 -20", "key ⇧ false", "key Space true", "key Space false", "hé 🙂",
         ].iter().map(ToString::to_string).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn the_phone_hears_once_when_the_program_in_front_gets_nothing() {
+        let (mac, cookie) = ready("OnePlus").await;
+        let mut phone = showing(&mac, &cookie).await;
+        for _ in 0..2 {
+            set(&mac.app.mac.refused, true);
+            let mut told = 0;
+            let end = Instant::now() + Duration::from_millis(1300);
+            while Instant::now() < end {
+                if let Some(Told::Say(what)) = phone.hear(100).await && what == json!({ "t": "refused" }) { told += 1; }
+            }
+            assert_eq!(told, 1);
+            set(&mac.app.mac.refused, false);
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
     }
 
     /// The mouse button and a key are down.
@@ -1337,7 +1547,7 @@ mod fast {
         fake.until("everything was let go", |f| f.said.lock().len() == 2).await;
         let said = fake.said();
         assert!(matches!(said[0], Event::Mouse { act: Act::Up, button: Some(Button::Right), .. }), "{said:?}");
-        assert!(matches!(said[1], Event::Key { code: 0, down: false, .. }), "{said:?}");
+        assert!(matches!(said[1], Event::Key { code: key, down: false, .. } if key == key_code("a")), "{said:?}");
     }
 
     #[tokio::test]
@@ -1399,7 +1609,7 @@ mod fast {
             let flood = tokio::spawn(async move {
                 while to_mac.feed(Message::text(r#"{"t":"key","k":"a","down":true}"#)).await.is_ok() {}
             });
-            fake.until("it is busy", |f| f.said.lock().len() > 1000).await;
+            fake.until("it is busy", |f| f.said.lock().len() > 300).await;
             if stop { fake.shot(Shot::Stopped { by_user: true }); } else { set(&fake.locked, true); }
             let end = timeout(Duration::from_secs(2), async {
                 loop { if let Message::Close(why) = from_mac.next().await.unwrap().unwrap() { break why.unwrap().code; } }
@@ -1491,7 +1701,7 @@ mod fast {
     async fn a_new_session_replaces_the_old_one_of_that_phone_only() {
         let (mac, first) = ready("First").await;
         let second = mac.pair("Second").await;
-        mac.access.let_control(&mac.access.visitor(Some(&format!("dive={second}"))).ok().unwrap());
+        mac.access.set_control(&mac.access.visitor(Some(&format!("dive={second}"))).ok().unwrap().id, true);
         let mut other = showing(&mac, &second).await;
         let mut old = holding(&mac, &first).await;
         let mut new = showing(&mac, &first).await;
@@ -1533,10 +1743,10 @@ mod fast {
         let before = fake.starts();
         let mut phone = line(&mac, &cookie).await;
         phone.say(json!({ "t": "show", "monitor": 1 })).await;
-        let code = loop {
-            if let Some(Told::Closed(code)) = phone.hear(6000).await { break code; }
+        let end = loop {
+            if let Message::Close(why) = timeout(Duration::from_secs(6), phone.0.next()).await.unwrap().unwrap().unwrap() { break why.unwrap(); }
         };
-        assert_eq!((code, fake.starts() - before), (1011, 5));
+        assert_eq!((end.code.into(), end.reason.as_str(), fake.starts() - before), (1011, "Switch the display on.", 5));
     }
 }
 

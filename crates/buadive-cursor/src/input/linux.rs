@@ -14,6 +14,9 @@ fn require_access() -> Result<()> {
     ensure!(confirm_dialog_hwnd() == 0, "Confirmation pending");
     Ok(())
 }
+/// Only a phone's keyboard asks for it, and that isn't there on Linux yet.
+pub(crate) fn key_code(_: &str) -> Option<u16> { None }
+
 fn parse_keys(combo: &str) -> Result<Vec<u16>> {
     DESKTOP.call(json!(["keys", split_combo(combo)?]))
 }

@@ -1,4 +1,6 @@
 // The Mac's screen as video, and the line that carries input to it: /api/control in docs/phone.md.
+import { windows } from './system.js';
+
 const HEAD = 13;
 /// Tried in turn. Some phones refuse the first although they can decode.
 const DECODERS = [{ hardwareAcceleration: 'prefer-hardware' }, {}];
@@ -10,9 +12,10 @@ export const plays = () => 'VideoDecoder' in window;
 
 export class Fast {
   /// `on` has `video(v)` when the Mac describes its picture, `shown(v)` after each one drawn,
-  /// `cursor(at)`, `opened()` on each new line, `waiting()` when the line broke and is being made
-  /// again, and `closed(code)` when it will not be: a code from the contract, or "unable" when this
-  /// phone can't play the video, with what it said.
+  /// `cursor(at)`, `refused()` when the program in front gets nothing from this phone, `opened()` on
+  /// each new line, `waiting()` when the line broke and is being made again, and `closed(code)` when
+  /// it will not be: a code from the contract, or "unable" when this phone can't play the video, with
+  /// what was said about it.
   constructor(on) {
     this.on = on;
     this.canvas = document.createElement('canvas');
@@ -44,17 +47,19 @@ export class Fast {
       if (typeof e.data !== 'string') return this.take(e.data);
       const told = JSON.parse(e.data);
       if (told.t === 'cursor') this.on.cursor(told);
+      if (told.t === 'refused') this.on.refused();
       if (told.t !== 'video') return;
       this.video = told;
       this.on.video(told);
       this.prepare();
     };
-    ws.onclose = e => { if (ws === this.ws) this.lost(e.code); };
+    ws.onclose = e => { if (ws === this.ws) this.lost(e.code, e.reason); };
   }
 
-  lost(code) {
+  lost(code, said) {
     this.hangUp();
-    if (code >= 4002 && code <= 4006) { this.close(); return this.on.closed(code); }
+    // A PC that can't record its screen has nothing else to offer, so the user has to hear why.
+    if (code >= 4002 && code <= 4006 || windows && code === 1011) { this.close(); return this.on.closed(code, said); }
     if (this.resting) return;
     this.again = setTimeout(() => this.open(), Math.min(SLOWEST, 250 * 2 ** this.tries++) * (.75 + Math.random() / 2));
     this.on.waiting();

@@ -4,6 +4,7 @@ import { Recorder, Outbox, LIMIT } from '/assets/recorder.js';
 import { Live, QUIET } from '/assets/talk.js';
 import { speak, hush, unlock } from '/assets/speech.js';
 import { Zoom } from '/assets/zoom.js';
+import { device, windows, runsOn } from '/assets/system.js';
 
 const app = document.getElementById('app'), $ = q => app.querySelector(q), still = matchMedia('(prefers-reduced-motion:reduce)');
 /** How far the finger goes up to lock, and left to cancel. */
@@ -66,20 +67,20 @@ const txt = () => `<form class="txt" data-form="text"><input name="text" autocom
 
 const again = native ? btn('scan', 'wb', 'Scan the code') : '';
 const readd = 'Open Dive in Safari, connect it there, then add it to your home screen again.';
-const where = 'in Dive on your Mac, under Settings, Phone.';
+const where = () => `in Dive on your ${device}, under Settings, Phone.`;
 const screens = {
   loading: () => `<div class="head">${mark_}<h1 class="app-t">BUA Dive</h1><span class="st" role="status">Connecting</span></div><div class="${prefs.hide ? 'putaway' : 'pic'} sk"></div><div class="log" style="gap:10px"><div class="sk" style="height:16px;width:42%"></div><div class="sk" style="height:26px;width:70%"></div></div>${dock()}`,
-  scan: () => hero(native || !installed() ? 'Point your camera at the code on your Mac' : 'Connect this phone', native ? `The code is ${where}` : ios && installed() ? readd : "Use the phone's normal camera. The code opens Dive.", again, I.phone),
-  pairing: () => hero('Connecting', 'Asking your Mac to let this phone in.', '<p role="status" class="vh">Connecting</p>'),
-  pair: () => hero('Click Allow on your Mac', 'Your Mac should show the same number.', `<div class="num">${esc(s.pair.number)}</div><p role="status">Waiting for your Mac</p>`),
-  denied: () => hero('Your Mac said no', `Someone clicked Don't allow. To try again, scan the new code ${where}`, again),
-  expired: () => hero('This code has expired', ios && installed() ? readd : `Each code works once, for five minutes. Scan the new one ${where}`, again),
-  removed: () => hero('This phone was removed', ios && installed() ? `Someone removed it in Dive on your Mac. ${readd}` : `Someone removed it in Dive on your Mac. To connect again, scan the code under Settings, Phone.`, again),
+  scan: () => hero(native || !installed() ? `Point your camera at the code on your ${device}` : 'Connect this phone', native ? `The code is ${where()}` : ios && installed() ? readd : "Use the phone's normal camera. The code opens Dive.", again, I.phone),
+  pairing: () => hero('Connecting', `Asking your ${device} to let this phone in.`, '<p role="status" class="vh">Connecting</p>'),
+  pair: () => hero(`Click Allow on your ${device}`, `Your ${device} should show the same number.`, `<div class="num">${esc(s.pair.number)}</div><p role="status">Waiting for your ${device}</p>`),
+  denied: () => hero(`Your ${device} said no`, `Someone clicked Don't allow. To try again, scan the new code ${where()}`, again),
+  expired: () => hero('This code has expired', ios && installed() ? readd : `Each code works once, for five minutes. Scan the new one ${where()}`, again),
+  removed: () => hero('This phone was removed', ios && installed() ? `Someone removed it in Dive on your ${device}. ${readd}` : `Someone removed it in Dive on your ${device}. To connect again, scan the code under Settings, Phone.`, again),
   nopair: () => hero("Couldn't connect", esc(s.pair.error), btn('pair', 'wb', 'Try again')),
   install: () => ios ? `<div class="guide"><h2 tabindex="-1">Connected. Now add Dive to your home screen</h2><p>iPhone needs you to do this part.</p>${steps(['Tap <b>Share</b> in Safari', 'Choose <b>Add to Home Screen</b>', 'Tap <b>Add</b>, then open Dive from there within ten minutes'])}${btn('skip', 'gb', 'Not now')}</div>`
     : s.state?.android_app === false ? hero('Install Dive', 'It opens full screen from your home screen.', btn('webapp', 'wb go', 'Install') + btn('skip', 'quiet', 'Not now'))
       : hero('Install Dive', 'Get notified when Dive finishes or needs your approval.', `<a class="btn wb go" href="/app.apk" download="BUA-Dive.apk" data-act="apk">Install</a>${btn('skip', 'quiet', 'Continue in the browser')}`),
-  apk: () => `${prefs.setup ? head('') : ''}<div class="guide"><h2 tabindex="-1">Downloading Dive</h2><p>It comes from your Mac, not the Play Store, so Android asks you to confirm.</p>${steps(['Open the download when it finishes', 'If asked, allow installs from your browser', 'Tap <b>Install</b>, then come back here'])}<p>Dive opens already connected. You don't need to scan again.</p><div class="two" style="margin-top:20px">${btn('handoff', 'wb', 'Open Dive')}<a class="btn gb" href="/app.apk" download="BUA-Dive.apk">Download again</a></div><p class="note" role="status">${slot('apk')}</p></div>`,
+  apk: () => `${prefs.setup ? head('') : ''}<div class="guide"><h2 tabindex="-1">Downloading Dive</h2><p>It comes from your ${device}, not the Play Store, so Android asks you to confirm.</p>${steps(['Open the download when it finishes', 'If asked, allow installs from your browser', 'Tap <b>Install</b>, then come back here'])}<p>Dive opens already connected. You don't need to scan again.</p><div class="two" style="margin-top:20px">${btn('handoff', 'wb', 'Open Dive')}<a class="btn gb" href="/app.apk" download="BUA-Dive.apk">Download again</a></div><p class="note" role="status">${slot('apk')}</p></div>`,
   webapp: () => `<div class="guide"><h2 tabindex="-1">Add Dive to your home screen</h2><p>Your browser needs you to do this part.</p>${steps(["Open the browser's <b>⋮</b> menu", 'Tap <b>Add to Home screen</b>', 'Tap <b>Install</b> or <b>Add</b>'])}${btn('skip', 'gb', 'Done')}</div>`,
   perms: () => slot('perms'),
   main: () => slot('head') + slot('pic') + slot('ask') + slot('log') + slot('txt') + dock(),
@@ -144,12 +145,12 @@ function cards() {
 }
 /** What is being said right now. */
 const said = () => s.rec === 'live' ? `<p class="said${talking.words ? '' : ' idle'}">${esc(talking.words || 'Listening')}</p>` : '';
-const reach = () => prefs.mode === 'wifi' ? 'Check that this phone is on the same Wi-Fi as your Mac. Your Mac may also be asleep.' : 'Check that this phone is online and Tailscale is connected. Your Mac may also be asleep.';
+const reach = () => prefs.mode === 'wifi' ? `Check that this phone is on the same Wi-Fi as your ${device}. Your ${device} may also be asleep.` : `Check that this phone is online and Tailscale is connected. Your ${device} may also be asleep.`;
 
 /** The Android app: where to get it in a browser, and in the app itself only when the Mac has a newer one. */
 function appCard() {
   const { android_app, android_version: apk } = s.state ?? {}, card = (title, build, text, buttons) => `<section class="appcard" aria-label="${title}"><div class="who">${ARROW}<div><h2>${title}</h2>${build ? `<small>${build}</small>` : ''}</div></div><p>${text}</p>${buttons}</section>`;
-  if (native) { const have = native.build?.() ?? 0; return apk && have < apk.build ? card('Update Dive for Android', have ? `You have build ${have}` : `You have version ${esc(native.version())}`, `Your Mac has a newer one: version ${esc(apk.version)}, build ${apk.build}.`, btn('update', 'wb', 'Update')) : ''; }
+  if (native) { const have = native.build?.() ?? 0; return apk && have < apk.build ? card('Update Dive for Android', have ? `You have build ${have}` : `You have version ${esc(native.version())}`, `Your ${device} has a newer one: version ${esc(apk.version)}, build ${apk.build}.`, btn('update', 'wb', 'Update')) : ''; }
   return android && android_app ? card('Dive for Android', apk && `Version ${esc(apk.version)}, build ${apk.build}`, 'Get notified when Dive finishes or needs your approval.', `<a class="btn wb" href="/app.apk" download="BUA-Dive.apk" data-act="apk">Install the app</a>${btn('openapp', 'quiet', 'Already installed? Open it')}`) : '';
 }
 /** Which Dive this is, on the Mac and as the Android app, and whether the Mac has a newer app. */
@@ -157,8 +158,8 @@ function versions() {
   const { app: mac, android_version: apk } = s.state ?? {}, line = (name, about, v) => `<div class="li ver"><span>${name}${about ? `<small>${about}</small>` : ''}</span><span class="val">${v}</span></div>`;
   const of = v => `${esc(v.version)}<small>Build ${v.build || 'unknown'}</small>`; let mine = '';
   if (native) { const build = native.build?.() ?? 0; mine = line('Android app', !apk ? '' : build >= apk.build ? 'Up to date' : 'Not the newest', of({ version: native.version(), build })); }
-  else if (android && apk) mine = line('Android app', 'Not in use here. This is the one your Mac offers', of(apk));
-  return (mac ? line('BUA Dive on your Mac', native ? '' : 'This page comes from there', of(mac)) : '') + mine;
+  else if (android && apk) mine = line('Android app', `Not in use here. This is the one your ${device} offers`, of(apk));
+  return (mac ? line(`BUA Dive on your ${device}`, native ? '' : 'This page comes from there', of(mac)) : '') + mine;
 }
 
 const views = {
@@ -166,16 +167,16 @@ const views = {
     const list = thread().turns; if (s.edit && !list.some(t => t.id === s.edit)) s.edit = false;
     const old = $('.log'), before = parts.log?.html, short = e => e ? e.scrollHeight - e.scrollTop - e.clientHeight : 0, gap = short(old), low = s.rec === 'live' && short($('.scr')) < 40;
     part('head', homeHead());
-    const locked = s.state?.locked;
+    const locked = s.state?.locked, pcLocked = locked && windows;
     if (!zoomable()) zoom.reset();
-    const control = locked ? I.lock + 'Unlock' : I.open + 'Control', named = `aria-label="${locked ? 'Unlock' : 'Control'} your Mac"`, corner = (act, name, inner, cls = '') => `<button type="button" class="ctl ${cls}" data-act="${act}" ${name}><span>${inner}</span></button>`;
-    const pic = part('pic', s.off ? `<div class="${prefs.hide ? 'putaway' : 'pic'} nopic"><b>Can't reach your Mac</b><span class="why">${esc(s.why ?? reach())}</span></div>`
-      : prefs.hide ? `<div class="putaway">${btn('unhide', 'unhide', I.show + 'Show screen')}<button type="button" data-act="live" ${named}>${control}</button></div>`
-      : `<div class="pic${s.shot ? zoom.on ? ' zoomed' : '' : ' nopic'}"${s.shot ? ` style="--r:${s.ratio}"` : ''}>${s.shot ? `<img class="shot" alt="" style="${zoom.style}" src="${s.shot}">` : `<span class="why">${esc(s.shotWhy ?? (locked ? 'Your Mac is locked.' : 'Loading the picture'))}</span>`}${corner('hide', 'aria-label="Hide the screen"', I.hide + 'Hide', 'hide')}${corner('fit', 'aria-label="Show the whole picture"', I.fit + 'Fit', 'full')}${corner('live', named, control)}</div>`);
+    const control = locked ? I.lock + 'Unlock' : I.open + 'Control', named = `aria-label="${locked ? 'Unlock' : 'Control'} your ${device}"`, corner = (act, name, inner, cls = '') => `<button type="button" class="ctl ${cls}" data-act="${act}" ${name}><span>${inner}</span></button>`;
+    const pic = part('pic', s.off ? `<div class="${prefs.hide ? 'putaway' : 'pic'} nopic"><b>Can't reach your ${device}</b><span class="why">${esc(s.why ?? reach())}</span></div>`
+      : prefs.hide ? `<div class="putaway">${btn('unhide', 'unhide', I.show + 'Show screen')}${pcLocked ? '' : `<button type="button" data-act="live" ${named}>${control}</button>`}</div>`
+      : `<div class="pic${s.shot ? zoom.on ? ' zoomed' : '' : ' nopic'}"${s.shot ? ` style="--r:${s.ratio}"` : ''}>${s.shot ? `<img class="shot" alt="" style="${zoom.style}" src="${s.shot}">` : `<span class="why">${pcLocked ? 'Your PC is locked. Unlock it there, or answer Windows if it asks for permission.' : esc(s.shotWhy ?? (locked ? `Your ${device} is locked.` : 'Loading the picture'))}</span>`}${corner('hide', 'aria-label="Hide the screen"', I.hide + 'Hide', 'hide')}${corner('fit', 'aria-label="Show the whole picture"', I.fit + 'Fit', 'full')}${pcLocked ? '' : corner('live', named, control)}</div>`);
     // With large text one finger scrolls the page here, and without this it would take two fingers for that as well.
     pic.ontouchstart = pic.ontouchmove = e => { if (e.touches.length > 1 && e.cancelable) e.preventDefault(); };
     const a = s.state?.approval;
-    part('ask', a && !s.off ? `<div class="ask" role="alert" data-i="${esc(a.id)}"><b>Dive needs your approval</b><span tabindex="0">${esc([a.action, a.target].filter(Boolean).join(': ') + (a.detail ? '\n' + a.detail : ''))}</span><div class="two">${btn('allow', 'wb', 'Allow', a.id)}${btn('deny', 'gb', 'Deny', a.id)}</div>${btn('live', 'see', 'See it on your Mac')}</div>` : '');
+    part('ask', a && !s.off ? `<div class="ask" role="alert" data-i="${esc(a.id)}"><b>Dive needs your approval</b><span tabindex="0">${esc([a.action, a.target].filter(Boolean).join(': ') + (a.detail ? '\n' + a.detail : ''))}</span><div class="two">${btn('allow', 'wb', 'Allow', a.id)}${btn('deny', 'gb', 'Deny', a.id)}</div>${btn('live', 'see', `See it on your ${device}`)}</div>` : '');
     const asks = s.ask !== (s.ask = a?.id) && a, what = [s.mine, groups().length, s.edit, a?.id, s.rec && s.rec !== 'hold'].join(), after = lineHtml() + cards() + said();
     for (const x of troubles()) if (!s.seen.has(x.id)) s.seen.set(x.id, Date.now());
     const log = part('log', `<div class="log">${list.length || after ? turnsHtml(list, true) + after : '<div class="turn end"><p>What should Dive do?</p></div>'}</div>`);
@@ -193,7 +194,7 @@ const views = {
   },
   recent() {
     const t = s.threads;
-    part('list', s.listError ? problem(s.listError, 'recent') : !t ? skeleton() : `<div class="list">${t.map(x => row(x.open ? 'open' : 'thread', `<b>${esc(x.title)}</b>`, `${many(x.count, 'command')}, ${x.running ? 'working now' : x.open ? 'open now' : ago(x.at)}`, x.id)).join('')}<p class="note">Includes what you said at the Mac. The list empties when Dive restarts.</p></div>`);
+    part('list', s.listError ? problem(s.listError, 'recent') : !t ? skeleton() : `<div class="list">${t.map(x => row(x.open ? 'open' : 'thread', `<b>${esc(x.title)}</b>`, `${many(x.count, 'command')}, ${x.running ? 'working now' : x.open ? 'open now' : ago(x.at)}`, x.id)).join('')}<p class="note">Includes what you said at the ${device}. The list empties when Dive restarts.</p></div>`);
   },
   thread() { part('list', s.listError ? problem(s.listError, 'thread') : !s.past ? skeleton() : `<div class="log">${turnsHtml(s.past.turns, false)}</div>`); },
   saved() {
@@ -205,34 +206,35 @@ const views = {
   },
   settings() {
     const alerts = native && notifying();
-    part('list', `<div class="list">${appCard()}${toggle('text', 'Text box', 'Type commands as well as speaking', prefs.text)}${toggle('aloud', 'Read answers aloud', 'On this phone, never on your Mac', prefs.aloud)}${toggle('awake', 'Keep screen on while Dive works', 'So you see when it finishes', prefs.awake)}${ios || android ? toggle('land', 'Control in landscape', 'Turn the phone sideways for a bigger screen', prefs.land) : ''}${s.state?.control && 'VideoDecoder' in window ? '' : toggle('swap', 'Swap ⌘ and ⌥', 'If they are the wrong way round on the live screen', prefs.swap)}${row('model', 'Speech model', esc(s.state?.speech?.label ?? 'Not connected'))}${native ? row('notif', 'Notifications', native.notifications() !== 'on' ? 'Blocked by Android' : alerts.approvals && alerts.finished ? 'Approvals and finished tasks' : alerts.approvals ? 'Approvals only' : alerts.finished ? 'Finished tasks only' : 'Off') : ''}${!native && !installed() && (ios || android) ? row(ios ? 'install' : 'webapp', 'Add to home screen', 'Opens Dive full screen, like an app') : ''}
+    part('list', `<div class="list">${appCard()}${toggle('text', 'Text box', 'Type commands as well as speaking', prefs.text)}${toggle('aloud', 'Read answers aloud', `On this phone, never on your ${device}`, prefs.aloud)}${toggle('awake', 'Keep screen on while Dive works', 'So you see when it finishes', prefs.awake)}${ios || android ? toggle('land', 'Control in landscape', 'Turn the phone sideways for a bigger screen', prefs.land) : ''}${windows || s.state?.control && 'VideoDecoder' in window ? '' : toggle('swap', 'Swap ⌘ and ⌥', 'If they are the wrong way round on the live screen', prefs.swap)}${row('model', 'Speech model', esc(s.state?.speech?.label ?? 'Not connected'))}${native ? row('notif', 'Notifications', native.notifications() !== 'on' ? 'Blocked by Android' : alerts.approvals && alerts.finished ? 'Approvals and finished tasks' : alerts.approvals ? 'Approvals only' : alerts.finished ? 'Finished tasks only' : 'Off') : ''}${!native && !installed() && (ios || android) ? row(ios ? 'install' : 'webapp', 'Add to home screen', 'Opens Dive full screen, like an app') : ''}
       <h2 class="grp">Version</h2>${versions()}
-      <h2 class="grp">Connected to</h2><div class="li"><span>${esc(s.phone?.mac || 'Your Mac')}<small>${prefs.mode === 'wifi' ? 'On this Wi-Fi only' : 'Over Tailscale, from any network'}</small></span></div><button type="button" class="li" data-act="bye"><span class="danger">Disconnect this phone</span></button></div>`);
+      <h2 class="grp">Connected to</h2><div class="li"><span>${esc(s.phone?.mac || `Your ${device}`)}<small>${prefs.mode === 'wifi' ? 'On this Wi-Fi only' : 'Over Tailscale, from any network'}</small></span></div><button type="button" class="li" data-act="bye"><span class="danger">Disconnect this phone</span></button></div>`);
   },
   model() {
     const sp = s.state?.speech;
     part('list', s.listError ? problem(s.listError, 'model') : !s.models ? skeleton() : `<div class="list" role="radiogroup" aria-label="Speech model">${s.models.map(m => sp?.download?.id === m.id
-      ? `<div class="li"><span>${esc(m.label)}<small>Downloading to your Mac, ${Math.round(sp.download.percent)}%</small><div class="bar3" role="progressbar" aria-label="Download" aria-valuenow="${Math.round(sp.download.percent)}"><i style="width:${+sp.download.percent}%"></i></div></span>${btn('stopmodel', 'gb', 'Cancel')}</div>`
-      : `<button type="button" class="li" role="radio" aria-checked="${m.active}" data-act="pick" data-i="${esc(m.id)}"><span>${esc(m.label)}<small>${sp?.error?.id === m.id ? `${esc(sp.error.message || 'Download failed.')} Tap to try again.` : esc(m.about) + (m.installed ? '' : ` Downloads ${m.mb} MB first.`)}</small></span><i class="rad"></i></button>`).join('')}<p class="note">This also changes the model Dive uses at the Mac.${sp?.claude ? ' Claude Code dictation only hears the Mac, so your phone uses the model marked here.' : ''}</p></div>`);
+      ? `<div class="li"><span>${esc(m.label)}<small>Downloading to your ${device}, ${Math.round(sp.download.percent)}%</small><div class="bar3" role="progressbar" aria-label="Download" aria-valuenow="${Math.round(sp.download.percent)}"><i style="width:${+sp.download.percent}%"></i></div></span>${btn('stopmodel', 'gb', 'Cancel')}</div>`
+      : `<button type="button" class="li" role="radio" aria-checked="${m.active}" data-act="pick" data-i="${esc(m.id)}"><span>${esc(m.label)}<small>${sp?.error?.id === m.id ? `${esc(sp.error.message || 'Download failed.')} Tap to try again.` : esc(m.about) + (m.installed ? '' : ` Downloads ${m.mb} MB first.`)}</small></span><i class="rad"></i></button>`).join('')}<p class="note">This also changes the model Dive uses at the ${device}.${sp?.claude ? ` Claude Code dictation only hears the ${device}, so your phone uses the model marked here.` : ''}</p></div>`);
   },
   notif() {
     const on = native.notifications(), a = notifying();
-    part('list', `<div class="list">${on === 'on' ? '' : `<div class="li"><span>Android is blocking notifications<small>Allow them to hear from Dive</small></span>${on === 'blocked' ? btn('phonesettings', 'wb', 'Open settings') : btn('askalerts', 'wb', 'Allow')}</div>`}${toggle('approvals', 'Dive needs approval', 'Allow or deny from the notification', a.approvals)}${toggle('finished', 'Dive finished', "Only when Dive isn't open on this phone", a.finished)}<p class="note">Android also shows a small "Connected to your Mac" notice. It keeps the connection open.</p></div>`);
+    part('list', `<div class="list">${on === 'on' ? '' : `<div class="li"><span>Android is blocking notifications<small>Allow them to hear from Dive</small></span>${on === 'blocked' ? btn('phonesettings', 'wb', 'Open settings') : btn('askalerts', 'wb', 'Allow')}</div>`}${toggle('approvals', 'Dive needs approval', 'Allow or deny from the notification', a.approvals)}${toggle('finished', 'Dive finished', "Only when Dive isn't open on this phone", a.finished)}<p class="note">Android also shows a small notice that Dive is connected. It keeps the connection open.</p></div>`);
   },
   perms() {
     const on = native.notifications(), back = native.background(), all = on === 'on' && back;
-    part('perms', `<div class="guide"><h2 tabindex="-1">Let Dive reach you</h2><p>So you know when it finishes or needs your approval.</p><div style="margin:14px 0 22px"><div class="li"><span>Notifications<small>When Dive finishes or asks</small></span>${on === 'on' ? I.check : on === 'blocked' ? btn('phonesettings', 'wb', 'Settings') : btn('askalerts', 'wb', 'Allow')}</div><div class="li"><span>Run in the background<small>Keeps the connection to your Mac. Uses some battery.</small></span>${back ? I.check : btn('askback', 'wb', 'Allow')}</div></div>${btn('skip', all ? 'wb' : 'gb', all ? 'Start using Dive' : 'Skip for now')}</div>`);
+    part('perms', `<div class="guide"><h2 tabindex="-1">Let Dive reach you</h2><p>So you know when it finishes or needs your approval.</p><div style="margin:14px 0 22px"><div class="li"><span>Notifications<small>When Dive finishes or asks</small></span>${on === 'on' ? I.check : on === 'blocked' ? btn('phonesettings', 'wb', 'Settings') : btn('askalerts', 'wb', 'Allow')}</div><div class="li"><span>Run in the background<small>Keeps the connection to your ${device}. Uses some battery.</small></span>${back ? I.check : btn('askback', 'wb', 'Allow')}</div></div>${btn('skip', all ? 'wb' : 'gb', all ? 'Start using Dive' : 'Skip for now')}</div>`);
   },
   apk() { part('apk', s.apkNote ? `<span>${esc(s.apkNote)}</span>` : ''); },
   live() {
     const l = s.live, many_ = (s.state?.monitors?.length ?? 0) > 1, form = l.kind === 'signin', live = l.kind === 'live', main = $('.scr');
     main.classList.toggle('signin', form); main.classList.toggle('keys', !!l.keys);
     const seg = many_ ? `<div class="seg" role="group" aria-label="Monitor">${[['all', 'All', 'All monitors'], ...monitors().map((m, i) => [m.id, i + 1, 'Monitor ' + (i + 1)])].map(([id, n, name]) => `<button type="button" data-act="mon" data-i="${esc(id)}" aria-pressed="${String(l.mon) === String(id)}" aria-label="${name}">${n}</button>`).join('')}</div>` : '';
-    part('head', form ? head('Control your Mac') : l.keys ? head('Your Mac', btn('keys', 'wb', 'Done')) : head(live && many_ && !s.state?.locked ? '<span class="live-t">Your Mac</span>' : 'Your Mac', (live && s.state?.running && s.rec !== 'live' ? '<button type="button" class="ib" data-act="stop" aria-label="Stop"><i class="stopsq"></i></button>' : '') + (live && !s.state?.locked ? seg + icon('lock', 'lock', 'Lock Mac') : '')));
+    part('head', form ? head('Control your Mac') : l.keys ? head(`Your ${device}`, btn('keys', 'wb', 'Done')) : head(live && many_ && !s.state?.locked ? `<span class="live-t">Your ${device}</span>` : `Your ${device}`, (live && s.state?.running && s.rec !== 'live' ? '<button type="button" class="ib" data-act="stop" aria-label="Stop"><i class="stopsq"></i></button>' : '') + (live && !s.state?.locked ? seg + icon('lock', 'lock', `Lock ${device}`) : '')));
     const over = (title, text, act, more = '') => `<div class="state" role="status"><b>${title}</b><span>${text}</span>${btn('again', 'wb', act)}${more}</div>`;
-    const setting = (title, text, name) => over(title, `On your Mac, open System Settings, Privacy &amp; Security, ${name} and turn on BUA Dive. ${text}`, 'Try again', btn('sharing', 'quiet', 'Use Screen Sharing for now'));
-    part('over', l.kind === 'connecting' ? '<div class="state" role="status"><i class="spin l"></i><b>Connecting to your Mac</b></div>' : l.kind === 'lost' ? over('The live screen stopped', 'The connection dropped. You can still talk to Dive below.', 'Reconnect')
-      : l.kind === 'broken' ? over("The live screen didn't open", 'It could not be loaded from your Mac.', 'Try again') : l.kind === 'sharing-off' ? over('Screen Sharing is off', 'On your Mac, open System Settings, General, Sharing and turn on Screen Sharing.', 'Try again') : l.kind === 'elsewhere' ? over('Control is open somewhere else', 'It was opened again on this phone, in another tab or in the app.', 'Use it here') : l.kind === 'no-recording' ? setting("Dive can't see your screen", 'Then open Dive again if macOS asks.', 'Screen &amp; System Audio Recording') : l.kind === 'no-access' ? setting("Dive can't use your mouse and keyboard", '', 'Accessibility') : l.weak ? '<div class="sent" role="status">Reconnecting</div>' : l.label ? `<div class="sent" role="status">${esc(l.label)}</div>` : l.why && !l.keys ? `<div class="sent why" role="status">Slow picture. ${esc(l.why)}</div>` : '');
+    const setting = (title, text, name) => windows ? over(title, 'Close Dive on your PC, open it again, then try again.', 'Try again') : over(title, `On your Mac, open System Settings, Privacy &amp; Security, ${name} and turn on BUA Dive. ${text}`, 'Try again', btn('sharing', 'quiet', 'Use Screen Sharing for now'));
+    part('over', l.kind === 'connecting' ? `<div class="state" role="status"><i class="spin l"></i><b>Connecting to your ${device}</b></div>` : l.kind === 'lost' ? over('The live screen stopped', 'The connection dropped. You can still talk to Dive below.', 'Reconnect')
+      : l.kind === 'broken' ? over("The live screen didn't open", `It could not be loaded from your ${device}.`, 'Try again') : l.kind === 'sharing-off' ? over('Screen Sharing is off', 'On your Mac, open System Settings, General, Sharing and turn on Screen Sharing.', 'Try again') : l.kind === 'elsewhere' ? over('Control is open somewhere else', 'It was opened again on this phone, in another tab or in the app.', 'Use it here') : l.kind === 'no-recording' ? setting("Dive can't see your screen", 'Then open Dive again if macOS asks.', 'Screen &amp; System Audio Recording') : l.kind === 'no-access' ? setting("Dive can't use your mouse and keyboard", '', 'Accessibility')
+      : l.kind === 'locked' ? over('Your PC is locked', 'Unlock it there, or answer Windows if it asks for permission. Then you can control it from here.', 'Try again') : l.kind === 'not-allowed' ? over('Control is off for this phone', 'Turn on Control for this phone in Dive on your PC, under Settings, Phone.', 'Try again') : l.kind === 'no-picture' ? over("Your PC can't show its screen", esc(l.why), 'Try again') : l.kind === 'unplayable' ? over("This phone can't show the live screen", esc(l.why), 'Try again') : l.weak ? '<div class="sent" role="status">Reconnecting</div>' : l.label ? `<div class="sent" role="status">${esc(l.label)}</div>` : l.why && !l.keys ? `<div class="sent why" role="status">Slow picture. ${esc(l.why)}</div>` : '');
     $('.view').hidden = form; part('note', notice() ? `<div class="sent now" role="status">${esc(notice())}</div>` : '');
     part('form', form ? `<form class="form" data-form="signin"><p>${l.locked || s.state?.locked ? 'Your Mac is locked. ' : ''}Sign in with the name and password you use on your Mac.${l.locked || s.state?.locked ? ' Then you can unlock it here.' : 'VideoDecoder' in window && !l.plain ? ' This phone only needs it once.' : ''}</p><label>Name<input name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required value="${esc(l.name)}"></label><label>Password<input name="password" type="password" autocomplete="current-password" required ${l.wrong ? 'aria-invalid="true" aria-describedby="bad"' : ''}></label>${l.wrong ? '<p class="bad" id="bad" role="alert">That name or password isn\'t right. Use the ones you unlock your Mac with.</p>' : ''}<button class="wb">Connect</button><small>Dive doesn't save your name or password.</small></form>` : '');
     part('last', form || l.keys ? '' : `<div class="last"><span>${esc(lastLine())}</span></div>`);
@@ -255,7 +257,7 @@ function notice() {
 }
 function lastLine() {
   if (notice()) return notice();
-  if (s.state?.locked) return 'Mac locked. Tap Keys to type your password.';
+  if (s.state?.locked && !windows) return 'Mac locked. Tap Keys to type your password.';
   const t = last(), line = inLine(); if (line.length && !s.state?.running) return `${STATUS[line.at(-1).state]}${line.at(-1).you ? ': ' + line.at(-1).you : ''}`;
   return (line.length ? line.length + ' waiting. ' : '') + (t?.dive ?? ((s.state?.running && s.state.detail) || t?.you || ''));
 }
@@ -276,10 +278,10 @@ const out = new Outbox((m, sound, abort) => sound ? api('/api/voice?id=' + encod
   () => { talking.tidy(); settle(); update(); if (out.list.some(m => m.state === 'sent')) setTimeout(() => { settle(); update(); }, 4100); });
 out.paused = true;
 const talking = new Live(rec, { waiting: () => out.ready, onwords: () => update(), onsentence: (m, whole) => { if (!s.edit) sent(); out.add(m, whole); update(); }, onend: why => why === 'quiet' ? cut(why) : over(why) });
-const ENDS = { quiet: 'Live ended after two quiet minutes.', locked: 'Live ended because your Mac is locked.', mic: 'Live ended because something else took the microphone.', left: 'Live has ended.' };
+const ends = () => ({ quiet: 'Live ended after two quiet minutes.', locked: `Live ended because your ${device} is locked.`, mic: 'Live ended because something else took the microphone.', left: 'Live has ended.' });
 /** Live can't go on. What was said is sent all the same, or waits on this phone. After two quiet minutes
  * words can only be left when the page slept in the middle of them, so then `cut` asks. */
-function over(why) { tell(ENDS[why]); release(true); }
+function over(why) { tell(ends()[why]); release(true); }
 /** Nobody reads what appears while the phone is away. */
 function tell(text) { if (document.hidden) s.told = text; else toast(text); }
 function paint() {
@@ -331,7 +333,7 @@ function release(send) {
 /** Half a command is never sent by itself: it waits for Send or Discard. */
 function cut(why) {
   if (!s.rec) return; const was = s.rec; from = null; s.rec = null; level(); s.spoke = Date.now(); if (!s.ready) { s.press = null; return paint(); }
-  if (was !== 'live') talking.leave(); const r = was === 'live' ? talking.broken(why) : rec.cut(why); if (was === 'live') tell(ENDS[why]); if (r) out.keep(r); update(); aloud();
+  if (was !== 'live') talking.leave(); const r = was === 'live' ? talking.broken(why) : rec.cut(why); if (was === 'live') tell(ends()[why]); if (r) out.keep(r); update(); aloud();
 }
 function sent() { s.mine++; s.away = null; s.edit = false; }
 function run(text) { quiet(); sent(); out.write(text); if (s.screen !== 'main') go('main'); else update(); }
@@ -424,7 +426,7 @@ function aloud() {
 /* What the Mac says */
 const link = new Link(take, why => { const was = s.off; s.off = true; s.why = why; talking.lose(); if (s.screen === 'loading') enter(); else if (!was || s.screen === 'main') update(); });
 function take(state) {
-  const old = s.state, first = !old, back = s.off; s.state = state; s.off = false;
+  const old = s.state, first = !old, back = s.off; s.state = state; if (state.system) runsOn(state.system); s.off = false;
   if (newer(state.version)) return;
   if (old) follow(old, state); settle(); if (back) talking.hurry(); if (state.locked && talking.on) over('locked');
   if (first) rec.warm()?.catch(() => {}); if (out.paused && !s.stopping) out.paused = false; if (back || first || (old.queue?.length ?? 0) > (state.queue?.length ?? 0)) out.hurry();
@@ -556,12 +558,13 @@ async function openLive() {
       onstatus: ({ kind, wrong, weak, locked, why }) => { if (s.live !== l) return; const was = l.kind; l.kind = kind; l.wrong = !!wrong; l.weak = !!weak; l.locked = !!locked; l.why = why; if (kind !== 'live') { if (l.keys) keys(false); l.zoom = false; } update(); if (kind === 'live' && was !== 'live' && prefs.pad && !prefs.hinted) { setPref('hinted', true); say('Slide to move the cursor, tap to click', 5000); } if (kind === 'signin' && was !== 'signin') $(wrong ? '.form [type=password]' : '.form input')?.focus(); },
       onzoom: on => { if (s.live === l) { l.zoom = on; update(); } },
       onsent: label => { if (s.live === l) say(label); },
+      onrefused: () => toast("Windows doesn't let Dive click or type in the program in front, because it runs as administrator."),
     });
     l.screen.setSwap(prefs.swap); l.screen.setTrackpad(prefs.pad); l.screen.setControl(!!s.state?.control, !!s.state?.locked); l.screen.setMonitors(s.state?.monitors ?? [], l.mon); l.screen.connect();
   } catch (e) { console.warn(e); if (s.live === l) { l.kind = 'broken'; update(); } }
 }
 /** With the fast picture nothing depends on Screen Sharing. */
-const sharingOff = () => s.state?.screen_sharing === false && !(s.state.control && !s.state.locked && 'VideoDecoder' in window);
+const sharingOff = () => !windows && s.state?.screen_sharing === false && !(s.state.control && !s.state.locked && 'VideoDecoder' in window);
 function say(label, time = 1500) {
   const l = s.live; clearTimeout(l.fading); l.label = label; update(); l.fading = setTimeout(() => { l.label = ''; if (s.live === l) update(); }, time);
 }
@@ -578,16 +581,16 @@ function fillMessage() {
 }
 function openSheet(kind, note = '', text = null) {
   sheet?.remove(); sheet = document.createElement('dialog'); sheet.className = 'sheet'; sheet.setAttribute('aria-labelledby', 'sheet-t');
-  if (kind === 'message') { sheet.about = text; fillMessage(); } else sheet.innerHTML = kind === 'bye' ? `<h2 id="sheet-t" tabindex="-1" autofocus>Disconnect this phone?</h2><p>To use Dive here again, you'll need to scan a new code at your Mac.</p>${note ? `<p class="bad" role="alert">${esc(note)}</p>` : ''}<div class="two">${btn('disconnect', 'wb', 'Disconnect')}${btn('shut', 'gb', 'Cancel')}</div>`
-    : `<h2 id="sheet-t" tabindex="-1" autofocus>Clipboard</h2>${note ? `<p class="bad" role="alert">${esc(note)}</p>` : ''}${kind === 'byhand' ? `<form data-form="paste"><textarea name="text" aria-label="Text to paste on your Mac" placeholder="Paste the text here"></textarea><div class="two"><button class="wb">Paste to Mac</button>${btn('shut', 'gb', 'Cancel')}</div></form>`
+  if (kind === 'message') { sheet.about = text; fillMessage(); } else sheet.innerHTML = kind === 'bye' ? `<h2 id="sheet-t" tabindex="-1" autofocus>Disconnect this phone?</h2><p>To use Dive here again, you'll need to scan a new code at your ${device}.</p>${note ? `<p class="bad" role="alert">${esc(note)}</p>` : ''}<div class="two">${btn('disconnect', 'wb', 'Disconnect')}${btn('shut', 'gb', 'Cancel')}</div>`
+    : `<h2 id="sheet-t" tabindex="-1" autofocus>Clipboard</h2>${note ? `<p class="bad" role="alert">${esc(note)}</p>` : ''}${kind === 'byhand' ? `<form data-form="paste"><textarea name="text" aria-label="Text to paste on your ${device}" placeholder="Paste the text here"></textarea><div class="two"><button class="wb">Paste to ${device}</button>${btn('shut', 'gb', 'Cancel')}</div></form>`
       : kind === 'take' ? `<div class="two">${btn('copynow', 'wb', 'Copy')}${btn('shut', 'gb', 'Cancel')}</div>`
-        : `<button type="button" class="li" data-act="paste"><span>Paste to Mac<small>Puts the text you copied on this phone where the cursor is</small></span>${I.up}</button><button type="button" class="li" data-act="copy"><span>Copy from Mac<small>Gets the text you last copied on your Mac</small></span>${I.down}</button>`}`;
+        : `<button type="button" class="li" data-act="paste"><span>Paste to ${device}<small>Puts the text you copied on this phone where the cursor is</small></span>${I.up}</button><button type="button" class="li" data-act="copy"><span>Copy from ${device}<small>Gets the text you last copied on your ${device}</small></span>${I.down}</button>`}`;
   sheet.text = text; sheet.onclose = e => { e.target.remove(); turn(); }; sheet.onclick = e => { const b = sheet.getBoundingClientRect(); if (e.target === sheet && (e.clientY < b.top || e.clientX < b.left || e.clientX > b.right)) sheet.close(); }; app.append(sheet); sheet.showModal(); turn();
 }
 let pasting = false;
 async function toMac(text) {
   if (pasting) return; if (!text) return openSheet('clip', "There's no copied text on this phone. Copy some, then try again.");
-  pasting = true; try { await post('/api/clipboard', { text }, { wait: 30000 }); sheet?.close(); toast('Pasted on your Mac'); } catch (e) { openSheet('byhand', e.message); sheet.querySelector('textarea').value = text; } finally { pasting = false; }
+  pasting = true; try { await post('/api/clipboard', { text }, { wait: 30000 }); sheet?.close(); toast(`Pasted on your ${device}`); } catch (e) { openSheet('byhand', e.message); sheet.querySelector('textarea').value = text; } finally { pasting = false; }
 }
 let fading;
 function toast(text) { app.querySelector('.toast')?.remove(); clearTimeout(fading); const t = document.createElement('div'); t.className = 'toast'; t.role = 'status'; t.onclick = () => t.remove(); app.append(t); t.textContent = text; fading = setTimeout(() => t.remove(), Math.max(2600, text.length * 70)); }
@@ -665,7 +668,7 @@ const handlers = {
   new: async () => {
     try {
       // Everything sent so far belongs to the conversation that is open now.
-      for (let i = 0; out.ready.length; i++) { if (s.off || i > 60) throw new ApiError("Your last messages haven't reached your Mac yet. Try again in a moment."); await new Promise(done => setTimeout(done, 100)); }
+      for (let i = 0; out.ready.length; i++) { if (s.off || i > 60) throw new ApiError(`Your last messages haven't reached your ${device} yet. Try again in a moment.`); await new Promise(done => setTimeout(done, 100)); }
       await post('/api/new'); s.away = null; go('main');
     } catch (e) { toast(e.message); }
   },
@@ -685,7 +688,7 @@ const handlers = {
     let failed, got; const text = api('/api/clipboard', { wait: 30000 }).then(r => got = r.text, e => { failed = e; throw e; }); text.catch(() => {});
     // iPhone only lets a page copy during the tap itself, so the promise goes in before the answer is here.
     try { await navigator.clipboard.write([new ClipboardItem({ 'text/plain': text.then(t => new Blob([t], { type: 'text/plain' })) })]); }
-    catch { await text.catch(() => {}); return failed ? openSheet('clip', failed.message) : openSheet('take', "Got the text from your Mac. Tap Copy to put it on this phone's clipboard.", got); }
+    catch { await text.catch(() => {}); return failed ? openSheet('clip', failed.message) : openSheet('take', `Got the text from your ${device}. Tap Copy to put it on this phone's clipboard.`, got); }
     sheet?.close(); toast('Copied to this phone');
   },
   copynow: async () => { const { text } = sheet; try { await navigator.clipboard.writeText(text); sheet.close(); toast('Copied to this phone'); } catch { openSheet('clip', "This phone didn't let Dive copy. Allow the clipboard for this page in your browser's settings."); } },
@@ -694,7 +697,8 @@ const handlers = {
   sharing: () => { const l = s.live; l.plain = true; l.kind = 'connecting'; update(); l.screen.connect(true); },
   mon: id => { const l = s.live; l.mon = id === 'all' ? id : monitors().find(m => String(m.id) === id).id; if (l.zoom) l.screen.zoom(false); l.screen.setMonitors(s.state.monitors, l.mon); update(); },
   lock: async () => { try { await post('/api/lock'); if (s.live?.zoom) s.live.screen.zoom(false); } catch (e) { toast(e.message); } },
-  again: () => { const l = s.live; if (!l.screen || sharingOff()) return openLive(); l.plain = false; l.kind = 'connecting'; update(); l.screen.connect(); },
+  // The browser remembers a script that failed to load for as long as the page is open.
+  again: () => { const l = s.live; if (l.kind === 'broken') return location.reload(); if (!l.screen || sharingOff()) return openLive(); l.plain = false; l.kind = 'connecting'; update(); l.screen.connect(); },
 };
 async function answer(id, allow, b) {
   // Nobody has read a question that appeared under the finger a moment ago.

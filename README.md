@@ -57,7 +57,7 @@ Say **“Open YouTube and find a Rust tutorial.”** By the time you reach “an
 ## Install on Windows x64
 
 1. Download **BUA-Dive-Setup.exe** from [Releases](https://github.com/AliSharjeell/BUADive/releases). If an older copy is running, quit it from the tray icon first.
-2. Run it. The installer isn't code-signed yet, so Windows may warn you. It installs to `%LOCALAPPDATA%\Programs\BUA Dive`, adds **BUA Dive** to Start and opens the welcome screen. You don't need Rust or any other tools.
+2. Run it. The installer isn't code-signed yet, so Windows may say “Windows protected your PC”: choose **More info**, then **Run anyway**. It needs no administrator rights. It installs to `%LOCALAPPDATA%\Programs\BUA Dive`, adds **BUA Dive** to Start and opens the welcome screen. You don't need Rust or any other tools.
 3. Choose **Install voice** (Cohere Transcribe 2 Nano, about 320 MiB plus a small runtime), or skip it and type.
 4. Choose a provider and sign in. The welcome screen offers Codex and Antigravity. The others are under **Settings → Providers**. Install buttons use Windows Package Manager.
 
@@ -215,9 +215,9 @@ All under **Settings → Controls**.
 
 ## Updating and removing
 
-This fork never updates by itself, because an update is the original project's app and replaces this build, phone features included. **Settings → Updates → Check now** still looks for one by hand: it verifies the download's SHA-256 and installs it when you quit, or when you choose **Install and restart**. Portable copies update only when you restart from there.
+This fork never updates by itself, because an update is the original project's app and replaces this build, phone features included. **Settings → Updates → Check now** still looks for one by hand: it verifies the download's SHA-256 and installs it when you quit, or when you choose **Install and restart**. Portable copies update only when you restart from there. On Windows, **Check now** looks at [IamSAL/BUADive](https://github.com/IamSAL/BUADive/releases), whose version has the phone features.
 
-To remove it, quit, then delete `%LOCALAPPDATA%\Programs\BUA Dive` and the Start menu shortcut. Your settings stay in `%APPDATA%\BUADive-Computer`.
+To remove it, quit it from its tray icon, then choose **Uninstall** for BUA Dive in Windows **Settings → Apps → Installed apps**. This also ends starting at sign-in, the access of all paired phones and Dive's entry in `tailscale serve`. Settings and voice files stay in `%APPDATA%\BUADive-Computer` and `%LOCALAPPDATA%\BUADive-Computer`. If you allowed Dive in Windows Firewall, that rule stays too, because removing it needs an administrator.
 
 ## Benchmarks
 
@@ -281,7 +281,11 @@ On a Mac the same `cargo` commands need only the Rust toolchain and Xcode Comman
 
 ## Packaging and releases
 
-Run `.\scripts\package.ps1` to create `target\release\BUA-Dive-Setup.exe`, and keep that file name when you share it. Running `buadive.exe` directly starts the portable version.
+Run `.\scripts\package.ps1` to create `target\release\BUA-Dive-Setup.exe`, and keep that file name when you share it. Running `buadive.exe` directly starts the portable version. The build number counts the commits, so build from a full clone or set `BUADIVE_BUILD`.
+
+To offer the Android app to phones, the installer has to carry it. Make `BUA-Dive.apk` and `BUA-Dive.version` with `scripts/package-android.sh` on the computer that has the signing key, copy both to the PC and run `.\scripts\package.ps1 -Apk path\to\BUA-Dive.apk`, or put them in `android\dist`. The release workflow has no signing key, so its installer comes without the Android app. Installing it by hand over one that had the app takes the offer away. An update from inside Dive keeps the app that is there.
+
+Check an installer with `powershell -File .\scripts\test-setup.ps1 -Setup .\target\release\BUA-Dive-Setup.exe`, and `-Apk` if it carries the Android app.
 
 On a Mac, `./scripts/package-mac.sh` creates `target/release/BUA-Dive-macOS-arm64.dmg` and the `.zip` the updater downloads. Set `SIGN_IDENTITY` and `NOTARY_PROFILE` to sign and notarize it. Without `SIGN_IDENTITY` the build is signed ad hoc, and macOS can ignore permissions given to an earlier build.
 

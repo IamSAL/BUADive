@@ -40,6 +40,7 @@ export class FakeControl {
   window_ = 5;         // pictures on the way at most
   profile = 'baseline';
   refuse = null;       // a close code
+  why = '';            // the reason it closes with
   mute = false;        // sends nothing at all
   motion = false;      // ffmpeg's test picture behind the window
   corrupt = 0;         // how many pictures to damage
@@ -51,18 +52,19 @@ export class FakeControl {
   target = { x: 1100, y: 700, w: 8, h: 8 };
 
   serve(pipe) {
-    if (this.refuse) return pipe.close(this.refuse);
+    if (this.refuse) return pipe.close(this.refuse, this.why);
     const line = new Line(this, pipe);
     this.lines.add(line);
     pipe.socket.on('close', () => { line.stop(); this.lines.delete(line); });
   }
 
   stop() { for (const l of this.lines) l.pipe.socket.destroy(); }
-  close(code) { for (const l of this.lines) l.pipe.close(code); }
+  close(code) { for (const l of this.lines) l.pipe.close(code, this.why); }
   cut() { for (const l of this.lines) l.pipe.socket.destroy(); }
   /// The phone counts from the top left corner of all displays together.
   get corner() { return { x: Math.min(...this.monitors.map(m => m.x)), y: Math.min(...this.monitors.map(m => m.y)) }; }
   nudge(x, y) { for (const l of this.lines) l.tell({ t: 'cursor', x: x - this.corner.x, y: y - this.corner.y }); }
+  refused() { for (const l of this.lines) l.tell({ t: 'refused' }); }
   /// Everything but moves, without the times.
   acts() { return this.events.filter(e => !['move', 'show', 'key frame', 'ack'].includes(e.t)).map(({ when, ...e }) => e); }
   take() { return this.events.splice(0); }

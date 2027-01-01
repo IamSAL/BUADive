@@ -6,7 +6,7 @@
 //! phones get further than the interface itself. Every connection carries one request.
 use anyhow::Result;
 use buadive_agent::AgentHarness;
-use buadive_core::{AppConfig, SteeringHub};
+use buadive_core::{AppConfig, DEVICE, SteeringHub};
 use buadive_voice::VoiceEngine;
 use parking_lot::RwLock;
 use serde_json::{Value, json};
@@ -23,16 +23,21 @@ use tokio_rustls::TlsAcceptor;
 
 mod actions;
 pub(crate) mod assets;
-#[cfg(target_os = "macos")]
 mod control;
+#[cfg(any(windows, test))]
+mod firewall;
 mod live;
 mod net;
 mod pair;
+#[cfg(windows)]
+mod pc;
 pub mod setup;
 mod socket;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;
 
+#[cfg(windows)]
+pub(crate) use net::tailscale_program;
 use net::{Machine, Route, Via, Wanted};
 use pair::{Access, Visitor};
 
@@ -41,9 +46,10 @@ const MAX_BODY: usize = 2 * 60 * 16_000 * 2;
 /// For requests from phones that aren't paired yet.
 const MAX_STRANGER_BODY: usize = 4 * 1024;
 const MAX_HEAD: usize = 32 * 1024;
-const MAX_CONNECTIONS: usize = 96;
-/// One device on the Wi-Fi must not be able to keep the others out.
-const MAX_CONNECTIONS_EACH: usize = 24;
+const MAX_CONNECTIONS: usize = 128;
+/// One device on the Wi-Fi must not be able to keep the others out. The live screen loads 60 files at once,
+/// and each connection may take two seconds to close.
+const MAX_CONNECTIONS_EACH: usize = 96;
 const HEAD_TIME: Duration = Duration::from_secs(10);
 const BODY_TIME: Duration = Duration::from_secs(60);
 const REPLY_TIME: Duration = Duration::from_secs(120);
@@ -64,7 +70,6 @@ trait App: Clone + Send + Sync + 'static {
     fn state(&self) -> Value;
     /// `from` is the phone's id.
     fn respond(&self, request: Request, from: &str) -> impl Future<Output = Option<Reply>> + Send;
-    #[cfg(target_os = "macos")]
     fn mac(&self) -> Arc<dyn control::Mac>;
     fn ears(&self) -> Arc<dyn live::Ears>;
     /// The phone page is off.
@@ -80,7 +85,6 @@ impl App for Phone {
         actions::respond(request, self, from).await
     }
 
-    #[cfg(target_os = "macos")]
     fn mac(&self) -> Arc<dyn control::Mac> {
         Arc::new(control::ThisMac)
     }
@@ -136,6 +140,25 @@ pub async fn run(phone: Phone) {
     supervise(phone, config, Arc::clone(&setup::ACCESS), Machine::this()).await;
 }
 
+/// For the uninstaller: no phone keeps its access, and Tailscale stops sharing Dive.
+#[cfg(windows)]
+pub async fn forget() {
+    forget_on(&Machine::this()).await;
+}
+
+#[cfg(any(windows, test))]
+async fn forget_on(machine: &Machine) {
+    net::withdraw(machine).await;
+    // Not while some program reads it.
+    for _ in 0..20 {
+        match std::fs::remove_file(machine.dir.join("phones.json")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => tokio::time::sleep(Duration::from_millis(100)).await,
+            _ => break,
+        }
+    }
+    let _ = std::fs::remove_dir_all(machine.dir.join("phone-certificates"));
+}
+
 async fn supervise<A: App>(app: A, config: Arc<RwLock<AppConfig>>, access: Arc<Access>, machine: Machine) {
     let mut listening: Option<(Route, JoinSet<()>)> = None;
     loop {
@@ -178,6 +201,7 @@ async fn supervise<A: App>(app: A, config: Arc<RwLock<AppConfig>>, access: Arc<A
             let soon = matches!(wanted, Wanted::Wifi(_)) || listening.is_none();
             while checked.elapsed() < Duration::from_secs(if soon || access.watched() { 5 } else { 60 }) {
                 tokio::time::sleep(Duration::from_secs(1)).await;
+                access.retry();
             }
         };
         tokio::select! {
@@ -209,8 +233,7 @@ struct Site<A> {
     route: Route,
     /// SHA-256 of Dive's own certificate, on Wi-Fi.
     pin: Option<String>,
-    screen_sharing: SocketAddr,
-    #[cfg(target_os = "macos")]
+    screen_sharing: Option<SocketAddr>,
     turns: socket::Phones,
     talking: socket::Phones,
 }
@@ -220,10 +243,9 @@ async fn listen<A: App>(app: &A, access: &Arc<Access>, machine: &Machine, route:
         Via::Tailscale(_) => (None, None),
         Via::Wifi(_) => net::certificate(&machine.dir, route.bind.ip()).map(|(tls, pin)| (Some(tls), Some(pin)))?,
     };
-    let listener = TcpListener::bind(route.bind).await?;
+    let listener = net::listen(route.bind).await?;
     let site = Site {
         app: app.clone(), access: Arc::clone(access), route: route.clone(), pin, screen_sharing: machine.screen_sharing,
-        #[cfg(target_os = "macos")]
         turns: Default::default(),
         talking: Default::default(),
     };
@@ -267,8 +289,11 @@ async fn accept<A: App>(listener: TcpListener, tls: Option<TlsAcceptor>, site: A
 }
 
 async fn converse<A: App>(mut stream: impl AsyncRead + AsyncWrite + Unpin + Send, from: IpAddr, site: &Site<A>) {
-    if let Err(answer) = answer(&mut stream, from, site).await {
-        let _ = write(&mut stream, answer, &site.route.host).await;
+    match answer(&mut stream, from, site).await {
+        Err(answer) => { let _ = write(&mut stream, answer, &site.route.host).await; }
+        // A reset makes Windows drop what the other side hasn't read yet, like the reason a WebSocket was closed.
+        Ok(()) if cfg!(windows) => { let _ = hang_up(&mut stream).await; }
+        Ok(()) => {}
     }
 }
 
@@ -295,7 +320,7 @@ async fn answer<A: App>(stream: &mut (impl AsyncRead + AsyncWrite + Unpin + Send
         // A phone that disconnects itself still gets its answer.
         biased;
         answer = timeout(REPLY_TIME, site.respond(request, visitor, from)) => answer
-            .unwrap_or_else(|_| Reply::error("503 Service Unavailable", "Your Mac took too long to answer. Try again.").into()),
+            .unwrap_or_else(|_| Reply::error("503 Service Unavailable", format!("Your {DEVICE} took too long to answer. Try again.")).into()),
         () = gone => pair::refused(true),
     })
 }
@@ -314,6 +339,10 @@ async fn write(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), Answer { repl
     for part in reply.body.chunks(64 * 1024) {
         timeout(SEND_TIME, stream.write_all(part)).await??;
     }
+    hang_up(stream).await
+}
+
+async fn hang_up(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Result<()> {
     timeout(SEND_TIME, stream.shutdown()).await??;
     // Closing with unread input would reset the connection and could take the answer with it.
     let _ = timeout(Duration::from_secs(2), tokio::io::copy(&mut stream.take(MAX_BODY as u64), &mut tokio::io::sink())).await;
@@ -390,11 +419,11 @@ impl<A: App> Site<A> {
         let refuse = |message: &str| Err(Reply::error("403 Forbidden", message).into());
         // A website that points its own name at this Mac must not get in.
         if !header("host").is_some_and(|host| host.eq_ignore_ascii_case(&self.route.host)) {
-            return refuse("Open Dive with the code on your Mac, under Settings, Phone.");
+            return refuse(&format!("Open Dive with the code on your {DEVICE}, under Settings, Phone."));
         }
         if let Via::Tailscale(owner) = &self.route.via
             && !header("tailscale-user-login").is_some_and(|login| login.eq_ignore_ascii_case(owner)) {
-            return refuse("Open this page through Tailscale, signed in with the same account as this Mac.");
+            return refuse(&format!("Open this page through Tailscale, signed in with the same account as this {DEVICE}."));
         }
         let (sends, socket) = (request.method != "GET", socket::wanted(request));
         // Another website can send a request here, but not with this header.

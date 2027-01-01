@@ -1,10 +1,15 @@
 import Keyboard from './novnc/core/input/keyboard.js';
 import KeyTable from './novnc/core/input/keysym.js';
+import { device, windows } from './system.js';
 
 const MODS = [['⌘', 'Cmd'], ['⌥', 'Option'], ['⌃', 'Ctrl'], ['⇧', 'Shift']];
+/// Keys go by the Mac's names on both, so these are the Windows key and Alt.
+const PC_MODS = [['⌃', 'Ctrl'], ['⌘', 'Win'], ['⌥', 'Alt'], ['⇧', 'Shift']];
 const TYPED = [['Space'], ['↩', 'Return']];
 const MOVES = [['Esc'], ['Tab'], ['←', 'Left'], ['↓', 'Down'], ['↑', 'Up'], ['→', 'Right'], ['⌫', 'Delete']];
 const SHORTCUTS = [['Switch app', '⌘ Tab'], ['Spotlight', '⌘ Space'], ['Copy', '⌘ C'], ['Paste', '⌘ V'], ['Close window', '⌘ W'], ['Screenshot', '⇧ ⌘ 5']];
+const PC_SHORTCUTS = [['Copy', '⌃ C'], ['Paste', '⌃ V'], ['Undo', '⌃ Z'], ['Switch app', '⌥ Tab'], ['Start', '⌃ Esc'], ['Desktop', '⌘ D'], ['Close window', '⌥ F4'], ['Screenshot', '⌘ ⇧ S']];
+const PC_NAMES = { ...Object.fromEntries(PC_MODS), Return: 'Enter', '⌫': 'Backspace', 'Forward Delete': 'Del' };
 const MORE = [['F1', 'F2', 'F3', 'F4', 'F5', 'F6'], ['F7', 'F8', 'F9', 'F10', 'F11', 'F12'], ['Home', 'End', 'Page Up', 'Page Down'], ['Forward Delete']];
 
 // macOS Screen Sharing takes Super and Alt as Command and Meta as Option. It ignores Mode_switch
@@ -69,7 +74,7 @@ export class Keys {
 
     this.input = document.createElement('textarea');
     this.input.className = 'vnc-input';
-    this.input.setAttribute('aria-label', 'Type on your Mac');
+    this.input.setAttribute('aria-label', `Type on your ${device}`);
     for (const [name, value] of Object.entries({ autocomplete: 'off', autocorrect: 'off', autocapitalize: 'off', spellcheck: 'false', enterkeyhint: 'enter' })) this.input.setAttribute(name, value);
     this.clear();
     this.input.addEventListener('input', () => this.typed());
@@ -150,17 +155,18 @@ export class Keys {
       b.append(small);
       return b;
     };
-    this.modButtons = new Map(MODS.map(([glyph, name]) => [glyph, labelled(glyph, name, () => this.tapMod(glyph))]));
+    this.modButtons = new Map(windows ? PC_MODS.map(([glyph, name]) => [glyph, button(name, () => this.tapMod(glyph))]) : MODS.map(([glyph, name]) => [glyph, labelled(glyph, name, () => this.tapMod(glyph))]));
     this.fn = button('Fn', () => {
       this.more = !this.more;
       this.focus();
       this.draw();
     }, 'Function keys');
-    this.extra = row('kb more', MORE.map(keys => row('', keys.map(k => button(k, () => this.press(k))))));
+    this.extra = row('kb more', (windows ? MORE.slice(0, -1) : MORE).map(keys => row('', keys.map(k => button(k, () => this.press(k))))));
     const panel = row('keyrows', [
-      row('kr', [...this.modButtons.values(), ...TYPED.map(([key, name]) => name ? labelled(key, name, () => this.press(name)) : button(key, () => this.press(key)))]),
-      row('kr ar', [...MOVES.map(([k, name]) => button(k, () => this.press(k), name)), this.fn]),
-      row('kr sc', SHORTCUTS.map(([name, keys]) => button(name, () => this.press(keys)))),
+      row('kr', [...this.modButtons.values(), ...windows ? [button('Space', () => this.press('Space')), button('Enter', () => this.press('Return')), button('Del', () => this.press('Forward Delete'))]
+        : TYPED.map(([key, name]) => name ? labelled(key, name, () => this.press(name)) : button(key, () => this.press(key)))]),
+      row('kr ar', [...MOVES.map(([k, name]) => button(k, () => this.press(k), windows && k === '⌫' ? 'Backspace' : name)), this.fn]),
+      row('kr sc', (windows ? PC_SHORTCUTS : SHORTCUTS).map(([name, keys]) => button(name, () => this.press(keys)))),
       this.extra,
     ]);
     // A tap on a key must not take focus from the text field, or the phone's keyboard closes.
@@ -235,8 +241,9 @@ export class Keys {
       }
       // Typed text is never shown: it can be a password.
       if (quiet && !mods.has('⌘') && !mods.has('⌃')) return;
-      const held = MODS.map(([g]) => g).filter(g => mods.has(g) && !extra.includes(g));
-      this.sent([...extra, ...held, key.length === 1 ? key.toUpperCase() : key].join(' '));
+      const held = (windows ? PC_MODS : MODS).map(([g]) => g).filter(g => mods.has(g) && !extra.includes(g));
+      const all = [...extra, ...held, key.length === 1 ? key.toUpperCase() : key];
+      this.sent(windows ? all.map(k => PC_NAMES[k] ?? k).join('+') : all.join(' '));
     }, extra);
   }
 

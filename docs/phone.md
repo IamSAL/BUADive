@@ -1,6 +1,8 @@
 # Using BUA Dive from a phone
 
-One web interface, served by the Mac app and shown by a phone browser, a home screen web app, or the thin Android app in `android/`.
+One web interface, served by the Mac or Windows app and shown by a phone browser, a home screen web app, or the thin Android app in `android/`.
+
+Where this says Mac, it means a PC as well. What is different there is in [On a Windows PC](#on-a-windows-pc).
 
 ## Listeners
 
@@ -11,12 +13,18 @@ One web interface, served by the Mac app and shown by a phone browser, a home sc
 
 Exactly one mode is active. Dive removes its own `tailscale serve` entry when Tailscale mode is switched off or another program holds the port. Nothing listens while `phone_page` is off.
 
+On Windows:
+
+- Dive takes its ports with `SO_EXCLUSIVEADDRUSE`, so no other program can share them.
+- "The network" is the router's address and hardware address on the default route of a real Ethernet or Wi-Fi adapter. A PC whose cable or Wi-Fi goes through a Hyper-V external switch or a network bridge has only virtual adapters there, so same Wi-Fi mode finds no network; Tailscale mode works.
+- Tailscale mode listens on 127.0.0.1 only and needs nothing from Windows Firewall. In same Wi-Fi mode Windows asks once whether Dive may be reached, when it first listens. Allowing it needs an administrator. Cancel, or any answer of another user, makes a rule that blocks Dive, and Windows never asks again. Dive doesn't change the firewall. It looks at the rules, and when they surely block it the Phone tab says how to allow it.
+
 ## Who may do what
 
 - Public: `GET /`, `/assets/*`, `/manifest.webmanifest`, `/sw.js`, `POST /api/pair`, `GET /api/pair/{id}`.
 - Everything else needs the `dive` cookie of a paired phone: `401 {"error","reason":"unpaired"}` otherwise. A phone removed on the Mac gets `"reason":"removed"`.
 - Every `POST` needs the header `X-Dive: 1`. Every WebSocket needs an `Origin` equal to its own `Host`. `Host` must be a name this listener is known by.
-- The cookie is `HttpOnly; Secure; SameSite=Strict; Path=/`, lasts a year, and only its SHA-256 is stored, in `phones.json` (mode 0600) next to `config.json`.
+- The cookie is `HttpOnly; Secure; SameSite=Strict; Path=/`, lasts a year, and only its SHA-256 is stored, in `phones.json` (mode 0600; on Windows only this user, administrators and the system may open it) next to `config.json`.
 - Removing a phone closes its open WebSockets within two seconds and drops what it still had waiting. Switching `phone_page` off drops what any phone had waiting. A task that runs goes on.
 - Errors are `{"error": "plain sentence for the user"}` with a fitting status.
 
@@ -45,7 +53,7 @@ Wrong codes are rate limited with 429. Codes and tokens come from the system's r
 | `POST /api/approval` | `{"id","allow"}` | `{}`, 409 when it was already answered |
 | `GET /api/saved`, `POST /api/saved` | `{"items":["…"]}` | `{"items":["…"]}`; at most 100, each at most 500 characters |
 | `GET /api/clipboard` | | `{"text"}`, 404 when the Mac has no copied text, 413 over 1 MB |
-| `POST /api/clipboard` | `{"text"}` | puts it on the Mac's clipboard and presses ⌘V; 423 while locked |
+| `POST /api/clipboard` | `{"text"}` | puts it on the Mac's clipboard and presses ⌘V, or Ctrl+V on Windows; 423 while locked, on Windows 503 when the program in front has more rights than Dive |
 | `GET /api/models` | | `{"models":[{"id","label","about","mb","installed","active"}]}` |
 | `POST /api/model` | `{"id"}` | switches, or starts a download on the Mac and switches when it is done |
 | `POST /api/model/cancel` | | `{}` |
@@ -63,13 +71,15 @@ A phone never waits for Dive. Each message is taken at once and run in the order
 
 ```
 State {
+  system: "mac"|"windows",               // missing means mac
   running: bool, activity: "Ready"|"Starting"|"Reading"|"Thinking"|"Acting"|"Watching"|"Verifying"|"Waiting",
-  detail: string|null, locked: bool, thread: Thread,
+  detail: string|null, thread: Thread,
+  locked: bool,                            // on Windows also while a question for permission (UAC) covers the screen
   queue: [{id, you: string|null, state: "hearing"|"waiting"|"failed", reason: "silence"|"stopped"|string|null}],  // oldest first
-  control: bool,                           // this phone has signed in to the Mac once
+  control: bool,                           // this phone may use the mouse and keyboard
   approval: {id, action, target, detail}|null,
   speech: {id, label, claude: bool, download: {id, percent}|null, error: {id, message}|null},
-  monitors: [{id, main, x, y, w, h}],      // points, same space as the live screen
+  monitors: [{id, main, x, y, w, h}],      // points, on Windows pixels, same space as the live screen
   screen_sharing: bool, android_app: bool, version: string,
   app: { version, build },                       // of the Mac app
   android_version: { version, build } | null     // of the Android app it carries
@@ -80,8 +90,8 @@ Thread { id: string|null, turns: [{id, you, dive: string|null, ok: bool|null, at
 ## WebSockets
 
 - `/api/events`: the server sends `State` as JSON on connect and whenever it changes, at most four times a second, and `{"ping":n}` every 20 seconds. The phone sends nothing.
-- `/api/vnc`: binary frames, bytes to and from this Mac's Screen Sharing on `127.0.0.1:5900`; closes with 4001 when Screen Sharing is off. Used to sign in the first time and while the Mac is locked. noVNC signs in with a name and password this Mac accepts for Screen Sharing, which Dive neither keeps nor logs. They pass encrypted, so Dive can't tell which account of this Mac it was: any that may use Screen Sharing lets an already paired phone control the session Dive runs in. Dive only watches the reply: when Screen Sharing accepts the sign-in, the phone is remembered as allowed to control (`control` in `phones.json`, cleared when the phone is removed).
-- `/api/control`: Dive's own fast picture and input, for a phone with `control`. Closes with 4003 without it, 4004 while the Mac is locked, 4005 without Screen Recording permission or when someone stopped the recording from the menu bar, 4006 without Accessibility permission, 4002 when a newer session of the same phone took over, and 1011 when the screen could not be captured.
+- `/api/vnc`: binary frames, bytes to and from this Mac's Screen Sharing on `127.0.0.1:5900`; closes with 4001 when Screen Sharing is off. Used to sign in the first time and while the Mac is locked. noVNC signs in with a name and password this Mac accepts for Screen Sharing, which Dive neither keeps nor logs. They pass encrypted, so Dive can't tell which account of this Mac it was: any that may use Screen Sharing lets an already paired phone control the session Dive runs in. Dive only watches the reply: when Screen Sharing accepts the sign-in, the phone is remembered as allowed to control (`control` in `phones.json`, cleared when the phone is removed). On Windows it always closes with 4001, see below.
+- `/api/control`: Dive's own fast picture and input, for a phone with `control`. Closes with 4003 without it, also at the moment it is taken away, 4004 while the Mac is locked, 4005 without Screen Recording permission or when someone stopped the recording from the menu bar, 4006 without Accessibility permission, 4002 when a newer session of the same phone took over, and 1011 when the screen could not be captured. On Windows its reason is a sentence for the user, and the phone doesn't try again by itself.
 
 ### `/api/control`
 
@@ -89,6 +99,7 @@ From the Mac, text frames are JSON and binary frames are pictures.
 
 - `{"t":"video","codec":"avc1.…","w","h","monitor":id,"x","y","pw","ph"}` before the first picture and whenever the size, monitor or encoder changes. `w`,`h` are pixels in the video, `x`,`y`,`pw`,`ph` the shown part of the desktop in points.
 - `{"t":"cursor","x","y"}` in points, when the Mac's cursor moved for another reason than this phone. The cursor is never in the picture.
+- `{"t":"refused"}`, only from Windows, when a program with more rights than Dive came to the front, such as Task Manager or another one that runs as administrator. Windows drops every click and key for it without a word, and the phone says so.
 - Binary: `u8` with 1 for a key frame and 2 for the same picture again, `u32` big-endian number, `u64` big-endian capture time in microseconds, then H.264 in Annex B with SPS and PPS before each key frame. No B-frames.
 
 From the phone, JSON:
@@ -98,7 +109,7 @@ From the phone, JSON:
 - `{"t":"move","x","y"}`, `{"t":"down"|"up","b":"left"|"right","x","y","clicks":1|2|3}`, `{"t":"scroll","dx","dy"}` in points; positive moves the content right and down, as under a finger. A move with a button down drags.
 - `{"t":"key","k":name,"down":bool}` with the names on the key rows (`"⌘"`, `"⌥"`, `"⌃"`, `"⇧"`, `"Esc"`, `"Tab"`, `"Space"`, `"Return"`, `"←"`, `"F5"`, …) or one character for its key on a US layout; `{"t":"text","s"}` types any text.
 - Everything held is let go when the socket closes, rests, or is silent for five seconds. A phone that connects again presses the keys it still holds once more.
-- While an approval is open on the Mac, Return and text with a line break do nothing, because Return would allow it. Neither does a mouse button in its first one and a half seconds. The phone answers with `POST /api/approval`.
+- While an approval is open on the Mac, Return and text with a line break do nothing, because Return would answer it. Neither does a mouse button in its first one and a half seconds. The phone answers with `POST /api/approval`.
 
 - `/api/live`: a phone's talk while it goes on, described below. Closes with 4004 while the Mac is locked, 4002 when a newer session of the same phone took over, and 1008 for anything but this format or for more sound than two minutes plus the time since it opened.
 
@@ -128,3 +139,40 @@ Recognizing on the phone with Tiny ASR's WebAssembly build and sending only the 
 With "Stay unlocked while a phone is connected" on, a Mac with an open connection from a paired phone, or one that ended less than five minutes ago, keeps its display on and ignores a closed lid. Closing the lid otherwise puts the Mac to sleep, which locks it and then drops the phone. On battery the closed lid only counts when the user chose "Always", and below 20% nothing is held. Locking the Mac by hand still works.
 
 Only root may turn off sleeping with a closed lid. The switch asks for the administrator password once and adds `/etc/sudoers.d/buadive-lid`, which allows `pmset disablesleep 0` and `1` and nothing else. Delete that file to take the permission back. A shell outside Dive turns sleeping on again when Dive quits or crashes, and Dive does so at its next start after a power loss.
+
+## On a Windows PC
+
+The interface is the same, and `State.system` is `"windows"`. The page is served with `<html data-system="windows">`, so it says PC before the first `State`. It offers Windows keys and never signs in, unlocks or opens `/api/vnc`: 4003 and 4004 on `/api/control` end in a sentence that says what to do at the PC.
+
+### Who may control
+
+- Windows has no Screen Sharing to sign in to. Each phone has a switch, Control, in Dive on the PC, under Settings, Phone. It is off until the user turns it on, and a phone that was removed and connected again starts with it off.
+- It is `control` in `phones.json` and in `State`. Nothing a phone can send changes it. It can't be turned on while Dive works on a task, because any phone can give Dive one, and the task could click the switch. Turning it off takes effect at once: a running `/api/control` lets go of every key and button and closes with 4003. If that can't be saved, `phones.json` is deleted, so every phone has to connect again after Dive restarts. Windows refuses both while another program reads the file, so Dive tries again every second until one of them worked. Removing a phone works the same way.
+- As on the Mac, giving Dive tasks, looking at still pictures, pasting and Lock only need a paired phone, not Control.
+- `/api/vnc` closes with 4001 at once. Dive never connects to port 5900 there, because a VNC server on a PC is some other program, and signing in to it means nothing. `screen_sharing` is always false.
+- Windows has no permissions like Screen Recording and Accessibility, so 4006 doesn't occur.
+
+### Approvals
+
+Dive's question is a card of its own on the PC, and the phone answers it with `POST /api/approval` as on the Mac. While it is open, the key Y is held back too, because it would allow the action. A mouse button that went down before the card opened doesn't press it when it comes up there.
+
+### Screen and input
+
+- Positions and sizes are pixels of all displays together, not points. The main display starts at 0, 0.
+- `"⌘"` is the Windows key, `"⌥"` is Alt and `"⌃"` is Ctrl. `POST /api/clipboard` presses Ctrl+V.
+- A held key whose release Windows refuses, because the screen was locked or a program with more rights came to the front, is let go as soon as Windows takes it.
+- The picture needs Windows' own video parts. An N edition of Windows only has them with Microsoft's Media Feature Pack. It also needs a monitor that is connected and switched on. The phone says so when one of them is missing.
+
+### Staying reachable
+
+- While `phone_page` and `keep_awake` are on, Dive asks Windows not to sleep, except on battery at 20% or less. The display may turn off. Closing the lid or choosing Sleep still puts the PC to sleep, and a PC on battery may fall asleep all the same.
+- Windows may offer to open Dive again after a crash, if Dive starts with Windows. There is no daily wake.
+
+### What a phone can't do
+
+- Unlock the PC. While it is locked, `/api/control` closes with 4004 and messages wait as they do on the Mac, but someone has to sign in at the PC. This is also so after a restart, because Dive only starts once its user has signed in.
+- Answer Windows' own question for an administrator's permission (UAC). Windows shows it where no ordinary program can see or click. Until someone answers it at the PC, the PC counts as locked.
+- Click or type in windows of programs that run as administrator, such as Task Manager. They are in the picture, but Windows drops the input. Dive notices such a program in front and sends `refused`. Dive itself doesn't run as administrator.
+- Send Ctrl+Alt+Delete or Windows+L, which Windows takes from a real keyboard only. `POST /api/lock` locks the PC.
+
+Claude Code's dictation and Voice Isolation exist on the Mac only.

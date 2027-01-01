@@ -97,6 +97,7 @@ fn spoken_controls_loopback() -> Result<()> {
             &ContextSpeechCorrector::new(),
             &mut SpeakerVerifier::new(false, 0.7, None),
             &feedback,
+            false,
         )?;
         println!("Tested {phrase:?} (playback={playback})");
         assert_eq!(active.load(Ordering::SeqCst), wake, "{phrase}");

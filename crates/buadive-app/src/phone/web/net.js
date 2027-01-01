@@ -1,4 +1,5 @@
 // Requests to the Mac, and the open line that says what Dive is doing.
+import { device } from '/assets/system.js';
 export class ApiError extends Error {
   constructor(message, status = 0, reason = null) { super(message); this.status = status; this.reason = reason; }
 }
@@ -12,10 +13,10 @@ export async function api(path, { json, body, method = json !== undefined || bod
     r = await fetch(path, { method, body: json !== undefined ? JSON.stringify(json) : body, signal: abort.signal,
       headers: { ...(method === 'POST' && { 'X-Dive': '1' }), ...(json !== undefined && { 'Content-Type': 'application/json' }) } });
     answer = r.ok && as === 'blob' ? await r.blob() : await r.json().catch(e => { if (e instanceof SyntaxError) return {}; throw e; });
-  } catch { throw new ApiError("Can't reach your Mac."); } finally { clearTimeout(late); }
+  } catch { throw new ApiError(`Can't reach your ${device}.`); } finally { clearTimeout(late); }
   if (r.ok) return answer;
   if (r.status === 401) refused.forEach(f => f(answer.reason));
-  throw new ApiError(answer.error || "Your Mac didn't answer properly. Try again.", r.status, answer.reason);
+  throw new ApiError(answer.error || `Your ${device} didn't answer properly. Try again.`, r.status, answer.reason);
 }
 export const post = (path, json = {}, more) => api(path, { json, ...more });
 

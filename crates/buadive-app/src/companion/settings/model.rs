@@ -34,7 +34,7 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, cx: &Cx<CompanionSt
         .border_sides([0., 0., 1., 0.], border_subtle());
     for (idx, en_label) in ["Model", "Voice", "Controls", "Providers", "Updates"].into_iter()
         .chain(cfg!(target_os = "macos").then_some("Permissions")).enumerate()
-        .chain(cfg!(target_os = "macos").then_some((PAGE_PHONE, "Phone")))
+        .chain(cfg!(any(target_os = "macos", windows)).then_some((PAGE_PHONE, "Phone")))
     {
         let label = tr(lang, en_label);
         let active = s.settings_page == idx;
@@ -76,6 +76,7 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, cx: &Cx<CompanionSt
                         .child(pill_badge(&format!("{} · build {}", i18n::version_badge(lang, env!("CARGO_PKG_VERSION")), env!("BUADIVE_BUILD")), text_muted())))
                     .child(field_label(&status_line))
                     .child(field_label(tr(lang, if ready && busy { "Finish your task and turn off the microphone to restart." }
+                        else if cfg!(windows) { "Check now gets the newest version of this app. It installs when you quit." }
                         else { "Check now gets the original project's app. It replaces this build, phone features included, when you quit." })))
                     .child(row().child(Button::new(tr(lang, if ready { "Install and restart" } else { "Check now" }))
                         .disabled(s.checking || (ready && busy)).variant(ButtonVariant::Contrast)
@@ -87,7 +88,7 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, cx: &Cx<CompanionSt
             PAGE_PHONE => super::super::phone_tab::pane(s, k, cx),
             _ => model_settings(s, k, stack, &mut overlays),
         };
-    let body = col().key(format!("settings-content-{}", s.settings_page)).w_full()
+    let body = col().key(content_key(s.settings_page)).w_full()
         .grow(1.).shrink().min_h(0.).scroll(ScrollSpec::default()).clip_rounded(0.).px(inset).py(20.)
         .gap(16.).items_center().child(page.w_full().max_w(960.))
         .child(field_label(&versions()).w_full().max_w(960.));
@@ -95,6 +96,11 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, cx: &Cx<CompanionSt
         .child(col().px(inset).pt(12.).gap(12.).w_full().child(header).child(tabs))
         .child(body)
         .children(overlays)
+}
+
+/// The scroll area of a settings page.
+pub(in crate::companion) fn content_key(page: usize) -> String {
+    format!("settings-content-{page}")
 }
 
 fn versions() -> String {

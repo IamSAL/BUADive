@@ -1,8 +1,8 @@
-//! Choosing the speech model from a phone, with the same downloads as the Mac window.
+//! Choosing the speech model from a phone, with the same downloads as Dive's window.
 use crate::install;
 use crate::phone::{Phone, Reply};
 use anyhow::Result;
-use buadive_core::{AppConfig, SpeechModel, VoiceConfig};
+use buadive_core::{AppConfig, DEVICE, SpeechModel, VoiceConfig};
 use buadive_voice::VoiceUiState;
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
@@ -103,7 +103,7 @@ impl Downloads {
 
 fn explain(e: &anyhow::Error) -> String {
     if e.chain().any(|cause| cause.is::<reqwest::Error>()) {
-        return "Download failed. Check your Mac's internet connection, then try again.".into();
+        return format!("Download failed. Check your {DEVICE}'s internet connection, then try again.");
     }
     format!("{e:#}")
 }

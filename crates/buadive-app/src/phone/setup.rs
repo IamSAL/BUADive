@@ -1,4 +1,4 @@
-//! What the Phone tab of the Mac window shows and does. The window polls [`status`].
+//! What the Phone tab of Dive's window shows and does. The window polls [`status`].
 use super::pair::Access;
 use buadive_core::AppConfig;
 use std::sync::{Arc, LazyLock};
@@ -39,6 +39,8 @@ pub struct Device {
     /// Milliseconds since 1970, like `last_used`.
     pub added: i64,
     pub last_used: Option<i64>,
+    /// It may use the mouse and keyboard.
+    pub control: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -76,6 +78,11 @@ pub fn answer(id: &str, allow: bool) {
 
 pub fn remove(id: &str) {
     ACCESS.remove(id);
+}
+
+/// Takes effect at once, also for a phone that is controlling.
+pub fn set_control(id: &str, on: bool) {
+    ACCESS.set_control(id, on);
 }
 
 /// Identifies the network this Mac is on now, for `phone_wifi_network`. `None` without one.

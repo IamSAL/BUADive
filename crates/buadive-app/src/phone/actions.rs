@@ -2,7 +2,7 @@
 use super::{Phone, Reply, Request};
 use anyhow::Context;
 use buadive_agent::harness::{Activity, LiveStatus};
-use buadive_core::{SpeechModel, VoiceConfig};
+use buadive_core::{DEVICE, SpeechModel, VoiceConfig};
 use buadive_voice::ContextSpeechCorrector;
 pub(super) use queue::QUEUE;
 use serde::Deserialize;
@@ -25,8 +25,7 @@ const MAX_CLIPBOARD: usize = 1 << 20;
 const MAX_COMMAND: usize = 64 * 1024;
 
 /// Whether this build carries the Android app, which `/app.apk` serves.
-static ANDROID_APP: LazyLock<bool> = LazyLock::new(|| std::env::current_exe().ok()
-    .and_then(|exe| Some(exe.parent()?.parent()?.join("Resources/BUA-Dive.apk").is_file())).unwrap_or(false));
+static ANDROID_APP: LazyLock<bool> = LazyLock::new(|| super::assets::android_app().is_some());
 
 static ANDROID_VERSION: LazyLock<Value> = LazyLock::new(|| super::assets::android_app_version()
     .map_or(Value::Null, |(version, build)| json!({ "version": version, "build": build })));
@@ -152,7 +151,7 @@ pub(super) fn preview(phone: &Phone, pcm: &[u8]) -> Option<String> {
 
 fn write_down(phone: &Phone, mut sound: File) -> Result<String, String> {
     let mut pcm = Vec::new();
-    sound.read_to_end(&mut pcm).map_err(|e| format!("Your Mac couldn't read this recording: {e}"))?;
+    sound.read_to_end(&mut pcm).map_err(|e| format!("Your {DEVICE} couldn't read this recording: {e}"))?;
     // The same model writes down what is said at the Mac. Let someone who is talking there finish,
     // unless a task runs: this may be a Stop.
     for _ in 0..150 {
@@ -186,7 +185,7 @@ fn save(path: &std::path::Path, items: Vec<String>) -> Reply {
         Ok(()) => ok(json!({ "items": items })),
         Err(e) => {
             tracing::warn!("Could not save commands: {e:#}");
-            Reply::error("500 Internal Server Error", "Couldn't save this on your Mac. Try again.")
+            Reply::error("500 Internal Server Error", format!("Couldn't save this on your {DEVICE}. Try again."))
         }
     }
 }
@@ -197,7 +196,7 @@ fn copy_from_mac() -> Reply {
 
 fn copied(text: Option<String>) -> Reply {
     match text.filter(|t| !t.is_empty()) {
-        None => Reply::error("404 Not Found", "There is no copied text on your Mac."),
+        None => Reply::error("404 Not Found", format!("There is no copied text on your {DEVICE}.")),
         Some(text) if text.len() > MAX_CLIPBOARD => Reply::error("413 Content Too Large", "The copied text is too long to send."),
         Some(text) => ok(json!({ "text": text })),
     }
@@ -205,7 +204,10 @@ fn copied(text: Option<String>) -> Reply {
 
 fn paste_on_mac(text: String) -> Reply {
     paste(text, mac::locked(), |text| {
-        arboard::Clipboard::new()?.set_text(text).context("The Mac's clipboard is busy. Try again.")?;
+        arboard::Clipboard::new()?.set_text(text).with_context(|| format!("The {DEVICE}'s clipboard is busy. Try again."))?;
+        #[cfg(windows)]
+        anyhow::ensure!(!buadive_cursor::remote::Desk::refused(&buadive_cursor::remote::RealDesk::default()),
+            "The text is on your PC's clipboard, but Windows doesn't let Dive paste into the program in front.");
         buadive_cursor::send_hotkey(if cfg!(windows) { "ctrl+v" } else { "cmd+v" })
     })
 }
@@ -213,7 +215,7 @@ fn paste_on_mac(text: String) -> Reply {
 fn paste(text: String, locked: bool, press: impl FnOnce(String) -> anyhow::Result<()>) -> Reply {
     if text.is_empty() { return Reply::error("400 Bad Request", "There is no copied text on this phone."); }
     if text.len() > MAX_CLIPBOARD { return Reply::error("413 Content Too Large", "The copied text is too long to send."); }
-    if locked { return Reply::error("423 Locked", "Your Mac is locked. Unlock it, then paste again."); }
+    if locked { return Reply::error("423 Locked", format!("Your {DEVICE} is locked. Unlock it, then paste again.")); }
     match press(text) {
         Ok(()) => ok(json!({})),
         Err(e) => Reply::error("503 Service Unavailable", format!("{e:#}")),
@@ -234,6 +236,7 @@ pub(super) fn state(phone: &Phone) -> Value {
     // Before the conversation, so a message on its way there is in one of them.
     let queue = QUEUE.state(&phone.desk());
     json!({
+        "system": if cfg!(target_os = "macos") { "mac" } else { "windows" },
         "running": status.running,
         "activity": activity,
         "detail": detail,
@@ -386,7 +389,7 @@ mod tests {
         let _alone = alone().await;
         let phone = phone();
         let state = body(&call(&phone, "GET", "/api/state", "").await);
-        for key in ["running", "activity", "detail", "locked", "thread", "queue", "approval", "speech", "monitors", "screen_sharing", "android_app", "version", "app", "android_version"] {
+        for key in ["system", "running", "activity", "detail", "locked", "thread", "queue", "approval", "speech", "monitors", "screen_sharing", "android_app", "version", "app", "android_version"] {
             assert!(state.as_object().unwrap().contains_key(key), "{key}");
         }
         assert_eq!((&state["activity"], &state["thread"]), (&json!("Ready"), &json!({ "id": null, "turns": [] })));

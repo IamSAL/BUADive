@@ -1,10 +1,9 @@
-use super::Check;
+use super::{Battery, Check, bad, good, power, tailscale};
 use crate::phone::setup;
 use anyhow::{Context, Result, bail, ensure};
 use buadive_core::{AppConfig, PhoneMode};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use objc2_core_foundation::CFString;
-use serde_json::Value;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -12,10 +11,6 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{LazyLock, Once};
 use std::time::{Duration, Instant};
-
-/// On battery at this charge or less the Mac may sleep, so it does not run flat.
-const LOW_BATTERY: u8 = 20;
-const EXPIRES_SOON_DAYS: i64 = 30;
 
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
@@ -225,18 +220,6 @@ fn output(program: &str, args: &[&str]) -> String {
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned()).unwrap_or_default()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Battery {
-    in_use: bool,
-    percent: u8,
-}
-
-impl Battery {
-    fn is_low(self) -> bool {
-        self.in_use && self.percent <= LOW_BATTERY
-    }
-}
-
 /// Reads `pmset -g batt`. `None` on a Mac without a battery.
 fn battery(report: &str) -> Option<Battery> {
     let before = report.lines().find(|line| line.contains("InternalBattery"))?.split_once('%')?.0;
@@ -310,42 +293,11 @@ pub fn checks(config: &AppConfig) -> Vec<Check> {
     found
 }
 
-fn good(text: &str) -> Check {
-    Check { ok: true, text: text.into() }
-}
-
-fn bad(text: impl Into<String>) -> Check {
-    Check { ok: false, text: text.into() }
-}
-
 /// `None` when Tailscale is not installed.
 fn tailscale_status() -> Option<String> {
     ["/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
         .into_iter().find(|path| std::path::Path::new(path).is_file())
         .map(|path| output(path, &["status", "--json", "--peers=false"]))
-}
-
-fn tailscale(status: Option<&str>, now: DateTime<Utc>) -> Check {
-    let Some(status) = status else { return bad("Tailscale isn't installed on this Mac. Install it and sign in.") };
-    let status: Value = serde_json::from_str(status).unwrap_or_default();
-    match status["BackendState"].as_str() {
-        Some("Running") => {}
-        Some("NeedsLogin") => return bad("Tailscale is signed out. Open it and sign in."),
-        Some("NeedsMachineAuth") => return bad("Tailscale is waiting for approval of this Mac. Approve it in the Tailscale admin console."),
-        _ => return bad("Tailscale isn't connected. Open it and turn it on."),
-    }
-    // Absent when key expiry is turned off.
-    let Some(expiry) = status["Self"]["KeyExpiry"].as_str().and_then(|time| time.parse::<DateTime<Utc>>().ok()) else {
-        return good("Tailscale is connected");
-    };
-    if expiry <= now { return bad("Tailscale is signed out. Open it and sign in."); }
-    let when = match (expiry - now).num_days() {
-        0 => "within a day".into(),
-        1 => "in 1 day".into(),
-        days if days < EXPIRES_SOON_DAYS => format!("in {days} days"),
-        _ => return good("Tailscale is connected"),
-    };
-    bad(format!("Tailscale signs out {when}. Turn off key expiry for this Mac in the Tailscale admin console."))
 }
 
 fn permissions(control: bool, screen: bool) -> Vec<Check> {
@@ -381,14 +333,6 @@ fn sleep(keep_awake: bool, lid_may_close: bool, settings: &str, lid: &str) -> Ve
         found.push(bad("This Mac falls asleep when nobody uses it. Turn on Keep this Mac awake."));
     }
     found
-}
-
-fn power(battery: Battery) -> Check {
-    match battery {
-        Battery { in_use: false, .. } => good("Plugged in"),
-        low if low.is_low() => bad(format!("The battery is at {}%, so this Mac may sleep. Plug in to stay reachable.", low.percent)),
-        _ => bad("On battery. Plug in to stay reachable."),
-    }
 }
 
 /// Reads `netstat -an`. Connecting would start Screen Sharing just to ask.
@@ -520,23 +464,6 @@ mod tests {
         assert!(wake_prompt(None, Some(&existing)).contains(&existing));
         assert_eq!(repeating_events("Scheduled power events:\n [0]  wake at 12/31/2026 11:00:00 by 'pmset'\n"), None);
         assert_eq!(repeating_events(""), None);
-    }
-
-    #[test]
-    fn tailscale_warns_before_it_signs_out() {
-        let now = "2030-01-01T12:00:00Z".parse().unwrap();
-        let running = |expiry: &str| tailscale(Some(&format!(r#"{{"BackendState":"Running","Self":{{"KeyExpiry":"{expiry}"}}}}"#)), now);
-        assert!(running("2030-01-08T13:00:00Z").text.starts_with("Tailscale signs out in 7 days."));
-        assert!(running("2030-01-02T13:00:00Z").text.contains("in 1 day."));
-        assert!(running("2030-01-01T13:00:00Z").text.contains("within a day."));
-        assert!(running("2029-12-31T12:00:00Z").text.contains("signed out"));
-        assert!(running("2030-03-01T12:00:00Z").ok);
-        assert!(tailscale(Some(r#"{"BackendState":"Running","Self":{}}"#), now).ok, "key expiry is off");
-        for (status, says) in [(Some(r#"{"BackendState":"NeedsLogin"}"#), "signed out"),
-            (Some(r#"{"BackendState":"Stopped"}"#), "isn't connected"), (Some(""), "isn't connected"), (None, "isn't installed")] {
-            let check = tailscale(status, now);
-            assert!(!check.ok && check.text.contains(says), "{}", check.text);
-        }
     }
 
     #[test]

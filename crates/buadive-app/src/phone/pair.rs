@@ -5,6 +5,7 @@ use super::{Answer, Reply};
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use buadive_core::DEVICE;
 use parking_lot::Mutex;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -41,7 +42,8 @@ struct Paired {
     last_used: Option<i64>,
     /// SHA-256 of each cookie this phone holds: its browser's and its Android app's.
     tokens: Vec<String>,
-    /// It has signed in to this Mac once, with the Mac's own name and password.
+    /// It may use the mouse and keyboard. On a Mac it has signed in once with the Mac's own name and
+    /// password, on a PC the user has turned this on in the Phone tab.
     #[serde(default)]
     control: bool,
 }
@@ -90,6 +92,8 @@ struct Handoff {
 struct Inner {
     book: Book,
     saved_at: i64,
+    /// The file still has what was taken from a phone.
+    stale: bool,
     base: Option<String>,
     problem: Option<Problem>,
     looked: Option<Instant>,
@@ -141,6 +145,7 @@ impl Access {
         Here(Arc::clone(self))
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub fn stay_unlocked(&self, wanted: bool) {
         self.near.lock().wanted = wanted;
     }
@@ -197,7 +202,7 @@ impl Access {
             Code { url: format!("{base}/#pair={code}"), left: until.left() }
         });
         let devices = s.book.phones.iter()
-            .map(|p| Device { id: p.id.clone(), name: p.name.clone(), added: p.added, last_used: p.last_used }).collect();
+            .map(|p| Device { id: p.id.clone(), name: p.name.clone(), added: p.added, last_used: p.last_used, control: p.control }).collect();
         Status { problem: s.problem.clone(), code, asking, devices }
     }
 
@@ -227,15 +232,32 @@ impl Access {
         s.book.removed.extend(phone.tokens.into_iter().filter(|t| Some(t) != own));
         let extra = s.book.removed.len().saturating_sub(MAX_REMOVED);
         s.book.removed.drain(..extra);
-        if let Err(e) = self.save(&mut s) {
-            tracing::error!("Removing a phone was not saved, so every phone has to connect again if Dive restarts now: {e:#}");
-            // The old file would let the removed phone back in.
-            let _ = std::fs::remove_file(&self.file);
-            s.saved_at = 0;
-        }
+        self.save_or_drop(&mut s, "Removing a phone");
         drop(s);
         self.changed.send_replace(());
         QUEUE.forget(Some(id));
+    }
+
+    /// For what is taken from a phone, because the old file would give it back.
+    fn save_or_drop(&self, s: &mut Inner, what: &str) {
+        if let Err(e) = self.take_back(s) {
+            tracing::error!("{what} was not saved, so every phone has to connect again if Dive restarts now: {e:#}");
+        }
+    }
+
+    fn take_back(&self, s: &mut Inner) -> Result<()> {
+        let saved = self.save(s);
+        if saved.is_err() {
+            s.saved_at = 0;
+            s.stale = std::fs::remove_file(&self.file).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound);
+        }
+        saved
+    }
+
+    /// Windows neither replaces nor deletes a file while some program reads it, so this is tried until it works.
+    pub fn retry(&self) {
+        let mut s = self.inner.lock();
+        if s.stale { let _ = self.take_back(&mut s); }
     }
 
     /// The paired phone a `Cookie` header belongs to.
@@ -262,20 +284,34 @@ impl Access {
         self.inner.lock().book.phones.iter().any(|p| p.id == visitor.id && p.control)
     }
 
-    /// This Mac accepted the name and password this phone sent.
-    pub fn let_control(&self, visitor: &Visitor) {
+    /// Never at a phone's request: a Mac accepted the name and password it sent, or the user of a PC
+    /// used the switch in the Phone tab.
+    pub fn set_control(&self, id: &str, on: bool) {
         let mut s = self.inner.lock();
-        let Some(phone) = s.book.phones.iter_mut().find(|p| p.id == visitor.id && !p.control) else { return };
-        phone.control = true;
-        if let Err(e) = self.save(&mut s) {
-            tracing::warn!("That a phone may control this Mac was not saved, so it has to sign in again after a restart: {e:#}");
+        let Some(phone) = s.book.phones.iter_mut().find(|p| p.id == id && p.control != on) else { return };
+        phone.control = on;
+        if !on {
+            self.save_or_drop(&mut s, "Taking Control from a phone");
+        } else if let Err(e) = self.save(&mut s) {
+            tracing::warn!("That a phone may control this {DEVICE} was not saved, so it has to be allowed again after a restart: {e:#}");
         }
+        drop(s);
+        self.changed.send_replace(());
     }
 
     /// Returns once this phone is no longer allowed in.
     pub async fn gone(&self, visitor: &Visitor) {
+        self.while_any(|p| p.tokens.contains(&visitor.token)).await;
+    }
+
+    /// Returns once this phone may not control, so at once when it never could.
+    pub async fn control_over(&self, visitor: &Visitor) {
+        self.while_any(|p| p.id == visitor.id && p.control).await;
+    }
+
+    async fn while_any(&self, phone: impl Fn(&Paired) -> bool) {
         let mut changed = self.changed.subscribe();
-        while self.inner.lock().book.phones.iter().any(|p| p.tokens.contains(&visitor.token)) {
+        while self.inner.lock().book.phones.iter().any(&phone) {
             if changed.changed().await.is_err() { return; }
         }
     }
@@ -311,7 +347,7 @@ impl Access {
         if s.code.take_if(|(right, until)| right == code && !until.passed() && watched).is_none() {
             s.wrong.entry(from).or_insert((0, now)).0 += 1;
             return Reply::json("410 Gone", json!({
-                "error": "This code has expired. Scan the new one in Dive on your Mac, under Settings, Phone.", "reason": "expired",
+                "error": format!("This code has expired. Scan the new one in Dive on your {DEVICE}, under Settings, Phone."), "reason": "expired",
             })).into();
         }
         let ask = Ask {
@@ -381,7 +417,7 @@ impl Access {
         if let Err(e) = add(&mut s.book, hash(&token)).and_then(|()| self.save(s)) {
             s.book.phones = before;
             tracing::error!("A phone was not connected: {e:#}");
-            return Err(Reply::error("500 Internal Server Error", "Your Mac couldn't save this phone. Free some disk space, then scan again.").into());
+            return Err(Reply::error("500 Internal Server Error", format!("Your {DEVICE} couldn't save this phone. Free some disk space, then scan again.")).into());
         }
         Ok(cookie(&token, 365 * 24 * 60 * 60))
     }
@@ -389,16 +425,19 @@ impl Access {
     fn save(&self, s: &mut Inner) -> Result<()> {
         write_private(&self.file, &serde_json::to_vec_pretty(&s.book)?)?;
         s.saved_at = chrono::Utc::now().timestamp_millis();
+        s.stale = false;
         Ok(())
     }
 
     #[cfg(test)]
     pub fn age(&self, by: Duration) {
+        // On Windows no `Instant` is older than the last start of the PC.
+        let age = |until: &mut Until| until.0 = until.0.checked_sub(by).unwrap_or_else(Instant::now);
         let mut s = self.inner.lock();
-        if let Some((_, until)) = &mut s.code { until.0 -= by; }
-        for ask in &mut s.asks { ask.until.0 -= by; }
-        for handoff in &mut s.handoffs { handoff.until.0 -= by; }
-        for download in &mut s.downloads { download.until.0 -= by; }
+        if let Some((_, until)) = &mut s.code { age(until); }
+        for ask in &mut s.asks { age(&mut ask.until); }
+        for handoff in &mut s.handoffs { age(&mut handoff.until); }
+        for download in &mut s.downloads { age(&mut download.until); }
         for (_, since) in s.wrong.values_mut() { *since -= by; }
     }
 
@@ -420,9 +459,9 @@ impl Access {
 
 pub(super) fn refused(removed: bool) -> Answer {
     let (error, reason) = if removed {
-        ("This phone was removed in Dive on your Mac. To connect again, scan the code under Settings, Phone.", "removed")
+        (format!("This phone was removed in Dive on your {DEVICE}. To connect again, scan the code under Settings, Phone."), "removed")
     } else {
-        ("Scan the code in Dive on your Mac, under Settings, Phone.", "unpaired")
+        (format!("Scan the code in Dive on your {DEVICE}, under Settings, Phone."), "unpaired")
     };
     Reply::json("401 Unauthorized", json!({ "error": error, "reason": reason })).into()
 }
@@ -437,11 +476,16 @@ pub(super) fn write_private(file: &Path, body: &[u8]) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let part = file.with_extension("part");
     let _ = std::fs::remove_file(&part);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut out = options.open(&part)?;
+    #[cfg(windows)]
+    let mut out = super::pc::create_private(&part)?;
+    #[cfg(not(windows))]
+    let mut out = {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.open(&part)?
+    };
     out.write_all(body)?;
     out.sync_all()?;
     drop(out);

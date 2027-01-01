@@ -59,9 +59,9 @@ export class Pipe {
 
   send(...parts) { this.frame(2, Buffer.concat(parts.map(p => Buffer.from(p)))); }
 
-  close(code) {
+  close(code, why = '') {
     if (this.ended) return;
-    this.frame(8, u16(code));
+    this.frame(8, Buffer.concat([u16(code), Buffer.from(why)]));
     this.socket.end();
     this.ended = true;
     this.wake?.();

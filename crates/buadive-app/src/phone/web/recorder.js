@@ -1,6 +1,7 @@
 // Records speech, and keeps every message on the phone until the Mac has it or it is thrown away.
 import { ApiError } from '/assets/net.js';
 import { Voice } from '/assets/talk.js';
+import { device } from '/assets/system.js';
 export const LIMIT = 120;
 const RATE = 16000, SHORTEST = .4;
 /** Seconds after letting go that still count, and seconds before pressing that do. */
@@ -96,7 +97,7 @@ export class Outbox {
       // The Mac may have heard it already. Only the first try counts on that.
       if (take && !old.includes(m) && this.list.includes(m) && !this.paused) { m.take = null; mine.sent = m.tried = m.taking = true; try { taken = await take(abort); } finally { m.taking = false; } }
       if (m.text === undefined && !taken && !old.includes(m)) try { sound = await pcm(m); } catch (e) { console.warn(e); throw new ApiError(UNREADY, 400); }
-      if (old.includes(m)) this.fail(old, "Your Mac couldn't be reached for a while.");
+      if (old.includes(m)) this.fail(old, `Your ${device} couldn't be reached for a while.`);
       else if (m.text === undefined && !taken && !sound) m.unsure ? this.drop(m.id) : this.fail([m], null, 'silence');
       else if (taken || this.list.includes(m) && !this.paused) {
         if (!taken) { mine.sent = m.tried = true; await this.send(m, sound, abort); } this.tries = 0; this.renew(); m.full = m.stuck = false; m.sentAt = Date.now();

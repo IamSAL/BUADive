@@ -1,7 +1,7 @@
 // The Mac's own files always win. The copies kept here only open Dive when the Mac can't be reached.
 const KEPT = 'dive', PATIENCE = 4000;
 let stuck = 0;
-const FILES = ['/', '/manifest.webmanifest', ...['app.css', 'start.js', 'app.js', 'ui.js', 'net.js', 'recorder.js', 'talk.js', 'speech.js', 'zoom.js', 'tap.js', 'live.css', 'live.js', 'keys.js', 'fast.js', 'trackpad.js', 'fingers.js', 'favicon.png', 'icon-192.png', 'inter-regular.woff2', 'inter-semibold.woff2'].map(f => '/assets/' + f)];
+const FILES = ['/', '/manifest.webmanifest', ...['app.css', 'start.js', 'app.js', 'system.js', 'ui.js', 'net.js', 'recorder.js', 'talk.js', 'speech.js', 'zoom.js', 'tap.js', 'live.css', 'live.js', 'keys.js', 'fast.js', 'trackpad.js', 'fingers.js', 'favicon.png', 'icon-192.png', 'inter-regular.woff2', 'inter-semibold.woff2'].map(f => '/assets/' + f)];
 
 self.addEventListener('install', e => {
   self.skipWaiting(); e.waitUntil(caches.open(KEPT).then(c => Promise.all(FILES.map(f => fresh(f, c)))));

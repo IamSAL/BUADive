@@ -14,7 +14,6 @@ mod panel;
 pub mod panel;
 #[cfg(unix)]
 mod placement;
-#[cfg(target_os = "macos")]
 pub mod remote;
 pub mod screenshot;
 pub mod som;
