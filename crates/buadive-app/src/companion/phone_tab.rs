@@ -91,10 +91,10 @@ struct Follow {
 
 impl Follow {
     /// The new status, and whether a phone started asking. Reading keeps codes alive, so a hidden tab
-    /// only reads until the code it last showed has run out: that phone may still ask. The window clears
-    /// parts of what it shows by itself, so an open tab hears an unchanged status again every second.
-    fn read(&mut self, shown: bool, now: Instant, status: impl FnOnce() -> Status) -> Option<(Status, bool)> {
-        if !shown && self.last.asking.is_none() && self.code_until.is_none_or(|until| now >= until) {
+    /// only reads until the code it last showed has run out, or when a phone asks without one. The window
+    /// clears parts of what it shows by itself, so an open tab hears an unchanged status again every second.
+    fn read(&mut self, shown: bool, asking: bool, now: Instant, status: impl FnOnce() -> Status) -> Option<(Status, bool)> {
+        if !shown && !asking && self.last.asking.is_none() && self.code_until.is_none_or(|until| now >= until) {
             return None;
         }
         let mut status = status();
@@ -119,7 +119,7 @@ impl Watch {
 
     pub(super) fn tick(&mut self, config: &AppConfig, changed: bool) {
         let shown = SHOWN.load(Ordering::Relaxed) && self.handle.is_visible() && self.handle.is_minimized() != Some(true);
-        if let Some((status, asks)) = self.follow.read(shown, Instant::now(), setup::status) {
+        if let Some((status, asks)) = self.follow.read(shown, setup::asking(), Instant::now(), setup::status) {
             if asks { self.handle.open(); }
             self.handle.update(move |s, tx| {
                 s.show_phone_status(status, asks);
@@ -543,6 +543,11 @@ fn question(asking: &Asking, k: &Kit) -> El {
     col().w_full().max_w(CODE_SIZE).items_center().gap(12.0)
         .child(strong("A phone wants to connect").font(inter_style(15.0, 600.0).lh(20.0)))
         .child(note(asking.name.clone()).align(rune::Align::Center).wrap_anywhere().max_lines(2))
+        .children(asking.page.as_deref().map(|page| {
+            let computer = page.trim_start_matches("https://").split('.').next().unwrap_or_default();
+            note(format!("It asks from Dive's page on {computer}, which could then use this computer too."))
+                .align(rune::Align::Center).wrap_anywhere()
+        }))
         .child(text(format!("{:02}", asking.number)).font(inter_style(60.0, 600.0).lh(64.0)).color(text_primary()))
         .child(note("Allow it only if your phone shows the same number.").align(rune::Align::Center))
         .child(row().gap(8.0)
@@ -749,7 +754,10 @@ pub(super) fn preview(s: &mut CompanionState, state: &str) {
         s.phone.status.code = code("https://192.168.1.24:8789/#pair=Yb7kQ2mVx9LpRt4sWc8NfA");
     };
     match state {
-        "asking" => s.phone.status.asking = Some(Asking { id: "a".into(), name: "OnePlus 13".into(), number: 7 }),
+        "asking" => s.phone.status.asking = Some(Asking { id: "a".into(), name: "OnePlus 13".into(), number: 7, page: None }),
+        "asking-page" => s.phone.status.asking = Some(Asking {
+            id: "a".into(), name: "OnePlus 13".into(), number: 7, page: Some("https://mac-mini.tail1234.ts.net:8443".into()),
+        }),
         "off" => {
             s.cfg_snapshot.phone_page = false;
             s.phone.status.devices = vec![phone(0, "OnePlus", Some(now))];
@@ -792,7 +800,7 @@ pub(super) fn preview(s: &mut CompanionState, state: &str) {
 mod tests {
     use super::*;
 
-    const STATES: [&str; 17] = ["", "asking", "off", "risk", "wifi", "moved", "offline", "missing", "stopped", "failed",
+    const STATES: [&str; 18] = ["", "asking", "asking-page", "off", "risk", "wifi", "moved", "offline", "missing", "stopped", "failed",
         "starting", "full", "picker", "waking", "unlocked", "allowing", "unknown"];
 
     fn window(state: &'static str, size: (f32, f32)) -> rune::Runtime<CompanionState> {
@@ -872,10 +880,10 @@ mod tests {
         let mut rt = window("", (780.0, 520.0));
         rt.update(|s, _| { s.tab = ActiveTab::Timeline; s.setup_page = Some(1); s.menu_open = true; });
         settle(&mut rt);
-        let asking = Asking { id: "a".into(), name: "Phone".into(), number: 4 };
+        let asking = Asking { id: "a".into(), name: "Phone".into(), number: 4, page: Some("https://mac-mini.tail1234.ts.net:8443".into()) };
         rt.update(|s, _| s.show_phone_status(Status { asking: Some(asking), ..Status::default() }, true));
         settle(&mut rt);
-        assert!(shows(&rt, "A phone wants to connect") && shows(&rt, "04"));
+        assert!(shows(&rt, "A phone wants to connect") && shows(&rt, "04") && shows(&rt, "page on mac-mini,"));
         let (_, bottom) = rt.find("phone-allow").unwrap();
         assert!(bottom < 520.0, "Allow is in sight in the smallest window");
         click(&mut rt, "phone-allow");
@@ -966,16 +974,17 @@ mod tests {
         let start = Instant::now();
         let at = |secs| start + Duration::from_secs(secs);
         let code = |left| Status { code: Some(setup::Code { url: "u".into(), left: Duration::from_millis(left) }), ..Status::default() };
-        let asking = |id: &str| Status { asking: Some(Asking { id: id.into(), name: "Phone".into(), number: 1 }), ..Status::default() };
+        let asking = |id: &str| Status { asking: Some(Asking { id: id.into(), name: "Phone".into(), number: 1, page: None }), ..Status::default() };
         let mut follow = Follow::default();
-        assert!(follow.read(false, start, || panic!("a tab never shown makes no codes")).is_none());
-        assert!(follow.read(true, start, || code(300_000)).is_some());
-        assert!(follow.read(true, start, || code(300_900)).is_none(), "redraws once a second");
-        assert_eq!(follow.read(false, at(299), || asking("a")).map(|(_, asks)| asks), Some(true));
-        assert!(follow.read(false, at(301), || asking("a")).is_none(), "asks once");
-        assert_eq!(follow.read(false, at(302), || asking("b")).map(|(_, asks)| asks), Some(true));
-        assert_eq!(follow.read(false, at(303), Status::default).map(|(_, asks)| asks), Some(false));
-        assert!(follow.read(false, at(304), || panic!("the code has run out")).is_none());
+        assert!(follow.read(false, false, start, || panic!("a tab never shown makes no codes")).is_none());
+        assert!(follow.read(true, false, start, || code(300_000)).is_some());
+        assert!(follow.read(true, false, start, || code(300_900)).is_none(), "redraws once a second");
+        assert_eq!(follow.read(false, false, at(299), || asking("a")).map(|(_, asks)| asks), Some(true));
+        assert!(follow.read(false, false, at(301), || asking("a")).is_none(), "asks once");
+        assert_eq!(follow.read(false, false, at(302), || asking("b")).map(|(_, asks)| asks), Some(true));
+        assert_eq!(follow.read(false, false, at(303), Status::default).map(|(_, asks)| asks), Some(false));
+        assert!(follow.read(false, false, at(304), || panic!("the code has run out")).is_none());
+        assert_eq!(follow.read(false, true, at(305), || asking("c")).map(|(_, asks)| asks), Some(true), "without a code");
     }
 
     #[test]
@@ -984,18 +993,18 @@ mod tests {
         let missing = || Status { problem: Some(Problem::NoTailscale), ..Status::default() };
         let mut follow = Follow::default();
         let mut rt = window("missing", (1140.0, 900.0));
-        assert!(follow.read(true, start, missing).is_some());
-        assert!(follow.read(true, start + Duration::from_millis(120), missing).is_none());
+        assert!(follow.read(true, false, start, missing).is_some());
+        assert!(follow.read(true, false, start + Duration::from_millis(120), missing).is_none());
 
         // Off and on again before the server looks at the settings changes nothing for it.
         click(&mut rt, "sw-phone-page");
         click(&mut rt, "sw-phone-page");
         assert!(shows(&rt, "Getting a code"));
-        let (status, asks) = follow.read(true, start + Duration::from_secs(2), missing).expect("the window hears it again");
+        let (status, asks) = follow.read(true, false, start + Duration::from_secs(2), missing).expect("the window hears it again");
         rt.update(|s, _| s.show_phone_status(status, asks));
         settle(&mut rt);
         assert!(!asks && shows(&rt, &format!("Tailscale isn't on this {DEVICE}")));
-        assert!(follow.read(false, start + Duration::from_secs(9), || panic!("nobody is looking")).is_none());
+        assert!(follow.read(false, false, start + Duration::from_secs(9), || panic!("nobody is looking")).is_none());
     }
 
     #[test]

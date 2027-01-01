@@ -25,8 +25,8 @@ after(() => browser.close());
 afterEach(async () => { await context.close(); mac.fast?.stop(); mac.pipes.forEach(p => p.socket.destroy()); await mock.close(); assert.deepEqual(problems, []); });
 
 /** Runs in the page first: a microphone that hums, a clipboard, and a note of what gave the text field its focus. */
-function phone() {
-  localStorage.setItem('dive.prefs', JSON.stringify({ setup: true, pad: false }));
+function phone(land) {
+  localStorage.setItem('dive.prefs', JSON.stringify({ setup: true, pad: false, land }));
   navigator.mediaDevices.getUserMedia = async () => { const c = new AudioContext(), o = c.createOscillator(), out = c.createMediaStreamDestination(); o.connect(out); o.start(); return out.stream; };
   Object.defineProperty(navigator, 'clipboard', { value: { readText: async () => 'from the phone' } });
   window.focused = [];
@@ -34,7 +34,7 @@ function phone() {
   HTMLTextAreaElement.prototype.focus = function (o) { window.focused.push(window.event?.type); focus.call(this, o); };
 }
 
-async function open({ size: [width, height] = [393, 852], scale = 2, monitors = TWO, clock = false, fast = false, state = {} } = {}) {
+async function open({ size: [width, height] = [393, 852], scale = 2, monitors = TWO, clock = false, fast = false, land = false, state = {} } = {}) {
   mac = new FakeMac(); mock = new Mock(); problems = [];
   if (fast) { mac.fast = new FakeControl(); monitors = mac.fast.monitors; }
   Object.assign(mock.state, state);
@@ -43,7 +43,7 @@ async function open({ size: [width, height] = [393, 852], scale = 2, monitors = 
   mock.upgrade = (q, socket) => !['/api/vnc', '/api/control'].includes(q.url) ? others(q, socket) : mock.down || !mock.paired ? socket.destroy() : mac.upgrade(q, socket);
   const port = await mock.listen(18850);
   context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: scale, hasTouch: true, isMobile: true, userAgent: ANDROID, serviceWorkers: 'block' });
-  await context.addInitScript(phone);
+  await context.addInitScript(phone, land);
   page = await context.newPage(); page.setDefaultTimeout(8000);
   if (clock) await page.clock.install();
   page.on('pageerror', e => problems.push(e.message));
@@ -67,7 +67,7 @@ const hide = on => page.evaluate(on => { Object.defineProperty(document, 'hidden
 const size = (width, height) => page.setViewportSize({ width, height }).then(() => sleep(250));
 const label = () => page.locator('[data-act=zoom]').textContent();
 /** Where a pixel of the Mac is on the phone. */
-const where = (x, y) => page.evaluate(([x, y]) => { const c = document.querySelector('.vnc-stage canvas'), r = c.getBoundingClientRect(); return [r.left + x * r.width / c.width, r.top + y * r.height / c.height, r.width / c.width]; }, [x, y]);
+const where = (x, y) => page.evaluate(([x, y]) => { const c = document.querySelector('.vnc-stage canvas'), r = c.getBoundingClientRect(); if (c.closest('.turned')) return [r.right - y * r.width / c.height, r.top + x * r.height / c.width, r.height / c.width]; return [r.left + x * r.width / c.width, r.top + y * r.height / c.height, r.width / c.width]; }, [x, y]);
 
 async function signIn(password = mac.password) {
   await page.getByLabel('Name', { exact: true }).fill(mac.user);
@@ -405,9 +405,10 @@ test('leaving and coming back ten times leaves nothing behind', { timeout: 200_0
   assert.ok(now.canvases - before.canvases < 1, 'megapixels of canvas');
 });
 
-for (const scale of [2, 2.6, 3]) test(`clicks are exact at ${scale} pixels to the point, also with the page zoomed`, async () => {
-  await open({ scale });
+for (const [scale, land] of [[2], [2.6], [3], [2.6, true]]) test(`clicks are exact at ${scale} pixels to the point, also with the page zoomed${land ? ', in landscape' : ''}`, async () => {
+  await open({ scale, land });
   await live();
+  assert.equal(await page.locator('.turned').count(), +!!land);
   for (const zoomed of [1, 1.7]) {
     await touch.send('Emulation.setPageScaleFactor', { pageScaleFactor: zoomed });
     await sleep(200);
@@ -626,4 +627,26 @@ test('pictures to look at', { skip: !process.env.SHOTS, timeout: 200_000 }, asyn
     mac.pipe.socket.destroy(); await see('The live screen stopped'); await shot('lost');
     mock.state.locked = false; mac.mode = 'off'; await tap('Reconnect'); await see('Screen Sharing is off'); await shot('off');
   }
+});
+
+test('Control hops from a Mac to a PC, and nothing typed goes to the one before', async () => {
+  await open({ fast: true, state: { control: true } });
+  const other = new Mock(), office = new FakeMac(), rest = other.upgrade.bind(other);
+  office.fast = new FakeControl(); other.phone.mac = 'Office PC'; other.state.control = true; Object.assign(other.state, PC); other.state.monitors = office.fast.monitors;
+  other.upgrade = (q, socket) => ['/api/vnc', '/api/control'].includes(q.url) ? office.upgrade(q, socket) : rest(q, socket);
+  await other.listen(18880); other.knows(mock);
+  try {
+    await context.addCookies([{ name: 'dive', value: '1', domain: '127.0.0.1', path: '/', httpOnly: true, sameSite: 'Strict' }]);
+    await context.addInitScript(all => localStorage.setItem('dive.computers', JSON.stringify(all)), [{ base: mock.base, name: 'Mac mini' }, { base: other.base, name: 'Office PC' }]);
+    await page.reload(); await tap('Control Mac mini'); await page.locator('.vnc-video').waitFor(); await tapable();
+    await tap('Space'); await until(() => mac.fast.events.some(e => e.k === 'Space'), 'Space on the first');
+    await page.locator('.whoami').tap(); await page.locator('.sheet .pc').filter({ hasText: 'Office PC' }).tap();
+    await page.locator('.whoami', { hasText: 'Office PC' }).waitFor(); await page.locator('.vnc-video').waitFor(); await tapable();
+    const before = mac.fast.events.length; await tap('Esc'); await until(() => office.fast.events.some(e => e.k === 'Esc'), 'Esc on the second');
+    assert.ok(!office.fast.events.some(e => e.k === 'Space')); assert.ok(!mac.fast.events.slice(before).some(e => e.k === 'Esc'));
+    await tap('Keys'); await button('Ctrl').waitFor(); assert.equal(await page.getByText('⌘').count(), 0, 'the keys of a PC'); await tap('Done');
+    assert.equal(await page.locator('.vnc').count(), 1); assert.equal(await page.locator('.lab').textContent(), 'Talk to Office PC');
+    await tap('Lock Office PC'); await until(() => other.state.locked, 'locked'); assert.equal(mock.state.locked, false);
+    await tap('Back'); await page.locator('.home2 .whoami', { hasText: 'Office PC' }).waitFor(); await see('Office PC is locked. Unlock it there');
+  } finally { office.fast.stop(); office.pipes.forEach(p => p.socket.destroy()); await other.close(); }
 });

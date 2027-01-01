@@ -48,6 +48,8 @@
 
     <string name="connected">Connected to your computer</string>
     <string name="reconnecting">Reconnecting to your computer</string>
+    <string name="connected_named">Connected to %1$s</string>
+    <string name="reconnecting_named">Reconnecting to %1$s</string>
     <string name="approval_title">Dive needs your approval</string>
     <string name="approval_hidden">Unlock to see what it wants to do</string>
     <string name="deny">Deny</string>
@@ -56,6 +58,7 @@
     <string name="finished_title">Dive finished</string>
     <string name="finished_hidden">Unlock to see the answer</string>
     <string name="lost_title">Lost connection to your computer</string>
+    <string name="lost_named">Lost connection to %1$s</string>
     <string name="lost_text">It may be asleep or offline. Dive will reconnect by itself.</string>
     <string name="answered_title">Already answered</string>
     <string name="answered_text">It no longer needs an answer. Open Dive to see what happened.</string>

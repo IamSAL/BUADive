@@ -24,12 +24,14 @@ pub struct Code {
     pub left: Duration,
 }
 
-/// A phone that scanned the code and waits for an answer on the Mac.
+/// A phone that waits for an answer on this computer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Asking {
     pub id: String,
     pub name: String,
     pub number: u8,
+    /// The address of the other computer whose page it used to ask.
+    pub page: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +72,11 @@ pub(super) static ACCESS: LazyLock<Arc<Access>> = LazyLock::new(|| {
 /// Cheap enough for every frame. Codes only exist while this is being called and nothing is wrong.
 pub fn status() -> Status {
     ACCESS.status()
+}
+
+/// Whether a phone asks, which may also happen without a code. Unlike [`status`] it keeps no code alive.
+pub fn asking() -> bool {
+    ACCESS.asking()
 }
 
 pub fn answer(id: &str, allow: bool) {

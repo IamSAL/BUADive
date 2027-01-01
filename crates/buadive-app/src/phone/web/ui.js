@@ -8,6 +8,7 @@ export const I = {
   pad: svg('<path d="M6 4l12.500 7.200-5.600 1.500-2.700 5.300z"/>'), touch: svg('<path d="M9.500 12.500V5.700a1.700 1.700 0 0 1 3.400 0v5l4.300.9a2.300 2.300 0 0 1 1.800 2.500l-.5 3.900a3 3 0 0 1-3 2.600h-3.200a3.500 3.500 0 0 1-2.900-1.500l-3-4.400a1.500 1.500 0 0 1 2.300-1.900z"/>'), space: svg('<path d="M4 10v4.500h16V10"/>'),
   esc: svg('<path d="M9 5H5v4M5 5l7 7"/><path d="M12 5.200A7 7 0 1 1 5.200 13"/>'), cmd: svg('<path d="M9 9h6v6H9zM9 9H6.500A2.500 2.500 0 1 1 9 6.500zM15 9V6.500A2.500 2.500 0 1 1 17.500 9zM15 15h2.500a2.500 2.500 0 1 1-2.500 2.500zM9 15v2.500A2.500 2.500 0 1 1 6.500 15z"/>'), send: svg('<path d="M12 19V5M6 11l6-6 6 6"/>'),
   play: svg('<path d="M8 5.500v13l10.500-6.500z"/>'), recent: svg('<path d="M4 6v4.500h4.500"/><path d="M4.500 10.500a8 8 0 1 1-.3 4"/><path d="M12 8v4.500l3 1.800"/>'), star: svg('<path d="M12 4l2.500 5.100 5.600.8-4 3.900.9 5.600-5-2.600-5 2.600.9-5.600-4-3.900 5.600-.8z"/>'), clip: svg('<path d="M9 5H7a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/><rect x="9" y="3.500" width="6" height="3.500" rx="1.200"/>'),
+  pc: svg('<rect x="3" y="5" width="18" height="12" rx="2"/><path d="M9 20.500h6"/>'), plus: svg('<path d="M12 5v14M5 12h14"/>'),
   dots: svg('<path d="M12 5.500v.1M12 12v.1M12 18.500v.1" stroke-width="2.600"/>'), fold: svg('<path d="M6 9l6 6 6-6"/>'),
   edit: svg('<path d="M5 19l.8-3.800L16 5l3 3L8.800 18.200z"/>'), speak: svg('<path d="M5 9.500v5h3l4.500 4v-13L8 9.500zM16 9a4.200 4.200 0 0 1 0 6"/>'), next: svg('<path d="M9 5l7 7-7 7"/>'), up: svg('<path d="M12 15V4M8 8l4-4 4 4M5 14v5h14v-5"/>'), down: svg('<path d="M12 4v11M8 11l4 4 4-4M5 14v5h14v-5"/>'), phone: svg('<rect x="7" y="3" width="10" height="18" rx="2.500"/><path d="M11 18h2"/>'), check: svg('<path d="M5 12.500l4.500 4.500L19 7.500"/>'), warn: svg('<path d="M12 4l9 15.500H3zM12 10v4M12 16.800v.1"/>'), lines: svg('<path d="M5 7h14M5 12h10M5 17h12"/>') };
 export const ARROW = '<svg viewBox="58 40 340 420" aria-hidden="true"><path fill="url(#dive)" d="M334 65C356 50 381 66 379 92 372 211 353 322 328 424 321 452 287 453 276 429L234 331C229 319 219 312 206 313L105 321C75 323 61 293 82 273 160 196 243 127 334 65Z"/><g class="eyes" fill="#09090b"><rect x="257" y="125" width="39" height="64" rx="19.500"/><rect x="312" y="125" width="39" height="64" rx="19.500"/></g></svg>';
@@ -33,6 +34,11 @@ export function ago(at) {
   if (min < 60) return `${min} min ago`;
   if (min < 24 * 60) return `${many(Math.floor(min / 60), 'hour')} ago`;
   return new Date(at).toLocaleDateString('en-GB', { day: 'numeric', month: 'long' });
+}
+/** The day, or the time when that is today. `whole` gives both. */
+export function since(at, whole) {
+  const d = new Date(at), days = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(at).setHours(0, 0, 0, 0)) / 864e5), time = d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  const day = days < 1 ? 'today' : days === 1 ? 'yesterday' : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'long' }); return whole ? `${day}, ${time}` : days < 1 ? time : day;
 }
 
 const ua = navigator.userAgent;

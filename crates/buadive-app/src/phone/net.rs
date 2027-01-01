@@ -4,8 +4,9 @@ use super::setup::Problem;
 use anyhow::{Context, Result, ensure};
 use buadive_core::{AppConfig, DEVICE, PhoneMode};
 use chrono::Datelike;
+use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 #[cfg(any(windows, test))]
 use std::ffi::OsString;
@@ -14,9 +15,10 @@ use std::net::UdpSocket;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
+use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
@@ -24,6 +26,9 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObj
 const PUBLIC_PORT: u16 = 8443;
 /// A command that changes Tailscale's settings isn't repeated sooner than this.
 const PUBLISH_AGAIN: Duration = Duration::from_secs(60);
+/// How long other computers have to say that they run Dive.
+const HELLO_TIME: Duration = Duration::from_secs(3);
+pub(super) const MAX_HELLO: usize = 4 * 1024;
 
 /// The part of this Mac the server depends on. Tests bring their own.
 pub(super) struct Machine {
@@ -35,6 +40,8 @@ pub(super) struct Machine {
     /// nothing is connected to there, because it would be someone else's program.
     pub screen_sharing: Option<SocketAddr>,
     pub network: Arc<dyn Fn() -> Option<Network> + Send + Sync>,
+    /// What `/api/hello` says at a base address.
+    pub hello: Arc<dyn Fn(String) -> BoxFuture<'static, Option<Value>> + Send + Sync>,
     pub published: Mutex<Option<(Instant, Problem)>>,
 }
 
@@ -51,6 +58,7 @@ impl Machine {
             wifi_port: 8789,
             screen_sharing: cfg!(target_os = "macos").then(|| SocketAddr::from(([127, 0, 0, 1], 5900))),
             network: Arc::new(network),
+            hello: Arc::new(|base| Box::pin(hello(base))),
             published: Mutex::new(None),
         }
     }
@@ -100,6 +108,18 @@ impl Route {
     pub fn base(&self) -> String {
         format!("https://{}", self.host)
     }
+
+    /// The part all computers of this tailnet share, with the port. `None` on Wi-Fi.
+    pub fn tailnet(&self) -> Option<&str> {
+        matches!(self.via, Via::Tailscale(_)).then(|| self.host.split_once('.'))?.map(|(_, net)| net)
+    }
+
+    /// Whether `origin` is Dive's page on another computer of this tailnet.
+    pub fn sibling(&self, origin: &str) -> bool {
+        let Some((name, net)) = origin.strip_prefix("https://").and_then(|host| host.split_once('.')) else { return false };
+        Some(net) == self.tailnet() && origin != self.base()
+            && !name.is_empty() && name.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+    }
 }
 
 pub(super) async fn route(machine: &Machine, wanted: &Wanted) -> Result<Option<Route>, Problem> {
@@ -140,6 +160,68 @@ async fn tailscale(machine: &Machine) -> Result<Route, Problem> {
     publish(machine, program, &host).await?;
     let bind = SocketAddr::from(([127, 0, 0, 1], machine.tailscale_port));
     Ok(Route { bind, host, via: Via::Tailscale(login.to_owned()) })
+}
+
+/// The user's other computers in this tailnet: address, name and whether each is online. Those of other
+/// people, also ones they share, are left out.
+async fn peers(machine: &Machine, route: &Route) -> Result<Vec<(String, String, bool)>> {
+    let program = machine.tailscale.iter().find(|p| p.is_file()).context("Tailscale is gone")?;
+    let status: Value = serde_json::from_slice(&run(program, &["status", "--json"], HELLO_TIME).await?)?;
+    let me = &status["Self"]["UserID"];
+    ensure!(!me.is_null(), "Tailscale is off");
+    Ok(status["Peer"].as_object().into_iter().flat_map(|peers| peers.values())
+        .filter(|peer| peer["UserID"] == *me && peer["ShareeNode"] != true)
+        .filter_map(|peer| {
+            let host = peer["DNSName"].as_str()?.trim_end_matches('.').to_ascii_lowercase();
+            let name = peer["HostName"].as_str().filter(|name| !name.is_empty()).unwrap_or(host.split('.').next()?);
+            Some((format!("https://{host}:{PUBLIC_PORT}"), name.to_owned(), peer["Online"] == true))
+        })
+        .filter(|(base, ..)| route.sibling(base)).collect())
+}
+
+/// Whether `page` comes from another computer of the same user.
+pub(super) async fn own(machine: &Machine, route: &Route, page: &str) -> Result<bool> {
+    Ok(peers(machine, route).await?.iter().any(|(base, ..)| base == page))
+}
+
+/// The user's other computers that run Dive, by name. `old` are those whose Dive can't be added yet.
+pub(super) async fn computers(machine: &Machine, route: &Route) -> Vec<Value> {
+    if route.tailnet().is_none() { return Vec::new(); }
+    let peers = peers(machine, route).await.unwrap_or_else(|e| {
+        tracing::warn!("Tailscale didn't say which computers there are: {e:#}");
+        Vec::new()
+    });
+    let mut asked = JoinSet::new();
+    for (base, host, _) in peers.into_iter().filter(|(.., online)| *online) {
+        let hello = (machine.hello)(base.clone());
+        asked.spawn(async move {
+            let about = tokio::time::timeout(HELLO_TIME, hello).await.ok()??;
+            if about["old"] == true { return Some(json!({ "base": base, "name": host, "os": null, "old": true })); }
+            let (name, os) = (about["name"].as_str()?.trim(), about["os"].as_str()?);
+            if about["dive"] != true || name.is_empty() || !["mac", "windows", "linux"].contains(&os) { return None; }
+            Some(json!({ "base": base, "name": name.chars().take(60).collect::<String>(), "os": os }))
+        });
+    }
+    let mut found: Vec<_> = asked.join_all().await.into_iter().flatten().collect();
+    found.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    found
+}
+
+/// A Dive from before there could be several refuses this as it does everything else, which says it is one.
+pub(super) async fn hello(base: String) -> Option<Value> {
+    static CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
+        reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy().build().ok()
+    });
+    let mut answer = CLIENT.as_ref()?.get(format!("{base}/api/hello")).send().await.ok()?;
+    let status = answer.status().as_u16();
+    if ![200, 401].contains(&status) { return None; }
+    let mut body = Vec::new();
+    while let Some(part) = answer.chunk().await.ok()? {
+        body.extend_from_slice(&part);
+        if body.len() > MAX_HELLO { return None; }
+    }
+    let about: Value = serde_json::from_slice(&body).ok()?;
+    if status == 200 { Some(about) } else { (about["reason"] == "unpaired").then(|| json!({ "old": true })) }
 }
 
 /// Adds Dive's own entry to `tailscale serve` when it is missing.

@@ -1,6 +1,6 @@
 # Using BUA Dive from a phone
 
-One web interface, served by the Mac or Windows app and shown by a phone browser, a home screen web app, or the thin Android app in `android/`.
+One web interface, served by the Mac or Windows app and shown by a phone browser, a home screen web app, or the thin Android app in `android/`. Over Tailscale the same page can also use the user's other computers, see [Several computers](#several-computers).
 
 Where this says Mac, it means a PC as well. What is different there is in [On a Windows PC](#on-a-windows-pc).
 
@@ -21,9 +21,9 @@ On Windows:
 
 ## Who may do what
 
-- Public: `GET /`, `/assets/*`, `/manifest.webmanifest`, `/sw.js`, `POST /api/pair`, `GET /api/pair/{id}`.
+- Public: `GET /`, `/assets/*`, `/manifest.webmanifest`, `/sw.js`, `POST /api/pair`, `GET /api/pair/{id}`, and over Tailscale `GET /api/hello`.
 - Everything else needs the `dive` cookie of a paired phone: `401 {"error","reason":"unpaired"}` otherwise. A phone removed on the Mac gets `"reason":"removed"`.
-- Every `POST` needs the header `X-Dive: 1`. Every WebSocket needs an `Origin` equal to its own `Host`. `Host` must be a name this listener is known by.
+- Every `POST` needs the header `X-Dive: 1`. A request whose `Origin` isn't this computer's own page is refused, except as described under [Several computers](#several-computers), and every WebSocket needs an `Origin`. `Host` must be a name this listener is known by.
 - The cookie is `HttpOnly; Secure; SameSite=Strict; Path=/`, lasts a year, and only its SHA-256 is stored, in `phones.json` (mode 0600; on Windows only this user, administrators and the system may open it) next to `config.json`.
 - Removing a phone closes its open WebSockets within two seconds and drops what it still had waiting. Switching `phone_page` off drops what any phone had waiting. A task that runs goes on.
 - Errors are `{"error": "plain sentence for the user"}` with a fitting status.
@@ -48,6 +48,8 @@ Wrong codes are rate limited with 429. Codes and tokens come from the system's r
 | `POST /api/queue` | `{"id","do":"now"\|"remove"}` | `{}`, 409 when it is no longer waiting |
 | `POST /api/stop` | | `{"removed":n}`; ends the task and drops everything waiting |
 | `POST /api/new` | | `{}`; messages sent from now on belong to a fresh thread, those already waiting to the old one |
+| `GET /api/hello` | | `{"dive":true,"name","os":"mac"\|"windows"\|"linux","app":{version,build}}`. Over Tailscale without a cookie, on Wi-Fi for paired phones only |
+| `GET /api/computers` | | `{"computers":[{"base","name","os"}]}`, the user's other computers that run Dive, by name. One whose Dive is from before [several computers](#several-computers) has `"old":true`, its Tailscale name and no `os`. Empty on Wi-Fi |
 | `GET /api/threads` | | `{"threads":[{"id","title","count","at","open","running"}]}` newest first |
 | `GET /api/threads/{id}` | | `Thread` |
 | `POST /api/approval` | `{"id","allow"}` | `{}`, 409 when it was already answered |
@@ -89,7 +91,7 @@ Thread { id: string|null, turns: [{id, you, dive: string|null, ok: bool|null, at
 
 ## WebSockets
 
-- `/api/events`: the server sends `State` as JSON on connect and whenever it changes, at most four times a second, and `{"ping":n}` every 20 seconds. The phone sends nothing.
+- `/api/events`: the server sends `State` as JSON on connect and whenever it changes, at most four times a second, and `{"ping":n}` every 20 seconds. The phone sends nothing. `/api/events?watch` sends the same, but doesn't count as a connected phone for [staying unlocked](#staying-unlocked).
 - `/api/vnc`: binary frames, bytes to and from this Mac's Screen Sharing on `127.0.0.1:5900`; closes with 4001 when Screen Sharing is off. Used to sign in the first time and while the Mac is locked. noVNC signs in with a name and password this Mac accepts for Screen Sharing, which Dive neither keeps nor logs. They pass encrypted, so Dive can't tell which account of this Mac it was: any that may use Screen Sharing lets an already paired phone control the session Dive runs in. Dive only watches the reply: when Screen Sharing accepts the sign-in, the phone is remembered as allowed to control (`control` in `phones.json`, cleared when the phone is removed). On Windows it always closes with 4001, see below.
 - `/api/control`: Dive's own fast picture and input, for a phone with `control`. Closes with 4003 without it, also at the moment it is taken away, 4004 while the Mac is locked, 4005 without Screen Recording permission or when someone stopped the recording from the menu bar, 4006 without Accessibility permission, 4002 when a newer session of the same phone took over, and 1011 when the screen could not be captured. On Windows its reason is a sentence for the user, and the phone doesn't try again by itself.
 
@@ -130,13 +132,49 @@ A phone sends sound, never words it recognized itself: over `/api/live` while it
 
 Recognizing on the phone with Tiny ASR's WebAssembly build and sending only the words was measured and not kept. The same 7.5 s recording takes 56 ms on an M4 Pro with Tiny ASR (220 ms with Cohere Transcribe 2 Nano), and 166 to 218 ms in WebAssembly on one core of that same Mac, before a phone's slower processor is counted. All it would save is sending the sound, which `/api/live` has already done by the time a sentence ends or the button is let go. It would also cost each phone a 31 MiB download and about 145 MiB of memory.
 
+## Several computers
+
+The page is served by one computer, its home, and talks to the others directly. Over Tailscale each is `https://<machine>.<tailnet>.ts.net:8443`. Machines of one tailnet are the same site for a browser, because `ts.net` is a public suffix, so each computer's own `dive` cookie works with `credentials: "include"`. The page opens from its service worker while home is off. On Wi-Fi none of this exists.
+
+### Which pages may do what
+
+Another computer's page has an `Origin` of `https`, port 8443 and one name in this computer's own tailnet. Any other foreign `Origin` gets 403 without CORS headers, and so does every foreign one on Wi-Fi.
+
+- From the same tailnet, a page may read `GET /api/hello`, `POST /api/pair`, and `GET /api/pair/{id}` for a question it asked itself. Any other page is told `expired`.
+- For all other `/api/*` and every WebSocket, the cookie's phone must have that origin in `homes` in `phones.json`. Otherwise the answer is `403 {"reason":"unpaired"}`, or 401 without a valid cookie. `/`, `/assets/*` and the other files are never given to another page.
+- Every answer to such a page, also a refusal, carries `Access-Control-Allow-Origin` with that origin, `Access-Control-Allow-Credentials: true` and `Vary: Origin`. The exceptions are a wrong `Host` or Tailscale login, and a request that can't be read.
+- `OPTIONS` answers 204 with the methods `GET, POST`, the headers `content-type, x-dive` and `Access-Control-Max-Age: 600` for `/api/hello` and `/api/pair`, and for everything else once some phone has the origin in `homes`. Otherwise 403, so after the last such phone was removed a page learns why only from a `GET` without `X-Dive`.
+- `connect-src` of the page also allows `https://*.<tailnet>:8443` and `wss://*.<tailnet>:8443`, over Tailscale only.
+
+### Finding and adding one
+
+`GET /api/computers` asks Tailscale for the online machines of this computer's own login, without those shared in from others, and asks each for `/api/hello`, all at once and for at most three seconds. It follows no redirects. An older Dive refuses that question with `"reason":"unpaired"`, which shows that it needs an update. The page itself can't tell such a computer from one that is off, because its browser hides both answers.
+
+`POST /api/pair {"ask":true,"name"}` needs no code, but the `Origin` of another computer in the tailnet. Tailscale must say that it belongs to this computer's own user, also for a pair with a code. Otherwise the answer is 403, or 503 when Tailscale doesn't say. It answers as with a code, and the computer opens its window on the question, which also names the computer whose page asks. Only while no other question waits: otherwise `409 {"reason":"busy"}`. After five such questions in ten minutes the answer is 429. A page of another computer may also pair with a code, or with one from `/api/handoff`.
+
+Whoever is let in from another computer's page gets that origin in `homes`. When the request carried the cookie of a phone that is paired here already, that phone gets the origin and one more cookie instead of a second entry. Removing a phone ends its access to this computer only.
+
+### What the page keeps
+
+- `dive.computers` in `localStorage`: `[{base,name,mac,os,pic,seen,notify}]` in the user's order. `mac` is the computer's own name, `name` what the user calls it, `notify` is only `false` when it was switched off. Home is an entry like the others, with `base` equal to `location.origin`, and is added by itself when the phone is paired there. `pic` is a small JPEG data URL of the last picture shown, never fetched just for the list. `dive.at` is the `base` used last, which opens first.
+- The computer in use has every connection described above. Each other one has one `/api/events?watch` while the page is visible, for its status and for the amber number of computers that wait for an approval.
+- A message waiting to be sent is stored with the `base` it was made for and is only sent there. Those stored before belong to home.
+- `#at=<encoded base>` opens that computer, if it is in the list.
+- Removing one sends it `POST /api/disconnect` and drops it from the list. One that answers 401 stays in the list with a way to add it again or remove it, and changes nothing for the others. One that doesn't answer is offline, whether it sleeps or Dive has quit there.
+- A question to another computer is kept in `sessionStorage` for its two minutes, so its number is still there after a reload.
+
 ## Bridge offered by the Android app
 
 `window.DiveApp`, absent elsewhere: `version()`, `build()`, `notifications()` → `"on"|"off"|"blocked"`, `askNotifications()`, `background()` → bool, `askBackground()`, `openSettings()`, `setAlerts(approvals: bool, finished: bool)`, `alerts()` → JSON `{"approvals","finished"}`, `keepAwake(on: bool)`, `scan()`, `forget()`, and three that replace browser features a WebView lacks: `clipboard()` → the phone's copied text, `speak(text, language)` with a two-letter language, using only voices stored on the phone, `stopSpeaking()`. After any permission question the app calls `window.diveAppChanged?.()`. After `speak` has read everything, or can't, it calls `window.diveAppSpoke?.(ok: bool)`; `stopSpeaking()` and a newer `speak` end it without that call. Every method throws unless the paired Mac's page is loaded, so also after `forget()`.
 
+With several computers there are two more, which the page checks for before using them:
+
+- `computers(json)` takes `[{"base","name","notify":bool,"current":bool}]` whenever the list, a name, `notify` or the current computer changes. The app keeps only addresses on port 8443 in home's own tailnet, lets the page reach those, and holds one connection for each with a cookie and `notify`: `/api/events` for the current one, `/api/events?watch` for the others. A notification names its computer, its Allow and Deny go there, and a tap opens `{home}/#at=<encoded base>`. A refusal or silence from one ends only its own connection.
+- `window.diveAppLink?.({base, code})`, called by the app when a code of another computer in the same tailnet was scanned or opened. The page pairs there with the code. Without that function, or for any other address, the app asks whether to replace the connection as before.
+
 ## Staying unlocked
 
-With "Stay unlocked while a phone is connected" on, a Mac with an open connection from a paired phone, or one that ended less than five minutes ago, keeps its display on and ignores a closed lid. Closing the lid otherwise puts the Mac to sleep, which locks it and then drops the phone. On battery the closed lid only counts when the user chose "Always", and below 20% nothing is held. Locking the Mac by hand still works.
+With "Stay unlocked while a phone is connected" on, a Mac with an open connection from a paired phone (`/api/events?watch` doesn't count), or one that ended less than five minutes ago, keeps its display on and ignores a closed lid. Closing the lid otherwise puts the Mac to sleep, which locks it and then drops the phone. On battery the closed lid only counts when the user chose "Always", and below 20% nothing is held. Locking the Mac by hand still works.
 
 Only root may turn off sleeping with a closed lid. The switch asks for the administrator password once and adds `/etc/sudoers.d/buadive-lid`, which allows `pmset disablesleep 0` and `1` and nothing else. Delete that file to take the permission back. A shell outside Dive turns sleeping on again when Dive quits or crashes, and Dive does so at its next start after a power loss.
 

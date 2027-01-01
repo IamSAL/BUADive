@@ -44,6 +44,7 @@ import androidx.activity.result.contract.ActivityResultContracts.StartActivityFo
 import androidx.core.net.toUri
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import org.json.JSONObject
 import java.net.InetAddress
 import java.net.UnknownHostException
 import java.util.Locale
@@ -64,6 +65,10 @@ class MainActivity : ComponentActivity() {
     private var web: WebView? = null
     private var address: String? = null
     private var failed = false
+    private var loaded = false
+
+    /** A link for the page, which can take it only once it runs. */
+    private var handing: Link? = null
     private var crashedAt = 0L
     private var voice: TextToSpeech? = null
     private var microphone: PermissionRequest? = null
@@ -78,7 +83,7 @@ class MainActivity : ComponentActivity() {
     private var origin: String? = null
 
     @Volatile
-    private var savedCookie: String? = null
+    private var savedCookies = emptyList<String?>()
 
     private val askMicrophone = registerForActivityResult(RequestPermission()) { granted ->
         microphone?.let { if (granted) it.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE)) else it.deny() }
@@ -132,16 +137,20 @@ class MainActivity : ComponentActivity() {
             allowContentAccess = false
         }
         // A link counts once. After that Android hands it back with every restored activity.
-        val link = intent.data?.takeIf {
-            savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0
-        }
-        if (link != null) open(link.toString()) else start()
+        val fresh = savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0
+        val link = intent.data?.takeIf { fresh }
+        if (link != null) open(link.toString()) else start(if (fresh) computerIn(intent) else null)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        intent.data?.let { open(it.toString()) }
+        intent.data?.let { return open(it.toString()) }
+        computerIn(intent)?.let(::showComputer)
     }
+
+    /** Any app can send an intent, so only a computer of the list counts. */
+    private fun computerIn(intent: Intent) =
+        intent.getStringExtra(AT)?.takeIf { base -> store.computers.any { it.mac.base == base } }
 
     override fun onStart() {
         super.onStart()
@@ -164,9 +173,16 @@ class MainActivity : ComponentActivity() {
 
     // Connecting
 
-    private fun start() {
+    private fun start(computer: String? = null) {
         val mac = store.mac
-        if (mac == null) showWelcome() else connect(mac, mac.base + "/")
+        if (mac == null) showWelcome() else connect(mac, mac.base + "/" + computer?.let(::at).orEmpty())
+    }
+
+    private fun showComputer(base: String) {
+        if (!loaded) return start(base)
+        showPage()
+        // Loading the page again would end a recording.
+        web?.evaluateJavascript("location.replace(${JSONObject.quote("/" + at(base))})", null)
     }
 
     private fun open(text: String) {
@@ -175,22 +191,50 @@ class MainActivity : ComponentActivity() {
         // A page still loading behind the question would cover it.
         if (message.visibility == View.VISIBLE) dropPage()
         failed = false
-        when {
-            link == null -> show(
-                R.string.bad_link_title, getString(R.string.bad_link_text), R.string.scan_code, ::scan,
-                if (current == null) null else R.string.go_back, ::returnToPage,
-            )
-            current == link.mac -> pair(link)
-            // Nothing is lost when this phone was never let in, or was removed.
-            store.cookie() == null -> replace(link)
-            else -> show(
-                R.string.replace_title,
-                if (current!!.host == link.mac.host) getString(R.string.replace_same_text)
-                else getString(R.string.replace_text, current.host, link.mac.host),
-                R.string.replace, { replace(link) },
-                R.string.keep, ::returnToPage,
-            )
+        handing = null
+        if (link == null) return show(
+            R.string.bad_link_title, getString(R.string.bad_link_text), R.string.scan_code, ::scan,
+            if (current == null) null else R.string.go_back, ::returnToPage,
+        )
+        when (route(link, current, store.computers.any { store.cookie(it.mac) != null })) {
+            Route.PAIR -> pair(link)
+            Route.REPLACE -> replace(link)
+            Route.ASK -> askReplace(link)
+            Route.PAGE -> {
+                handing = link
+                if (web == null) start() else handOver()
+            }
         }
+    }
+
+    private fun askReplace(link: Link) {
+        val current = store.mac ?: return replace(link)
+        show(
+            R.string.replace_title,
+            if (current.host == link.mac.host) getString(R.string.replace_same_text)
+            else getString(R.string.replace_text, current.host, link.mac.host),
+            R.string.replace, { replace(link) },
+            R.string.keep, ::returnToPage,
+        )
+    }
+
+    /** Lets the page add the computer of a link to its list. A page from before there were lists can't. */
+    private fun handOver() {
+        // The page comes to the front once it is there, and would cover the question.
+        if (!loaded || message.visibility == View.VISIBLE) return
+        val link = handing ?: return
+        handing = null
+        val value = JSONObject().put("base", link.mac.base).put("code", link.code)
+        web?.evaluateJavascript("typeof diveAppLink === 'function' && (diveAppLink($value), true)") {
+            if (it != "true") askReplace(link)
+        }
+    }
+
+    fun keepComputers(list: String) {
+        val home = store.mac ?: return
+        store.computers = readComputers(list, home) ?: return
+        CookieManager.getInstance().flush()
+        ConnectionService.sync(this)
     }
 
     private fun replace(link: Link) {
@@ -255,6 +299,7 @@ class MainActivity : ComponentActivity() {
     private fun dropPage() {
         holder.removeCallbacks(giveUp)
         showsPairedMac = false
+        loaded = false
         back.isEnabled = false
         microphone = null
         holder.removeAllViews()
@@ -326,6 +371,17 @@ class MainActivity : ComponentActivity() {
     private fun showFailure(title: Int, text: Int) {
         failed = true
         holder.removeCallbacks(giveUp)
+        loaded = false
+        handing?.let { link ->
+            handing = null
+            // The WebView is still in the middle of reporting the failure.
+            holder.post {
+                failed = false
+                dropPage()
+                askReplace(link)
+            }
+            return
+        }
         show(title, getString(text), R.string.try_again, ::load, R.string.scan_new_code, ::scan)
     }
 
@@ -439,17 +495,19 @@ class MainActivity : ComponentActivity() {
 
         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
             val from = originOf(request.url.toString())
-            if (from != origin && request.url.scheme in setOf("http", "https", "file", "content")) {
+            val mac = store.mac
+            val other = !request.isForMainFrame && mac?.base == origin && mac?.mayReach(request.url.toString()) == true
+            if (from != origin && !other && request.url.scheme in setOf("http", "https", "file", "content")) {
                 return blocked()
             }
-            if (request.isForMainFrame && store.mac?.pin == null && isPublic(request.url.host.orEmpty())) {
-                view.post { if (view === web) showUnreachable() }
+            if ((request.isForMainFrame || other) && mac?.pin == null && isPublic(request.url.host.orEmpty())) {
+                if (!other) view.post { if (view === web) showUnreachable() }
                 return blocked()
             }
             // The page pairs without telling the app. Its next request carries the new cookie.
-            val cookie = store.cookie()
-            if (cookie != savedCookie) view.post {
-                savedCookie = cookie
+            val cookies = store.computers.map { store.cookie(it.mac) }
+            if (cookies != savedCookies) view.post {
+                savedCookies = cookies
                 // The WebView itself writes cookies half a minute later, too late if Android ends the app.
                 CookieManager.getInstance().flush()
                 if (ConnectionService.onScreen) ConnectionService.sync(this@MainActivity)
@@ -468,7 +526,14 @@ class MainActivity : ComponentActivity() {
 
         override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
             showsPairedMac = originOf(url) == origin
+            loaded = false
             keepAwake(false)
+        }
+
+        override fun onPageFinished(view: WebView, url: String) {
+            if (view !== web || failed || !showsPairedMac) return
+            loaded = true
+            handOver()
         }
 
         override fun onPageCommitVisible(view: WebView, url: String) {
@@ -476,6 +541,7 @@ class MainActivity : ComponentActivity() {
             holder.removeCallbacks(giveUp)
             address = store.mac?.base + "/"
             showPage()
+            handOver()
         }
 
         override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
@@ -499,6 +565,8 @@ class MainActivity : ComponentActivity() {
                 return
             }
             handler.cancel()
+            // Another computer's certificate says nothing about the one this page is from.
+            if (originOf(error.url) != origin) return
             showFailure(R.string.untrusted_title, R.string.untrusted_text)
         }
 
@@ -511,5 +579,9 @@ class MainActivity : ComponentActivity() {
             if (again) showFailure(R.string.crashed_title, R.string.crashed_text) else load()
             return true
         }
+    }
+
+    companion object {
+        const val AT = "at"
     }
 }

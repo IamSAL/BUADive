@@ -1,4 +1,5 @@
 import RFB from './novnc/core/rfb.js';
+import { socket as line } from './net.js';
 import { Keys } from './keys.js';
 import { Fast, plays } from './fast.js';
 import { Fingers, LEFT, RIGHT, far } from './fingers.js';
@@ -30,14 +31,15 @@ const ARROW = '<svg viewBox="0 0 14 20" aria-hidden="true"><path d="M1 1v15.2l3.
 const clamp = (v, low, high) => Math.max(low, Math.min(high, v));
 
 export class LiveScreen {
-  constructor(view, { onstatus, onsent, onzoom, onrefused }) {
+  constructor(view, { onstatus, onsent, onzoom, onrefused, name }) {
+    this.name = name;
     this.onstatus = onstatus;
     this.onrefused = onrefused;
     this.onzoom = onzoom;
     this.host = document.createElement('div');
     this.host.className = 'vnc';
     this.host.tabIndex = -1;
-    this.host.setAttribute('aria-label', `Your ${device}'s screen`);
+    this.host.setAttribute('aria-label', `${name ?? `Your ${device}`}'s screen`);
     this.stage = document.createElement('div');
     this.stage.className = 'vnc-stage';
     this.pointer = document.createElement('canvas');
@@ -64,7 +66,7 @@ export class LiveScreen {
     this.unit = 1;
     this.wheel = { x: 0, y: 0 };
 
-    this.keys = new Keys(this.host, { send: (key, down) => this.key(key, down), write: text => this.write(text), sent: onsent });
+    this.keys = new Keys(this.host, { send: (key, down) => this.key(key, down), write: text => this.write(text), sent: onsent, name });
     this.fingers = new Fingers(this);
     this.host.addEventListener('pointerdown', e => {
       if (this.state !== 'live' || (e.pointerType === 'mouse' && e.button)) return;
@@ -233,7 +235,7 @@ export class LiveScreen {
 
   share() {
     if (windows) return this.barred();
-    const socket = new WebSocket(`${location.protocol === 'http:' ? 'ws' : 'wss'}://${location.host}/api/vnc`);
+    const socket = line('/api/vnc');
     const rfb = this.rfb = new RFB(this.stage, socket, { credentials: { ...this.login } });
     this.asked = !!this.login;
     if (this.state !== 'connecting') this.status('connecting');
@@ -298,7 +300,7 @@ export class LiveScreen {
     if (!plays() && windows && ios) return "This phone can't play fast video. Update iOS.";
     if (!plays()) return "This phone's browser can't play fast video. Update Chrome and Android System WebView.";
     if (this.unable) return `This phone couldn't play fast video (${this.unable}).`;
-    return this.plain ? 'You chose Screen Sharing.' : "Your Mac hasn't allowed fast video for this phone yet.";
+    return this.plain ? 'You chose Screen Sharing.' : `${this.name ?? 'Your Mac'} hasn't allowed fast video for this phone yet.`;
   }
 
   ready() {
