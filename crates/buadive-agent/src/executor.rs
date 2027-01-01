@@ -1427,6 +1427,12 @@ impl ToolExecutor {
                         #[cfg(target_os = "linux")]
                         check_cancel()?;
                         type_unicode_text(text)?;
+                        #[cfg(windows)]
+                        if let Ok(Some(focused)) = self.uia.query_focused().await
+                            && let Some(problem) = text_missed(text, &focused.role, &focused.name)
+                        {
+                            return Err(anyhow!(problem));
+                        }
                     }
                     if press_enter {
                         #[cfg(target_os = "linux")]
@@ -5541,6 +5547,24 @@ pub(crate) fn resolve_scroll_target_detailed(
     }
 
     Ok((win.center(), "window_center", win))
+}
+
+/// Notepad sometimes keeps the focus on "Add New Tab" after a click, and the text is lost there. A short
+/// line is fine: Calculator takes digits while one of its buttons has the focus.
+#[cfg(any(windows, test))]
+fn text_missed(text: &str, role: &str, name: &str) -> Option<String> {
+    (role == "btn" && (text.contains('\n') || text.chars().count() > 40)).then(|| {
+        format!("The text was not entered: the focus is on the button \"{name}\". Click the text field, then type it again.")
+    })
+}
+
+#[test]
+fn long_text_sent_to_a_button_is_reported() {
+    let story = "A story that is clearly longer than forty characters.";
+    assert!(text_missed(story, "btn", "Add New Tab").is_some_and(|m| m.contains("Add New Tab")));
+    assert!(text_missed("milk\neggs", "btn", "Add New Tab").is_some());
+    assert_eq!(text_missed("12+34", "btn", "Equals"), None);
+    assert_eq!(text_missed(story, "doc", "Text editor"), None);
 }
 
 #[cfg(test)]
