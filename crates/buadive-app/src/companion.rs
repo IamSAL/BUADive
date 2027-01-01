@@ -361,7 +361,7 @@ impl CompanionState {
             model_picker: SelectState::new(),
             microphone_picker: SelectState::new(),
             legacy_speech_picker: SelectState::new(),
-            update_status: "Automatic updates enabled".into(),
+            update_status: "Automatic updates are off".into(),
             checking: false,
             connecting: None,
             signout_confirm: None,
@@ -517,7 +517,7 @@ impl CompanionState {
             model_picker: SelectState::new(),
             microphone_picker: SelectState::new(),
             legacy_speech_picker: SelectState::new(),
-            update_status: "Automatic updates enabled".into(),
+            update_status: "Automatic updates are off".into(),
             checking: false,
             connecting: None,
             signout_confirm: None,
@@ -1832,13 +1832,6 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     }
                 });
             }
-            let updates = ready_handle.clone();
-            ready_deps.runtime.spawn(async move {
-                loop {
-                    updates.update(|s, _| s.check_updates());
-                    tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
-                }
-            });
             let vision_mig = ready_handle.clone();
             ready_deps.runtime.spawn(async move {
                 if let Ok(true) = crate::install::migrate_legacy_vision_pack_if_current().await {

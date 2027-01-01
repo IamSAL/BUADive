@@ -65,7 +65,7 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, cx: &Cx<CompanionSt
                         .child(pill_badge(concat!("Version ", env!("CARGO_PKG_VERSION"), " · build ", env!("BUADIVE_BUILD")), text_muted())))
                     .child(field_label(if s.checking { "Checking GitHub…" } else { &s.update_status }))
                     .child(field_label(if ready && busy { "Finish your task and turn off the microphone to restart." }
-                        else { "BUA Dive checks every six hours and installs updates when you quit." }))
+                        else { "Check now gets the original project's app. It replaces this build, phone features included, when you quit." }))
                     .child(row().child(Button::new(if ready { "Install and restart" } else { "Check now" })
                         .disabled(s.checking || (ready && busy)).variant(ButtonVariant::Contrast)
                         .on_press(|s: &mut CompanionState| if crate::updates::ready() {s.restart_for_update()} else {s.check_updates()})
