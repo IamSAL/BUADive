@@ -263,6 +263,27 @@ test('two fingers tap for a right click and drag to scroll', async () => {
   assert.ok(across.filter(b => b === 64).length >= 3 && across.every(b => b === 64 || b === 0), across.join());
 });
 
+test('two fingers that roll while they tap still right-click, also sideways', async () => {
+  for (const turned of [false, true]) {
+    for (const pad of [false, true]) {
+      await context.close();
+      await open(393, 852);
+      if (turned) await page.evaluate(() => { const m = document.querySelector('main'); m.className = 'turned'; Object.assign(m.style, { position: 'fixed', left: 0, top: 0, width: '100vh', height: '100vw', transformOrigin: '0 0', transform: 'translateX(100vw) rotate(90deg)' }); });
+      await call('setTrackpad', pad);
+      await live();
+      const p = await where(2000, 1000), q = { x: p.x + 60, y: p.y };
+      await point('touchStart', p); await sleep(40);
+      await point('touchMove', { x: p.x + 5, y: p.y + 4 }); await sleep(40);
+      await point('touchStart', { x: p.x + 5, y: p.y + 4 }, q); await sleep(30);
+      await drag([{ x: p.x + 5, y: p.y + 4 }, q], [{ x: p.x + 8, y: p.y + 16 }, { x: q.x + 3, y: q.y + 13 }], 3); await sleep(40);
+      await point('touchEnd', { x: p.x + 8, y: p.y + 16 }); await sleep(50);
+      await point('touchEnd');
+      const got = (await mouse()).map(e => e[0]);
+      assert.deepEqual(got.filter((b, i) => b || got[i - 1]), [4, 0], `${turned ? 'sideways' : 'upright'}, ${pad ? 'trackpad' : 'Touch'}: ${got}`);
+    }
+  }
+});
+
 test('pressing, holding and dragging drags', async () => {
   await live();
   const p = await where(1000, 1000), q = await where(3000, 1500);

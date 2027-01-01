@@ -350,6 +350,70 @@ test('double click, triple click, right click', async () => {
   assert.deepEqual((await acts()).map(e => [e.t, e.b]), [['down', 'right'], ['up', 'right']]);
 });
 
+/** Two fingers as on glass: one lands first and rolls, both roll, and they leave one after the other. */
+async function pair({ gap = 60, early = [0, 0], roll = [0, 0], roll2 = roll, rest = 60, apart = 30, at = START } = {}) {
+  const a = { ...at }, b = { x: at.x + 70, y: at.y - 20 }, by = (p, [x, y], part = 1) => ({ x: p.x + x * part, y: p.y + y * part });
+  await point('touchStart', a); await sleep(gap / 2);
+  const a1 = by(a, early);
+  if (early.some(Boolean)) await point('touchMove', a1);
+  await sleep(gap / 2);
+  await point('touchStart', a1, b);
+  for (let i = 1; i <= 4; i++) { await sleep(rest / 4); await point('touchMove', by(a1, roll, i / 4), by(b, roll2, i / 4)); }
+  await sleep(20);
+  await point('touchEnd', by(a1, roll)); await sleep(apart);
+  await point('touchEnd');
+}
+const ROLLS = {
+  'still': {},
+  'the first finger rolls before the second lands': { gap: 90, early: [6, 4] },
+  'it rolls far, and the second is late': { gap: 150, early: [9, 12] },
+  'both roll 12 pixels one way': { roll: [4, 11] },
+  'both roll 15 pixels one way': { roll: [0, 15] },
+  'they roll apart': { roll: [-13, 0], roll2: [13, 0] },
+  'slow: late, rolling, one leaves long before the other': { gap: 150, early: [3, 4], roll: [5, 10], rest: 200, apart: 120 },
+};
+
+test('two fingers that tap like real ones right-click, and nothing else', async () => {
+  for (const pad of [true, false]) {
+    await context?.close(); fast?.stop(); mac?.stop();
+    await open({ pad });
+    const c = await page.locator('.vnc-video').boundingBox(), at = { x: 150, y: c.y + 130 }, wrong = [];
+    for (const [name, how] of Object.entries(ROLLS)) {
+      const { mac: was } = await arrow();
+      await pair({ at, ...how });
+      const got = await acts(), did = got.map(e => e.t + ' ' + (e.b ?? '')).join();
+      if (did !== 'down right,up right') { wrong.push(`${name}: ${did || 'nothing'}`); await sleep(1500); await acts(); continue; }
+      const [x, y] = how.early ?? [0, 0], { scale } = await arrow();
+      if (pad) near(got[0], was, .6, name);
+      else near(got[0], { x: (at.x + x / 2 + 35 - c.x) / scale, y: (at.y + y / 2 - 10 - c.y) / scale }, 4, name);
+      await sleep(300);
+    }
+    assert.deepEqual(wrong, [], pad ? 'trackpad' : 'Touch');
+  }
+});
+
+test('two fingers that stay or go further do not right-click', async () => {
+  for (const pad of [true, false]) {
+    await context?.close(); fast?.stop(); mac?.stop();
+    await open({ pad });
+    const at = { x: 150, y: (await page.locator('.vnc-video').boundingBox()).y + 130 };
+    await pair({ at, rest: 700 });
+    assert.deepEqual(await acts(), [], 'resting');
+    await pair({ at, roll: [0, 40] });
+    const quick = await acts();
+    assert.ok(quick.length && quick.every(e => e.t === 'scroll'), 'a quick short swipe scrolls');
+    await sleep(1500); await acts();
+    await pair({ at, rest: 900, roll: [0, 14] });
+    const slow = await acts();
+    assert.ok(slow.length && slow.every(e => e.t === 'scroll'), 'a slow short one too');
+    await sleep(600); await acts();
+    await pair({ at, gap: 120, early: [30, 0] });
+    assert.deepEqual((await acts()).filter(e => e.t !== 'move'), [], 'after one finger moved something');
+    await point('touchStart', at); await point('touchStart', at, { x: at.x + 70, y: at.y }); await point('touchCancel');
+    assert.deepEqual(await acts(), [], 'cancelled');
+  }
+});
+
 test('tap then hold and move drags a window', async () => {
   await open();
   await steer({ x: 600, y: 214 });

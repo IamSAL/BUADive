@@ -570,7 +570,7 @@ test('trackpad or Touch: says how, and this phone remembers', async () => {
   await tap('Control your Mac'); await tapable();
   assert.equal(await button('Touch').getAttribute('aria-pressed'), 'true');
   await tap('Trackpad');
-  await see('Slide to move the cursor, tap to click');
+  await see('Slide to move, 2-finger tap to right-click');
   await tap('Back'); await see('Your calendar is open.'); await tap('Control your Mac'); await tapable();
   assert.equal(await button('Trackpad').getAttribute('aria-pressed'), 'true');
   mac.fast.events.length = 0;
