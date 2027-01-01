@@ -3,7 +3,7 @@
 #[path = "reachable/macos.rs"]
 mod platform;
 #[cfg(target_os = "macos")]
-pub use platform::{apply, checks, set_daily_wake};
+pub use platform::{allow_closed_lid, apply, checks, set_daily_wake};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Check {
@@ -18,6 +18,10 @@ mod platform {
 
     pub fn apply(_config: &AppConfig) {}
 
+    pub fn allow_closed_lid() -> anyhow::Result<()> {
+        anyhow::bail!("This works on a Mac only.")
+    }
+
     pub fn set_daily_wake(_time: Option<&str>) -> anyhow::Result<()> {
         anyhow::bail!("This works on a Mac only.")
     }
@@ -27,4 +31,4 @@ mod platform {
     }
 }
 #[cfg(windows)]
-pub use platform::{apply, checks, set_daily_wake};
+pub use platform::{allow_closed_lid, apply, checks, set_daily_wake};

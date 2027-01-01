@@ -49,6 +49,18 @@ pub struct Status {
     pub devices: Vec<Device>,
 }
 
+/// Whether the user wants this Mac unlocked while a phone is connected.
+#[cfg(target_os = "macos")]
+pub fn stay_unlocked(wanted: bool) {
+    ACCESS.stay_unlocked(wanted);
+}
+
+/// Whether the user wants that and a phone is connected, or was until a moment ago.
+#[cfg(target_os = "macos")]
+pub fn stays_unlocked() -> bool {
+    ACCESS.stays_unlocked()
+}
+
 pub(super) static ACCESS: LazyLock<Arc<Access>> = LazyLock::new(|| {
     Arc::new(Access::load(AppConfig::config_path().parent().expect("the settings file has a folder")))
 });

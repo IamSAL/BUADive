@@ -8,6 +8,7 @@ use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use parking_lot::Mutex;
 use serde_json::json;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -72,6 +73,7 @@ pub(super) async fn open<A: App, S: AsyncRead + AsyncWrite + Unpin + Send>(
     if let Some(screen) = &screen { let _ = screen.set_nodelay(true); }
     let head = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
     if !matches!(timeout(SEND, stream.write_all(head.as_bytes())).await, Ok(Ok(()))) { return Ok(()); }
+    let here = site.access.here();
     let limits = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
     let (mut to_phone, mut from_phone) =
         WebSocketStream::from_partially_read(stream, rest, Role::Server, Some(limits)).await.split();
@@ -106,7 +108,15 @@ pub(super) async fn open<A: App, S: AsyncRead + AsyncWrite + Unpin + Send>(
         },
         Some(screen) => {
             #[cfg(target_os = "macos")]
-            let was_locked = site.app.mac().locked();
+            let was_locked = AtomicBool::new(site.app.mac().locked());
+            // The Mac can also lock and be unlocked again while the phone watches.
+            let locks = async {
+                while !was_locked.load(Ordering::Relaxed) {
+                    was_locked.store(site.app.mac().locked(), Ordering::Relaxed);
+                    tokio::time::sleep(LOOK).await;
+                }
+                std::future::pending().await
+            };
             let (mut from_screen, mut to_screen) = screen.into_split();
             let sign_in = Mutex::new(SignIn::new());
             tokio::select! {
@@ -114,11 +124,13 @@ pub(super) async fn open<A: App, S: AsyncRead + AsyncWrite + Unpin + Send>(
                     if sign_in.lock().follow(Talker::Mac, bytes) { site.access.let_control(visitor); }
                 }) => {}
                 _ = input(&mut from_phone, &mut to_screen, |bytes| { sign_in.lock().follow(Talker::Phone, bytes); }) => {}
+                () = locks => {}
                 () = site.access.gone(visitor) => {}
             }
             #[cfg(target_os = "macos")]
-            if was_locked && sign_in.into_inner().accepted && !site.app.mac().locked() {
+            if was_locked.into_inner() && sign_in.into_inner().accepted && !site.app.mac().locked() {
                 let _ = timeout(Duration::from_secs(1), to_phone.close()).await;
+                drop(here);
                 tokio::select! {
                     () = stay_unlocked(from_screen, site) => {}
                     () = site.access.gone(visitor) => {}
@@ -189,7 +201,7 @@ async fn stay_unlocked<A: App>(mut screen: impl AsyncRead + Unpin, site: &Site<A
             n = screen.read(&mut left) => if !matches!(n, Ok(1..)) { return },
             _ = look.tick() => {
                 if mac.locked() { return; }
-                if mac.unused() < UNUSED { continue; }
+                if site.access.stays_unlocked() || mac.unused() < UNUSED { continue; }
                 if site.app.state()["running"] == true { busy = Instant::now(); }
                 if busy.elapsed() >= UNUSED { return; }
             }

@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
 
@@ -26,6 +27,9 @@ const WRONG_LIFE: Duration = Duration::from_secs(60);
 const MAX_WRONG: u32 = 10;
 /// Browser and app on the same phone, with room for reinstalling the app.
 const MAX_TOKENS: usize = 5;
+/// A phone still counts as connected this long after its last connection ended, so losing the network
+/// for a moment changes nothing.
+const AWAY: Duration = if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(5 * 60) };
 const MAX_REMOVED: usize = 100;
 const SAVE_LAST_USED: i64 = 5 * 60 * 1000;
 
@@ -104,20 +108,56 @@ pub(super) struct Visitor {
     token: String,
 }
 
+/// Open connections of phones, and when the last one ended.
+#[derive(Default)]
+struct Near {
+    open: usize,
+    left: Option<Instant>,
+    /// The user wants this Mac unlocked while a phone is connected.
+    wanted: bool,
+}
+
+/// One open connection of a phone.
+pub(super) struct Here(Arc<Access>);
+
+impl Drop for Here {
+    fn drop(&mut self) {
+        let mut near = self.0.near.lock();
+        near.open -= 1;
+        near.left = Some(Instant::now());
+    }
+}
+
 pub(super) struct Access {
+    near: Mutex<Near>,
     file: PathBuf,
     inner: Mutex<Inner>,
     changed: watch::Sender<()>,
 }
 
 impl Access {
+    pub fn here(self: &Arc<Self>) -> Here {
+        self.near.lock().open += 1;
+        Here(Arc::clone(self))
+    }
+
+    pub fn stay_unlocked(&self, wanted: bool) {
+        self.near.lock().wanted = wanted;
+    }
+
+    /// Whether this Mac must not lock by itself right now.
+    pub fn stays_unlocked(&self) -> bool {
+        let near = self.near.lock();
+        near.wanted && (near.open > 0 || near.left.is_some_and(|left| left.elapsed() < AWAY))
+    }
+
     pub fn load(dir: &Path) -> Self {
         let file = dir.join("phones.json");
         let book = std::fs::read(&file).ok().map(|raw| serde_json::from_slice(&raw).unwrap_or_else(|e| {
             tracing::warn!("{} can't be read, so every phone has to connect again: {e}", file.display());
             Book::default()
         })).unwrap_or_default();
-        Self { file, inner: Mutex::new(Inner { book, ..Default::default() }), changed: watch::channel(()).0 }
+        Self { near: Default::default(), file, inner: Mutex::new(Inner { book, ..Default::default() }), changed: watch::channel(()).0 }
     }
 
     pub fn online(&self, base: &str) {
