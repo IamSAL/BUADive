@@ -32,6 +32,7 @@ try {
     $target = Join-Path $env:LOCALAPPDATA 'Programs\BUA Dive\buadive.exe'
     $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\BUA Dive.lnk'
     $expected = (Get-FileHash -LiteralPath $source).Hash
+    if (![Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($source)).Contains('level="asInvoker"')) { throw 'Windows would ask for an administrator' }
     $version = (Get-Item -LiteralPath $source).VersionInfo.FileVersion
     $android = Join-Path (Split-Path $target) 'BUA-Dive.apk'
     function Confirm-Android {

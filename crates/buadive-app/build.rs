@@ -51,6 +51,14 @@ fn android_app(out: &Path) {
     std::fs::write(out.join("BUA-Dive.version"), about).unwrap();
 }
 
+/// Without it Windows sees "Setup" in the installer's name and asks for an administrator.
+#[cfg(windows)]
+const MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges>
+    <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+  </requestedPrivileges></security></trustInfo>
+</assembly>"#;
+
 #[cfg(windows)]
 fn windows_resources(logo: &image::RgbaImage, out: &Path, build: u32) {
     let ico = out.join("buadive.ico");
@@ -62,6 +70,7 @@ fn windows_resources(logo: &image::RgbaImage, out: &Path, build: u32) {
         .fold(0u64, |all, n| all << 16 | n);
     resource
         .set_icon(ico.to_str().unwrap())
+        .set_manifest(MANIFEST)
         .set("ProductName", "BUA Dive")
         .set("FileDescription", "BUA Dive")
         .set("FileVersion", &format!("{version}.{build}"))
