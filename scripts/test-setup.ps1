@@ -84,7 +84,8 @@ try {
     try {
         for ($i = 0; $i -lt 30 -and (Get-ItemProperty -LiteralPath "HKCU:\$entry").DisplayVersion -ne $version; $i++) { Start-Sleep -Seconds 1 }
         if ((Get-ItemProperty -LiteralPath "HKCU:\$entry").DisplayVersion -ne $version) { throw 'The updated application did not renew its entry' }
-        Confirm-Android
+        if ($Apk) { Confirm-Android }
+        elseif (!(Test-Path -LiteralPath $android)) { throw 'An update without the Android app removed the one that was there' }
         $refused = Start-Process -FilePath $target -ArgumentList 'uninstall', '--quiet' -WindowStyle Hidden -PassThru
         if (!$refused.WaitForExit(20000)) { $refused.Kill(); throw 'Uninstall blocked while the application runs' }
         if ($refused.ExitCode -eq 0 -or !(Test-Path -LiteralPath $target)) { throw 'Uninstall did not refuse while the application runs' }

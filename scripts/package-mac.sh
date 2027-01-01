@@ -39,6 +39,14 @@ elif [ -e "${BUADIVE_SIGNING_DIR:-$HOME/Library/Application Support/BUADive-Sign
 else
     echo "Signing for this build only, so macOS will ask for every permission again. scripts/make-signing-identity.sh prevents that." >&2
     codesign --force --sign - "$app"
+    # macOS ties permissions to the signature, and an ad-hoc one changes with every build.
+    cat >&2 <<'EOF'
+warning: SIGN_IDENTITY is not set, so this build is signed ad-hoc.
+  macOS may ignore permissions given to an earlier build, even while they look enabled.
+  If screenshots fail after installing, quit BUA Dive, run this and allow access again:
+    tccutil reset ScreenCapture com.buadive.app
+  Set SIGN_IDENTITY to a fixed certificate to keep permissions between builds.
+EOF
 fi
 codesign --verify --strict "$app"
 

@@ -1,5 +1,6 @@
 //! Settings, Phone: connects phones, lists them, and keeps this computer reachable while its user is away.
 use super::*;
+use super::settings::model::content_key;
 use crate::phone::setup::{self, Asking, Device, Problem, Status};
 use crate::reachable::{self, Check};
 use buadive_core::{DEVICE, PhoneMode};
@@ -64,7 +65,7 @@ impl Default for PhoneTab {
 }
 
 pub(super) fn note_shown(s: &CompanionState) {
-    let shown = s.setup_page.is_none() && s.tab == ActiveTab::Models && s.settings_page == PAGE_PHONE;
+    let shown = s.setup_page.is_none() && !s.menu_open && s.tab == ActiveTab::Models && s.settings_page == PAGE_PHONE;
     SHOWN.store(shown, Ordering::Relaxed);
 }
 
@@ -119,7 +120,7 @@ impl Watch {
             if asks { self.handle.open(); }
             self.handle.update(move |s, tx| {
                 s.show_phone_status(status, asks);
-                if asks { tx.scroll_to_y("settings", 0.0); }
+                if asks { tx.scroll_to_y(content_key(PAGE_PHONE), 0.0); }
             });
         }
         self.checks_stale |= changed || !shown || self.checked.is_none_or(|at| at.elapsed() >= CHECK_EVERY);
@@ -141,6 +142,7 @@ impl CompanionState {
         self.phone.status = status;
         if asks {
             self.setup_page = None;
+            self.menu_open = false;
             self.tab = ActiveTab::Models;
             self.settings_page = PAGE_PHONE;
         }
@@ -299,6 +301,8 @@ fn start_tailscale() -> bool {
     #[cfg(windows)]
     return crate::phone::tailscale_program()
         .is_some_and(|program| std::process::Command::new(program.with_file_name("tailscale-ipn.exe")).spawn().is_ok());
+    #[cfg(target_os = "linux")]
+    return false;
 }
 
 fn note(line: impl Into<String>) -> El {
@@ -320,7 +324,7 @@ fn button(label: &str, key: &'static str, main: bool, k: &Kit, press: impl Fn(&m
 
 /// Offered once on the Timeline.
 pub(super) fn tip(s: &CompanionState, k: &Kit) -> Option<El> {
-    if s.cfg_snapshot.phone_tip_seen || s.cfg_snapshot.phone_page {
+    if cfg!(target_os = "linux") || s.cfg_snapshot.phone_tip_seen || s.cfg_snapshot.phone_page {
         return None;
     }
     Some(row().w_full().px(24.0).pt(16.0).child(
@@ -769,7 +773,7 @@ mod tests {
     #[test]
     fn nothing_spills_out_at_any_window_size() {
         for state in STATES {
-            for size in [(780.0, 520.0), (999.0, 700.0), (1000.0, 700.0), (1140.0, 720.0), (1900.0, 1100.0)] {
+            for size in [(390.0, 700.0), (600.0, 500.0), (780.0, 520.0), (999.0, 700.0), (1000.0, 700.0), (1140.0, 720.0), (1900.0, 1100.0)] {
                 for switches in [false, true] {
                     let mut rt = window(state, size);
                     rt.update(|s, _| s.phone.control_switches = switches);
@@ -814,7 +818,7 @@ mod tests {
     #[test]
     fn a_question_brings_the_tab_forward_and_can_be_answered() {
         let mut rt = window("", (780.0, 520.0));
-        rt.update(|s, _| { s.tab = ActiveTab::Timeline; s.setup_page = Some(1); });
+        rt.update(|s, _| { s.tab = ActiveTab::Timeline; s.setup_page = Some(1); s.menu_open = true; });
         settle(&mut rt);
         let asking = Asking { id: "a".into(), name: "Phone".into(), number: 4 };
         rt.update(|s, _| s.show_phone_status(Status { asking: Some(asking), ..Status::default() }, true));

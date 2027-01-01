@@ -62,13 +62,33 @@ pub fn updates_dir() -> Result<PathBuf> {
     Ok(installed_path()?.parent().context("Missing installation folder")?.join("Updates"))
 }
 
+/// Retries brief Windows Defender / sharing locks when moving freshly written executables.
+pub fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..15 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let retryable = err.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(err.raw_os_error(), Some(5 | 32));
+                if !retryable || attempt == 14 {
+                    return Err(err);
+                }
+                last_err = Some(err);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
 fn copy_app(source: &Path, target: &Path, shortcut: &Path) -> Result<()> {
     let folder = target.parent().context("Missing installation folder")?;
     fs::create_dir_all(folder).context("Could not create the installation directory")?;
     fs::create_dir_all(shortcut.parent().context("Missing Start menu")?).context("Could not create the Start menu directory")?;
     let temp = target.with_extension(format!("{}.tmp", std::process::id()));
     fs::copy(source, &temp).context("Could not copy the application into the installation directory")?;
-    if let Err(err) = fs::rename(&temp, target) {
+    if let Err(err) = rename_with_retry(&temp, target) {
         let _ = fs::remove_file(&temp);
         return Err(err).context("Close BUA Dive and try setup again");
     }
@@ -104,6 +124,7 @@ pub fn launch_app(target: &Path) -> Result<()> {
 pub fn setup(source: &Path, launch: bool) -> Result<()> {
     let target = installed_path()?;
     copy_app(source, &target, &shortcut_path()?)?;
+    place_android_app(&target)?;
     complete(&target)?;
     if launch {
         launch_app(&target)?;
@@ -112,17 +133,22 @@ pub fn setup(source: &Path, launch: bool) -> Result<()> {
 }
 
 /// An update only replaces the program, so the new one brings the rest up to date when it starts.
+/// A release without the Android app leaves the one that is there.
 pub fn refresh() -> Result<()> {
     let target = installed_path()?;
     if fs::canonicalize(&target).ok() == Some(fs::canonicalize(std::env::current_exe()?)?) {
+        if !ANDROID_APP.is_empty() { place_android_app(&target)?; }
         complete(&target)?;
     }
     Ok(())
 }
 
-fn complete(target: &Path) -> Result<()> {
+fn place_android_app(target: &Path) -> Result<()> {
     let folder = target.parent().context("Missing installation folder")?;
-    installed::place_android_app(folder, ANDROID_APP, ANDROID_VERSION).context("Could not install the Android app")?;
+    installed::place_android_app(folder, ANDROID_APP, ANDROID_VERSION).context("Could not install the Android app")
+}
+
+fn complete(target: &Path) -> Result<()> {
     let bytes = target.metadata()?.len() + ANDROID_APP.len() as u64;
     list(INSTALLED_APPS, target, bytes).context("Could not add BUA Dive to the installed apps")
 }

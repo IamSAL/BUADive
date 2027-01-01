@@ -1,4 +1,4 @@
-//! Manual Windows integration test. Use a temporary APPDATA and a built BUADIVE_TEST_EXE.
+//! Manual desktop integration test. Use a temporary APPDATA and a built BUADIVE_TEST_EXE.
 //! Only the sandbox window is observed. The model endpoint runs on loopback.
 use buadive_agent::{AgentHarness, ToolExecutor};
 use buadive_core::{AppConfig, ProviderKind, SteerEvent, SteeringHub, TraceStore};
@@ -33,6 +33,10 @@ fn event(n: u64, goal: &str) -> SteerEvent {
 #[derive(Clone, Copy, PartialEq)]
 enum Scenario {
     Nested,
+    #[cfg(target_os = "linux")]
+    Ignored,
+    #[cfg(target_os = "linux")]
+    LegacyMarker,
     Discard,
     Stop,
     Quota,
@@ -40,7 +44,7 @@ enum Scenario {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "Starts a temporary Windows sandbox and a scripted loopback provider"]
+#[ignore = "Starts a temporary desktop sandbox and a scripted loopback provider"]
 async fn resume_discard_and_stop_during_interruptions() {
     let root = std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap());
     assert!(
@@ -74,6 +78,10 @@ async fn resume_discard_and_stop_during_interruptions() {
     .unwrap();
     for scenario in [
         Scenario::Nested,
+        #[cfg(target_os = "linux")]
+        Scenario::Ignored,
+        #[cfg(target_os = "linux")]
+        Scenario::LegacyMarker,
         Scenario::Discard,
         Scenario::Stop,
         Scenario::Quota,
@@ -105,6 +113,8 @@ async fn exercise_interrupt(hwnd: isize, scenario: Scenario) {
         let requests = match scenario {
             Scenario::Nested => 5,
             Scenario::Discard => 3,
+            #[cfg(target_os = "linux")]
+            Scenario::Ignored | Scenario::LegacyMarker => 3,
             Scenario::Stop | Scenario::Malformed => 2,
             Scenario::Quota => 1,
         };
@@ -136,6 +146,10 @@ async fn exercise_interrupt(hwnd: isize, scenario: Scenario) {
                 _ if scenario == Scenario::Malformed => json!("not a JSON response"),
                 0 => json!({"steps":[{"tool":"list_apps","args":{"query":"calculator"}},
                     {"tool":"wait","args":{"wait_for":"IMPOSSIBLE_TEST_MARKER","ms":30000}}]}),
+                #[cfg(target_os = "linux")]
+                1 if scenario == Scenario::Ignored => json!({"ignore": true}),
+                #[cfg(target_os = "linux")]
+                1 if scenario == Scenario::LegacyMarker => json!({"done":"IGNORE_SPEECH","quiet":true}),
                 1 => {
                     assert!(prompt.contains("USER GOAL: Check the second item"));
                     match scenario {
@@ -226,6 +240,12 @@ async fn exercise_interrupt(hwnd: isize, scenario: Scenario) {
     }
     assert!(result.success);
     assert_eq!(result.summary, "First item checked");
+    #[cfg(target_os = "linux")]
+    if matches!(scenario, Scenario::Ignored | Scenario::LegacyMarker) {
+        assert!(!run.events.iter().any(|e| e.title == "Interruption completed"));
+        assert!(!result.history.iter().any(|turn| turn.summary.contains("IGNORE_SPEECH")));
+        assert_eq!(harness.status().output_text, "First item checked");
+    }
     if scenario == Scenario::Discard {
         assert!(
             run.events

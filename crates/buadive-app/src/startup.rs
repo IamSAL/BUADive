@@ -3,7 +3,9 @@
 //! Launches BUA Dive silently into the tray with the Dynamic Notch active (`buadive gui --background`).
 
 #[cfg(windows)]
-use anyhow::{Context, Result};
+use anyhow::Context;
+#[cfg(not(target_os = "macos"))]
+use anyhow::Result;
 use std::path::Path;
 #[cfg(windows)]
 use windows::core::PCWSTR;
@@ -133,4 +135,37 @@ mod tests {
             r#""C:\Users\Ali\AppData\Local\Programs\BUA Dive\buadive.exe" gui --background"#
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+fn autostart() -> std::path::PathBuf {
+    buadive_core::paths::config_root().join("autostart/buadive.desktop")
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_launch_at_startup(enabled: bool) -> Result<()> {
+    let path = autostart();
+    if enabled {
+        let exe = std::env::current_exe()?;
+        let exe = exe.to_string_lossy();
+        anyhow::ensure!(
+            !exe.contains(['\n', '\r', '"', '`', '$', '\\']),
+            "Unsupported executable path"
+        );
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(
+            path,
+            format!(
+                "[Desktop Entry]\nType=Application\nName=BUA Dive\nExec=\"{}\" gui --background\n",
+                exe.replace('%', "%%")
+            ),
+        )?;
+    } else if path.is_file() {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+#[cfg(target_os = "linux")]
+pub fn is_launch_at_startup_enabled() -> bool {
+    autostart().is_file()
 }

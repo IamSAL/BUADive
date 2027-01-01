@@ -535,7 +535,13 @@ mod tests {
         let phone = phone();
         *phone.config.write() = stand_in(Arc::clone(&go)).await;
         // An invalid window keeps the test from reading the real desktop.
-        tokio::spawn(crate::start_tasks(phone.clone(), phone.hub.subscribe(), Some(-1)));
+        tokio::spawn(crate::start_tasks(
+            phone.clone(),
+            phone.hub.subscribe(),
+            Some(-1),
+            #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+            None,
+        ));
         (phone, go)
     }
 

@@ -12,12 +12,19 @@ use std::sync::{Arc, LazyLock};
 static DOWNLOADS: LazyLock<Downloads> = LazyLock::new(Downloads::default);
 
 /// What a phone calls each model, and what it says about it. In the order shown there.
-const MODELS: [(SpeechModel, &str, &str); 5] = [
+const MODELS: [(SpeechModel, &str, &str); 12] = [
     (SpeechModel::Cohere2Nano, "cohere", "14 languages. Fast."),
+    (SpeechModel::Cohere2Q6, "cohere-q6", "14 languages. More accurate, larger."),
+    (SpeechModel::Cohere2Q8, "cohere-q8", "14 languages. Most accurate, largest."),
     (SpeechModel::WhisperV3, "whisper", "English. Slower, hears the whole sentence."),
     (SpeechModel::Moonshine, "moonshine", "English. Less accurate than Cohere."),
     (SpeechModel::Qwen3Asr, "qwen3", "Indonesian and English."),
     (SpeechModel::GigaAm, "gigaam", "Russian and English."),
+    (SpeechModel::ParakeetUltra, "parakeet-ultra", "Romanian and 24 more languages."),
+    (SpeechModel::WhisperUrdu, "whisper-urdu", "Urdu."),
+    (SpeechModel::WhisperBengali, "whisper-bengali", "Bengali."),
+    (SpeechModel::IndicFlexBengali, "indic-bengali", "Bengali, with another model."),
+    (SpeechModel::WhisperTurkish, "whisper-turkish", "Turkish."),
 ];
 
 fn id(model: SpeechModel) -> &'static str {
@@ -167,7 +174,7 @@ pub fn cancel() {
     DOWNLOADS.cancel();
 }
 
-async fn fetch(model: SpeechModel, whole_pack: bool, progress: impl FnMut(u8)) -> Result<Installed> {
+async fn fetch(model: SpeechModel, whole_pack: bool, progress: impl FnMut(u8) + Send) -> Result<Installed> {
     if !whole_pack {
         return install::download_model(model, progress).await.map(Installed::Model);
     }

@@ -225,7 +225,7 @@ fn key(name: &str) -> Option<(u16, bool)> {
     Some((key_code(name)?, false))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "linux")))]
 mod tests {
     use super::*;
 

@@ -11,6 +11,9 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "apps/macos.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+#[path = "apps/linux.rs"]
+mod platform;
 
 use platform::shell_execute;
 
@@ -97,6 +100,17 @@ impl AppCatalog {
         scored.into_iter().take(limit).map(|(_, a)| a.clone()).collect()
     }
 
+    /// The alias and the best catalog match that `launch_app` would try, without starting anything.
+    pub fn launch_targets(&self, app_query: &str) -> Vec<String> {
+        let q = app_query.trim();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let alias = platform::alias(&q.to_ascii_lowercase()).map(str::to_string);
+        let best = self.search(Some(q), 1).into_iter().next().map(|app| app.launch_target);
+        alias.into_iter().chain(best).collect()
+    }
+
     /// Resolves a user-friendly app name ("spotify", "vs code", "calc", "chrome") and launches it instantly.
     pub fn launch_app(&self, app_query: &str, args: Option<&str>) -> Result<String> {
         let q = app_query.trim();
@@ -136,13 +150,31 @@ impl AppCatalog {
 
     pub fn open_url(url: &str) -> Result<String> {
         let trimmed = url.trim();
-        let normalized = if trimmed.contains("://") || trimmed.starts_with("mailto:") || trimmed.starts_with("ms-") {
+        let normalized = if trimmed.contains("://") || trimmed.contains(':') && !trimmed.starts_with('/') {
+            let low = trimmed.to_ascii_lowercase();
+            // Strict scheme allowlist (#62): block file://, javascript:, ms-msdt:, search-ms:, cmd:, etc.
+            let allowed = low.starts_with("https://")
+                || low.starts_with("http://")
+                || low.starts_with("mailto:")
+                || low.starts_with("ms-settings:");
+            if !allowed {
+                return Err(anyhow!(
+                    "Blocked unsafe URL scheme in '{}' (only http/https/mailto/ms-settings allowed)",
+                    trimmed
+                ));
+            }
             trimmed.to_string()
         } else {
             format!("https://{}", trimmed)
         };
         shell_execute(&normalized, None)?;
         Ok(format!("Opened URL {}", normalized))
+    }
+
+    /// Opens Trace Engine for Connect Trace in Settings. Its link stays out of the `open_url`
+    /// allowlist, so the agent's tools cannot use it.
+    pub fn open_trace_engine() -> Result<()> {
+        shell_execute("traceengine://connect", None)
     }
 
     /// Launches a fresh incognito / private browser window directly to `url` (Chrome `--incognito`,
@@ -336,14 +368,24 @@ mod tests {
     fn fast_catalog_indexes_builtins_and_resolves_known_folders() {
         let cat = AppCatalog::default();
         cat.refresh_fast();
-        let calc = cat.search(Some("calc"), 3);
+        #[cfg(target_os = "linux")]
+        let (query, name) = ("File Manager", "File Manager");
+        #[cfg(not(target_os = "linux"))]
+        let (query, name) = ("calc", "Calculator");
+        let calc = cat.search(Some(query), 3);
         assert!(!calc.is_empty());
-        assert_eq!(calc[0].name, "Calculator");
+        assert_eq!(calc[0].name, name);
+        #[cfg(windows)]
+        assert!(cat.launch_targets("comman").contains(&"cmd.exe".to_string()));
 
         let desktop = AppCatalog::resolve_known_path("Desktop");
         assert!(desktop.ends_with("Desktop"));
         assert!(is_self_app_name("BUA Dive"));
         assert!(is_self_app_name("buadive.exe"));
         assert!(cat.launch_app("BUA Dive", None).is_err());
+        // Unsafe URI schemes MUST be rejected by open_url (#62)
+        for bad in ["file:///C:/Windows/win.ini", "javascript:alert(1)", "ms-msdt:/id", "search-ms:query=pass"] {
+            assert!(AppCatalog::open_url(bad).is_err(), "expected open_url to reject {bad}");
+        }
     }
 }

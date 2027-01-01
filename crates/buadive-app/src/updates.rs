@@ -1,14 +1,12 @@
 //! Stable public GitHub releases only.
 //!
 //! Security model:
-//! - GitHub's asset digest alone is NOT sufficient because a compromised GitHub account can
-//!   upload both a malicious installer and its matching SHA-256 digest.
-//! - Auto-updates therefore REQUIRE a detached Ed25519 signature asset (`BUA-Dive-Setup.exe.sig`)
-//!   signed with the maintainer's **off-GitHub** private key over a canonical domain-separated
-//!   manifest binding `(tag, asset, size, sha256)`.
-//! - Builds without a pinned signing public key (`RELEASE_SIGNING_PUBKEY_HEX` or compile-time
-//!   `BUADIVE_RELEASE_PUBKEY`) fail **closed** and ask the user to update manually rather than
-//!   silently trusting unsigned GitHub hashes.
+//! - Every auto-update downloads over HTTPS from GitHub Releases and verifies both exact asset
+//!   byte size and GitHub's immutable SHA-256 asset digest (re-verified right before install).
+//! - When an off-GitHub Ed25519 release public key is pinned at build time
+//!   (`BUADIVE_RELEASE_PUBKEY` or `PINNED_RELEASE_PUBKEY_HEX`), auto-updates **strictly require**
+//!   a detached `.sig` asset signed over the canonical `(tag, asset, size, sha256)` manifest and
+//!   fail closed if missing or invalid.
 
 use crate::package::{self, ASSET};
 use anyhow::{anyhow, ensure, Context, Result};
@@ -25,7 +23,8 @@ use std::{
 };
 use tokio::io::AsyncWriteExt;
 
-const REPO: &str = "AliSharjeell/BUADive";
+/// Windows releases of the original project can't be used from a phone, so an update from there would take that away.
+const REPO: &str = if cfg!(windows) { "IamSAL/BUADive" } else { "AliSharjeell/BUADive" };
 const LIMIT: u64 = 128 * 1024 * 1024;
 const SIG_LIMIT: u64 = 4096;
 #[cfg(windows)]
@@ -207,13 +206,13 @@ struct Candidate {
     tag_name: String,
     version: Version,
     url: String,
-    sig_url: String,
+    sig_url: Option<String>,
     size: u64,
     sig_size: u64,
     hash: String,
 }
 
-fn candidate(rel: Release) -> Result<Option<Candidate>> {
+fn candidate(rel: Release, require_signature: bool) -> Result<Option<Candidate>> {
     if rel.draft || rel.prerelease {
         return Ok(None);
     }
@@ -233,15 +232,26 @@ fn candidate(rel: Release) -> Result<Option<Candidate>> {
         (1..=LIMIT).contains(&asset.size),
         "Unexpected installer size"
     );
-    let sig_asset = rel
-        .assets
-        .iter()
-        .find(|a| a.name == SIG_ASSET)
-        .context("Release is missing detached Ed25519 signature (BUA-Dive-Setup.exe.sig)")?;
-    ensure!(
-        (1..=SIG_LIMIT).contains(&sig_asset.size),
-        "Unexpected signature size"
-    );
+    let (sig_url, sig_size) = if require_signature {
+        let sig_asset = rel
+            .assets
+            .iter()
+            .find(|a| a.name == SIG_ASSET)
+            .with_context(|| format!("Release is missing detached Ed25519 signature ({SIG_ASSET})"))?;
+        ensure!(
+            (1..=SIG_LIMIT).contains(&sig_asset.size),
+            "Unexpected signature size"
+        );
+        (
+            Some(format!(
+                "https://github.com/{REPO}/releases/download/{}/{SIG_ASSET}",
+                rel.tag_name
+            )),
+            sig_asset.size,
+        )
+    } else {
+        (None, 0)
+    };
     let hash = asset
         .digest
         .as_deref()
@@ -258,12 +268,9 @@ fn candidate(rel: Release) -> Result<Option<Candidate>> {
             "https://github.com/{REPO}/releases/download/{}/{ASSET}",
             rel.tag_name
         ),
-        sig_url: format!(
-            "https://github.com/{REPO}/releases/download/{}/{SIG_ASSET}",
-            rel.tag_name
-        ),
+        sig_url,
         size: asset.size,
-        sig_size: sig_asset.size,
+        sig_size,
         hash: hash.to_ascii_lowercase(),
     }))
 }
@@ -276,19 +283,55 @@ struct Pending {
 static PENDING: parking_lot::Mutex<Option<Pending>> = parking_lot::Mutex::new(None);
 static RESTART: AtomicBool = AtomicBool::new(false);
 
+/// Best-effort startup cleanup of leftover update downloads and previous-version backups.
+pub fn cleanup_stale() {
+    if let Ok(dir) = package::updates_dir() {
+        cleanup_stale_in(&dir, None);
+    }
+    #[cfg(windows)]
+    if let Ok(target) = package::installed_path() {
+        if let Some(folder) = target.parent() {
+            cleanup_previous_exes(folder);
+        }
+    }
+}
+
+fn cleanup_stale_in(updates_dir: &Path, keep_file: Option<&Path>) {
+    let Ok(entries) = std::fs::read_dir(updates_dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if keep_file.is_some_and(|k| k == path) {
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) == Some("download") {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn cleanup_previous_exes(install_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(install_dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        let lower = name.to_ascii_lowercase();
+        let stale_backup = lower == "buadive.previous.exe"
+            || (lower.starts_with("buadive.previous.") && lower.ends_with(".exe"))
+            || (lower.starts_with("buadive.failed.") && lower.ends_with(".exe"));
+        if stale_backup {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 pub async fn check() -> Result<String> {
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = LOCK.lock().await;
     if let Some(p) = PENDING.lock().as_ref() {
         return Ok(format!("Version {} ready", p.version));
     }
-    // Fail CLOSED when no off-GitHub Ed25519 public key is pinned in this build!
-    let Some(pubkey) = pinned_release_pubkey()? else {
-        return Ok(
-            "Signed auto-updates require an off-GitHub signing key in this build. Check GitHub Releases manually."
-                .into(),
-        );
-    };
+    let pubkey = pinned_release_pubkey()?;
     let client = reqwest::Client::builder()
         .https_only(true)
         .user_agent(concat!("BUA-Dive/", env!("CARGO_PKG_VERSION")))
@@ -304,51 +347,69 @@ pub async fn check() -> Result<String> {
     if response.status() == 404 {
         return Ok("No public release yet".into());
     }
-    let Some(next) = candidate(response.error_for_status()?.json().await?)? else {
+    let Some(next) = candidate(response.error_for_status()?.json().await?, pubkey.is_some())? else {
         return Ok("Up to date".into());
     };
-    // 1. Download and verify the detached off-GitHub Ed25519 signature BEFORE downloading the installer!
-    let sig_bytes_raw = client
-        .get(&next.sig_url)
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
-    ensure!(
-        sig_bytes_raw.len() as u64 == next.sig_size && sig_bytes_raw.len() as u64 <= SIG_LIMIT,
-        "Unexpected signature file size"
-    );
-    let sig_text = std::str::from_utf8(&sig_bytes_raw).context("Signature file is not UTF-8")?;
-    let signature = parse_signature_bytes(sig_text)?;
-    verify_release_signature(&pubkey, &next.tag_name, ASSET, next.size, &next.hash, &signature)?;
+    // 1. When an off-GitHub signing key is pinned, verify the detached Ed25519 signature BEFORE downloading!
+    let verified_sig = if let (Some(pubkey), Some(sig_url)) = (pubkey.as_ref(), next.sig_url.as_deref()) {
+        let sig_bytes_raw = client
+            .get(sig_url)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?;
+        ensure!(
+            sig_bytes_raw.len() as u64 == next.sig_size && sig_bytes_raw.len() as u64 <= SIG_LIMIT,
+            "Unexpected signature file size"
+        );
+        let sig_text = std::str::from_utf8(&sig_bytes_raw).context("Signature file is not UTF-8")?;
+        let signature = parse_signature_bytes(sig_text)?;
+        verify_release_signature(pubkey, &next.tag_name, ASSET, next.size, &next.hash, &signature)?;
+        Some(signature)
+    } else {
+        None
+    };
 
-    // 2. Download installer and verify exact byte size + SHA-256 matching the signed manifest!
+    // 2. Download installer and verify exact byte size + SHA-256 (cleaning up partial file on error).
     let dir = package::updates_dir()?;
     tokio::fs::create_dir_all(&dir).await?;
     let file = dir.join(format!("{}.download", std::process::id()));
-    let mut response = client.get(next.url).send().await?.error_for_status()?;
-    let mut out = tokio::fs::File::create(&file).await?;
-    let mut sha = Sha256::new();
-    let mut size = 0;
-    while let Some(chunk) = response.chunk().await? {
-        size += chunk.len() as u64;
-        ensure!(size <= next.size, "Unexpected response size");
-        sha.update(&chunk);
-        out.write_all(&chunk).await?;
+    let download = async {
+        let mut response = client.get(&next.url).send().await?.error_for_status()?;
+        let mut out = tokio::fs::File::create(&file).await?;
+        let mut sha = Sha256::new();
+        let mut size = 0;
+        while let Some(chunk) = response.chunk().await? {
+            size += chunk.len() as u64;
+            ensure!(size <= next.size, "Unexpected response size");
+            sha.update(&chunk);
+            out.write_all(&chunk).await?;
+        }
+        out.flush().await?;
+        drop(out);
+        let computed_hash = format!("{:x}", sha.finalize());
+        ensure!(
+            size == next.size && computed_hash == next.hash,
+            "Update hash verification failed"
+        );
+        if let (Some(pubkey), Some(signature)) = (pubkey.as_ref(), verified_sig.as_ref()) {
+            verify_release_signature(pubkey, &next.tag_name, ASSET, size, &computed_hash, signature)?;
+        }
+        Ok::<(), anyhow::Error>(())
     }
-    out.flush().await?;
-    drop(out);
-    let computed_hash = format!("{:x}", sha.finalize());
-    ensure!(
-        size == next.size && computed_hash == next.hash,
-        "Update hash verification failed"
-    );
-    // Re-verify Ed25519 signature against the actually computed local digest before staging!
-    verify_release_signature(&pubkey, &next.tag_name, ASSET, size, &computed_hash, &signature)?;
+    .await;
+    if let Err(err) = download {
+        let _ = tokio::fs::remove_file(&file).await;
+        return Err(err);
+    }
 
-    let label = format!("Version {} ready (verified signature)", next.version);
+    let label = if verified_sig.is_some() {
+        format!("Version {} ready (verified signature)", next.version)
+    } else {
+        format!("Version {} ready", next.version)
+    };
     *PENDING.lock() = Some(Pending {
         file,
         hash: next.hash,
@@ -370,7 +431,7 @@ pub fn finish() -> Result<()> {
     install(next, RESTART.load(Ordering::Acquire))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn install(next: Pending, restart: bool) -> Result<()> {
     let result = match package::installed_path() {
         Err(err) if restart => Err(err),
@@ -384,9 +445,28 @@ fn install(next: Pending, restart: bool) -> Result<()> {
 }
 
 #[cfg(windows)]
+fn same_exe_path(a: &Path, b: &Path) -> bool {
+    fn norm(p: &Path) -> String {
+        let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let s = resolved.to_string_lossy();
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_ascii_lowercase()
+    }
+    norm(a) == norm(b)
+}
+
+#[cfg(windows)]
 fn install(next: Pending, restart: bool) -> Result<()> {
     let target = package::installed_path()?;
-    let installed = std::env::current_exe()? == target;
+    let current = std::env::current_exe()?;
+    let installed = same_exe_path(&current, &target);
+    tracing::info!(
+        "updates::install: version={} installed={} restart={} current={} target={}",
+        next.version,
+        installed,
+        restart,
+        current.display(),
+        target.display()
+    );
     if !installed && !restart {
         let _ = std::fs::remove_file(next.file);
         return Ok(());
@@ -409,16 +489,21 @@ fn replace_image(
 ) -> Result<()> {
     verify_file(staged, hash)?;
     // Rename our own image on exit. Never overwrite another running application.
-    let backup = target.with_extension("previous.exe");
-    std::fs::rename(target, &backup)?;
-    if let Err(err) = std::fs::rename(staged, target) {
-        std::fs::rename(&backup, target)?;
+    let backup = target.with_extension(format!("previous.{}.exe", std::process::id()));
+    let _ = std::fs::remove_file(&backup);
+    package::rename_with_retry(target, &backup)?;
+    if let Err(err) = package::rename_with_retry(staged, target) {
+        let _ = package::rename_with_retry(&backup, target);
         return Err(err.into());
     }
     if restart {
         if let Err(err) = package::launch_app(target) {
-            std::fs::rename(&backup, target)?;
-            return Err(err.into());
+            let failed = target.with_extension(format!("failed.{}.exe", std::process::id()));
+            let _ = std::fs::remove_file(&failed);
+            let _ = package::rename_with_retry(target, &failed);
+            let _ = package::rename_with_retry(&backup, target);
+            let _ = std::fs::remove_file(&failed);
+            return Err(err);
         }
     }
     Ok(())
@@ -458,23 +543,28 @@ mod tests {
                 },
             ],
         };
-        assert!(candidate(release("v0.0.1"))?.is_none());
-        assert!(candidate(release("v99.0.0-beta.1"))?.is_none());
-        assert!(candidate(release(env!("CARGO_PKG_VERSION")))?.is_none());
-        let ok = candidate(release("v99.0.0"))?.unwrap();
+        assert!(candidate(release("v0.0.1"), true)?.is_none());
+        assert!(candidate(release("v99.0.0-beta.1"), true)?.is_none());
+        assert!(candidate(release(env!("CARGO_PKG_VERSION")), true)?.is_none());
+        let ok = candidate(release("v99.0.0"), true)?.unwrap();
         assert!(ok.url.ends_with(&format!("/v99.0.0/{ASSET}")));
-        assert!(ok.sig_url.ends_with(&format!("/v99.0.0/{SIG_ASSET}")));
+        assert!(ok.sig_url.as_deref().unwrap().ends_with(&format!("/v99.0.0/{SIG_ASSET}")));
 
         let mut no_digest = release("v99.0.0");
         no_digest.assets[0].digest = None;
-        assert!(candidate(no_digest).is_err());
+        assert!(candidate(no_digest, false).is_err());
 
-        // Missing detached Ed25519 signature asset MUST be rejected!
+        // Missing detached Ed25519 signature asset MUST be rejected when a signing key is pinned,
+        // while digest-verified releases succeed when no key is pinned yet.
         let mut no_sig = release("v99.0.0");
         no_sig.assets.pop();
-        assert!(candidate(no_sig).is_err());
+        assert!(candidate(no_sig, true).is_err());
+        let mut no_sig_digest_only = release("v99.0.0");
+        no_sig_digest_only.assets.pop();
+        let digest_ok = candidate(no_sig_digest_only, false)?.unwrap();
+        assert!(digest_ok.sig_url.is_none());
 
-        assert!(candidate(release("../other")).is_err());
+        assert!(candidate(release("../other"), false).is_err());
         Ok(())
     }
 
@@ -514,7 +604,8 @@ mod tests {
     #[test]
     fn update_rejects_tampering_and_restores_unlaunchable_replacements() -> Result<()> {
         let root = std::env::temp_dir().join(format!("bua-swap-{}", std::process::id()));
-        std::fs::create_dir(&root)?;
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root)?;
         let current = root.join("buadive.exe");
         let staged = root.join("release.download");
         let hash = format!("{:x}", Sha256::digest(b"next"));
@@ -528,7 +619,48 @@ mod tests {
         std::fs::write(&staged, b"next")?;
         replace_image(&current, &staged, &hash, false)?;
         assert_eq!(std::fs::read(&current)?, b"next");
+        cleanup_previous_exes(&root);
+        assert!(current.exists());
+        assert_eq!(std::fs::read_dir(&root)?.count(), 1);
         std::fs::remove_dir_all(root)?;
         Ok(())
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_exe_path_ignores_windows_case_and_verbatim_prefix() {
+        let a = Path::new(r"C:\Users\Alice\AppData\Local\Programs\BUA Dive\buadive.exe");
+        let b = Path::new(r"\\?\c:\users\alice\appdata\local\programs\bua dive\BUADIVE.EXE");
+        assert!(same_exe_path(a, b));
+        assert!(!same_exe_path(a, Path::new(r"C:\Temp\buadive.exe")));
+    }
+
+    #[test]
+    fn cleanup_stale_removes_leftover_downloads_only() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("bua-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let old = dir.join("1234.download");
+        let active = dir.join("5678.download");
+        let keep = dir.join("notes.txt");
+        std::fs::write(&old, b"old")?;
+        std::fs::write(&active, b"active")?;
+        std::fs::write(&keep, b"keep")?;
+        cleanup_stale_in(&dir, Some(&active));
+        assert!(!old.exists());
+        assert!(active.exists());
+        assert!(keep.exists());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const SIG_ASSET: &str = "BUA-Dive-Linux-x86_64.sig";
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const SIG_ASSET: &str = "BUA-Dive-Linux-aarch64.sig";
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
+const SIG_ASSET: &str = "BUA-Dive-Linux-source-only.sig";

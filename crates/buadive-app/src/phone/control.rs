@@ -100,6 +100,11 @@ impl Mac for ThisMac {
     #[cfg(windows)]
     fn may_control(&self) -> bool { true }
 
+    #[cfg(target_os = "linux")]
+    fn may_record(&self) -> bool { false }
+    #[cfg(target_os = "linux")]
+    fn may_control(&self) -> bool { false }
+
     fn asking(&self) -> Option<Duration> {
         crate::confirm::open_for()
     }
@@ -190,9 +195,8 @@ fn refusal(mac: &dyn Mac) -> Option<CloseFrame> {
     None
 }
 
-/// Whether this key could allow the question that is open. On a Mac Return is its default button, on a
-/// PC Y answers it.
-fn allows(key: &str, windows: bool) -> bool {
+/// Whether this key could answer the question that is open. On a Mac Return denies it, on a PC Y allows it.
+fn answers(key: &str, windows: bool) -> bool {
     key == "Return" || windows && key.eq_ignore_ascii_case("y")
 }
 
@@ -392,7 +396,7 @@ impl Session {
             _ if self.resting => false,
             Said::Down { .. } if self.mac.asking().is_some_and(|open| open < NOTICE) => false,
             // The question has the keyboard.
-            Said::Key { k, down: true } if allows(&k, cfg!(windows)) && self.mac.asking().is_some() => false,
+            Said::Key { k, down: true } if answers(&k, cfg!(windows)) && self.mac.asking().is_some() => false,
             Said::Move { x, y } => self.hands.go((x, y)).is_some(),
             Said::Down { b, x, y, clicks } => self.hands.press(b.into(), (x, y), clicks.unwrap_or(1)).is_some(),
             Said::Up { b, x, y } => self.hands.lift(b.into(), (x, y)).is_some(),
@@ -540,7 +544,7 @@ mod tests {
     #[test]
     fn keys_that_could_answer_the_question_are_known() {
         for (key, mac, pc) in [("Return", true, true), ("y", false, true), ("Y", false, true), ("n", false, false), ("Esc", false, false)] {
-            assert_eq!((allows(key, false), allows(key, true)), (mac, pc), "{key}");
+            assert_eq!((answers(key, false), answers(key, true)), (mac, pc), "{key}");
         }
     }
 

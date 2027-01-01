@@ -87,7 +87,7 @@ pub(super) fn android_app() -> Option<PathBuf> {
     let program = std::env::current_exe().ok()?;
     #[cfg(target_os = "macos")]
     let file = program.parent()?.parent()?.join("Resources/BUA-Dive.apk");
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let file = program.with_file_name("BUA-Dive.apk");
     file.is_file().then_some(file)
 }
