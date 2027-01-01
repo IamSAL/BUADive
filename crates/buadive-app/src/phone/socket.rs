@@ -66,14 +66,15 @@ pub(super) async fn open<A: App, S: AsyncRead + AsyncWrite + Unpin + Send>(
     let accept = accept(request)?;
     let live = request.path == "/api/vnc";
     let screen = if live {
-        timeout(Duration::from_secs(3), TcpStream::connect(site.screen_sharing)).await.ok().and_then(Result::ok)
+        timeout(Duration::from_secs(3), TcpStream::connect(site.machine.screen_sharing)).await.ok().and_then(Result::ok)
     } else {
         None
     };
     if let Some(screen) = &screen { let _ = screen.set_nodelay(true); }
     let head = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
     if !matches!(timeout(SEND, stream.write_all(head.as_bytes())).await, Ok(Ok(()))) { return Ok(()); }
-    let here = site.access.here();
+    // A phone that only watches this computer beside another one doesn't keep it unlocked.
+    let here = (request.path != "/api/events" || request.query != "watch").then(|| site.access.here());
     let limits = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
     let (mut to_phone, mut from_phone) =
         WebSocketStream::from_partially_read(stream, rest, Role::Server, Some(limits)).await.split();

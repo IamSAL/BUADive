@@ -2,6 +2,16 @@
 const KEPT = 'dive', PATIENCE = 4000;
 let stuck = 0;
 const FILES = ['/', '/manifest.webmanifest', ...['app.css', 'start.js', 'app.js', 'ui.js', 'net.js', 'recorder.js', 'talk.js', 'speech.js', 'zoom.js', 'tap.js', 'live.css', 'live.js', 'keys.js', 'fast.js', 'trackpad.js', 'fingers.js', 'favicon.png', 'icon-192.png', 'inter-regular.woff2', 'inter-semibold.woff2'].map(f => '/assets/' + f)];
+// Control needs these too, for another computer while this one is off.
+for (const [folder, files] of [
+  ['core', 'base64 deflator display encodings inflator ra2 rfb websock'],
+  ['core/crypto', 'aes bigint crypto des dh md5 rsa'],
+  ['core/decoders', 'copyrect h264 hextile jpeg raw rre tight tightpng zlib zrle'],
+  ['core/input', 'domkeytable fixedkeys gesturehandler keyboard keysym keysymdef util vkeys xtscancodes'],
+  ['core/util', 'browser cursor element events eventtarget int logging strings'],
+  ['vendor/pako/lib/utils', 'common'],
+  ['vendor/pako/lib/zlib', 'adler32 crc32 deflate inffast inflate inftrees messages trees zstream'],
+]) FILES.push(...files.split(' ').map(f => `/assets/novnc/${folder}/${f}.js`));
 
 self.addEventListener('install', e => {
   self.skipWaiting(); e.waitUntil(caches.open(KEPT).then(c => Promise.all(FILES.map(f => fresh(f, c)))));

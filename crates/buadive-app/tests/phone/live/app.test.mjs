@@ -564,3 +564,24 @@ test('pictures to look at', { skip: !process.env.SHOTS, timeout: 200_000 }, asyn
     mock.state.locked = false; mac.mode = 'off'; await tap('Reconnect'); await see('Screen Sharing is off'); await shot('off');
   }
 });
+
+test('Control hops between two computers, and nothing typed goes to the one before', async () => {
+  await open({ fast: true, state: { control: true } });
+  const other = new Mock(), office = new FakeMac(), rest = other.upgrade.bind(other);
+  office.fast = new FakeControl(); other.phone.mac = 'Office PC'; other.state.control = true; other.state.monitors = office.fast.monitors;
+  other.upgrade = (q, socket) => ['/api/vnc', '/api/control'].includes(q.url) ? office.upgrade(q, socket) : rest(q, socket);
+  await other.listen(18880); other.knows(mock);
+  try {
+    await context.addCookies([{ name: 'dive', value: '1', domain: '127.0.0.1', path: '/', httpOnly: true, sameSite: 'Strict' }]);
+    await context.addInitScript(all => localStorage.setItem('dive.computers', JSON.stringify(all)), [{ base: mock.base, name: 'Mac mini' }, { base: other.base, name: 'Office PC' }]);
+    await page.reload(); await tap('Control Mac mini'); await page.locator('.vnc-video').waitFor(); await tapable();
+    await tap('Space'); await until(() => mac.fast.events.some(e => e.k === 'Space'), 'Space on the first');
+    await page.locator('.whoami').tap(); await page.locator('.sheet .pc').filter({ hasText: 'Office PC' }).tap();
+    await page.locator('.whoami', { hasText: 'Office PC' }).waitFor(); await page.locator('.vnc-video').waitFor(); await tapable();
+    const before = mac.fast.events.length; await tap('Esc'); await until(() => office.fast.events.some(e => e.k === 'Esc'), 'Esc on the second');
+    assert.ok(!office.fast.events.some(e => e.k === 'Space')); assert.ok(!mac.fast.events.slice(before).some(e => e.k === 'Esc'));
+    assert.equal(await page.locator('.vnc').count(), 1); assert.equal(await page.locator('.lab').textContent(), 'Talk to Office PC');
+    await tap('Lock Office PC'); await until(() => other.state.locked, 'locked'); assert.equal(mock.state.locked, false);
+    await tap('Back'); await page.locator('.home2 .whoami', { hasText: 'Office PC' }).waitFor();
+  } finally { office.fast.stop(); office.pipes.forEach(p => p.socket.destroy()); await other.close(); }
+});

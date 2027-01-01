@@ -56,6 +56,10 @@ class Bridge(private val app: MainActivity, private val store: Store) {
         JSONObject().put("approvals", store.approvals).put("finished", store.finished).toString()
     }
 
+    /** The page's list as JSON: `[{base,name,notify,current}]`. */
+    @JavascriptInterface
+    fun computers(list: String) = act { app.keepComputers(list) }
+
     @JavascriptInterface
     fun keepAwake(on: Boolean) = act { app.keepAwake(on) }
 

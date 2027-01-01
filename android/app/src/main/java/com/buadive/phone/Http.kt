@@ -1,6 +1,7 @@
 package com.buadive.phone
 
 import android.annotation.SuppressLint
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.security.cert.CertificateException
@@ -19,7 +20,7 @@ fun httpClient(mac: Mac): OkHttpClient {
         val tls = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }
         builder.sslSocketFactory(tls.socketFactory, trust)
             .hostnameVerifier { _, session -> (session.peerCertificates[0] as X509Certificate).matches(pin) }
-    }
+    } ?: builder.dns { host -> Dns.SYSTEM.lookup(host).filter { isTailscale(it.address) } }
     return builder.build()
 }
 

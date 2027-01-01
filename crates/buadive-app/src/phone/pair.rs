@@ -21,6 +21,9 @@ use tokio::sync::watch;
 const CODE_LIFE: Duration = Duration::from_secs(5 * 60);
 const HANDOFF_LIFE: Duration = Duration::from_secs(10 * 60);
 const ASKING_LIFE: Duration = Duration::from_secs(2 * 60);
+/// Another computer's page may put so many questions on this screen in `ASKED_LIFE`.
+const MAX_ASKED: usize = 5;
+const ASKED_LIFE: Duration = Duration::from_secs(10 * 60);
 /// How long the Phone tab may go without looking before it counts as closed.
 const LOOKING: Duration = Duration::from_secs(10);
 const WRONG_LIFE: Duration = Duration::from_secs(60);
@@ -44,6 +47,20 @@ struct Paired {
     /// It has signed in to this Mac once, with the Mac's own name and password.
     #[serde(default)]
     control: bool,
+    /// Other computers whose page may act for this phone.
+    #[serde(default)]
+    homes: Vec<String>,
+}
+
+impl Paired {
+    /// `old` is the cookie a new one is for. It makes room first, so the phone's other apps stay connected.
+    fn add(&mut self, token: String, old: Option<&str>, home: Option<String>) {
+        if self.tokens.len() == MAX_TOKENS {
+            self.tokens.remove(self.tokens.iter().position(|t| Some(&**t) == old).unwrap_or(1));
+        }
+        self.tokens.push(token);
+        self.homes.extend(home.filter(|home| !self.homes.contains(home)));
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -78,6 +95,10 @@ struct Ask {
     number: u8,
     allowed: Option<bool>,
     until: Until,
+    /// The other computer whose page asks.
+    page: Option<String>,
+    /// The phone is paired already and only that page is new.
+    phone: Option<Visitor>,
 }
 
 struct Handoff {
@@ -95,6 +116,8 @@ struct Inner {
     looked: Option<Instant>,
     code: Option<(String, Until)>,
     asks: Vec<Ask>,
+    /// When questions without a code were asked.
+    asked: Vec<Instant>,
     handoffs: Vec<Handoff>,
     downloads: Vec<Handoff>,
     wrong: HashMap<IpAddr, (u32, Instant)>,
@@ -187,7 +210,7 @@ impl Access {
         let looking = s.looked.replace(now).is_some_and(|at| now - at < LOOKING);
         s.asks.retain(|a| !a.until.passed());
         let asking = s.asks.iter().find(|a| a.allowed.is_none())
-            .map(|a| Asking { id: a.id.clone(), name: a.name.clone(), number: a.number });
+            .map(|a| Asking { id: a.id.clone(), name: a.name.clone(), number: a.number, page: a.page.clone() });
         let base = s.base.clone().filter(|_| asking.is_none());
         let code = base.map(|base| {
             if !looking || s.code.as_ref().is_none_or(|(_, until)| until.passed()) {
@@ -199,6 +222,11 @@ impl Access {
         let devices = s.book.phones.iter()
             .map(|p| Device { id: p.id.clone(), name: p.name.clone(), added: p.added, last_used: p.last_used }).collect();
         Status { problem: s.problem.clone(), code, asking, devices }
+    }
+
+    /// Whether a phone waits for an answer on this computer.
+    pub fn asking(&self) -> bool {
+        self.inner.lock().asks.iter().any(|a| a.allowed.is_none() && !a.until.passed())
     }
 
     pub fn answer(&self, id: &str, allow: bool) {
@@ -224,6 +252,7 @@ impl Access {
         let phone = s.book.phones.remove(at);
         s.handoffs.retain(|h| h.phone != id);
         s.downloads.retain(|h| h.phone != id);
+        s.asks.retain(|a| a.phone.as_ref().is_none_or(|phone| phone.id != id));
         s.book.removed.extend(phone.tokens.into_iter().filter(|t| Some(t) != own));
         let extra = s.book.removed.len().saturating_sub(MAX_REMOVED);
         s.book.removed.drain(..extra);
@@ -258,6 +287,16 @@ impl Access {
         Err(refused(removed))
     }
 
+    /// Whether the page of another computer may act for this phone.
+    pub fn acts_for(&self, visitor: &Visitor, page: &str) -> bool {
+        self.inner.lock().book.phones.iter().any(|p| p.id == visitor.id && p.homes.iter().any(|home| home == page))
+    }
+
+    /// Whether it may for any phone.
+    pub fn knows(&self, page: &str) -> bool {
+        self.inner.lock().book.phones.iter().any(|p| p.homes.iter().any(|home| home == page))
+    }
+
     pub fn may_control(&self, visitor: &Visitor) -> bool {
         self.inner.lock().book.phones.iter().any(|p| p.id == visitor.id && p.control)
     }
@@ -280,14 +319,29 @@ impl Access {
         }
     }
 
-    /// `POST /api/pair`
-    pub fn pair(&self, body: &[u8], from: IpAddr) -> Answer {
+    /// `POST /api/pair`. `page` is the other computer whose page asks, and `phone` who asks when it is
+    /// paired here already.
+    pub fn pair(&self, body: &[u8], from: IpAddr, page: Option<&str>, phone: Option<Visitor>) -> Answer {
         let Ok(body) = serde_json::from_slice::<Value>(body) else {
             return Reply::error("400 Bad Request", "Scan the code again.").into();
         };
         let code = body["code"].as_str().unwrap_or_default();
         let now = Instant::now();
         let mut s = self.inner.lock();
+        if body["ask"] == true && body["code"].is_null() {
+            if page.is_none() { return Reply::error("403 Forbidden", "Scan the code in Dive on this computer.").into(); }
+            if s.asks.iter().any(|a| a.allowed.is_none() && !a.until.passed()) {
+                return Reply::json("409 Conflict", json!({
+                    "error": "A phone is already waiting for an answer on that computer. Answer there first, then try again.", "reason": "busy",
+                })).into();
+            }
+            s.asked.retain(|at| now - *at < ASKED_LIFE);
+            if s.asked.len() >= MAX_ASKED {
+                return Reply::error("429 Too Many Requests", "You asked too often. Wait ten minutes, or scan the code on that computer.").into();
+            }
+            s.asked.push(now);
+            return ask(&mut s, &body, page, phone);
+        }
         s.wrong.retain(|_, (_, since)| now - *since < WRONG_LIFE);
         if s.wrong.get(&from).is_some_and(|(n, _)| *n >= MAX_WRONG) {
             return Reply::error("429 Too Many Requests", "Too many wrong codes. Wait a minute, then scan again.").into();
@@ -298,8 +352,7 @@ impl Access {
             let phone = s.handoffs.remove(at).phone;
             return match self.admit(&mut s, |book, token| {
                 let phone = book.phones.iter_mut().find(|p| p.id == phone).context("the phone was removed")?;
-                if phone.tokens.len() == MAX_TOKENS { phone.tokens.remove(1); }
-                phone.tokens.push(token);
+                phone.add(token, None, page.map(str::to_owned));
                 Ok(())
             }) {
                 Ok(cookie) => Answer { reply: Reply::json("200 OK", json!({ "state": "allowed" })), headers: cookie },
@@ -314,33 +367,30 @@ impl Access {
                 "error": "This code has expired. Scan the new one in Dive on your Mac, under Settings, Phone.", "reason": "expired",
             })).into();
         }
-        let ask = Ask {
-            id: hex(&random::<16>()),
-            name: clean_name(body["name"].as_str().unwrap_or_default()),
-            // Rejecting the uneven tail keeps every number equally likely.
-            number: loop { let [n] = random(); if n < 180 { break 10 + n % 90; } },
-            allowed: None,
-            until: Until::after(ASKING_LIFE),
-        };
-        let reply = Reply::json("200 OK", json!({ "id": ask.id, "number": ask.number, "state": "waiting" }));
-        s.asks.push(ask);
-        reply.into()
+        ask(&mut s, &body, page, phone)
     }
 
-    /// `GET /api/pair/{id}`
-    pub fn poll(&self, id: &str) -> Answer {
+    /// `GET /api/pair/{id}`, answered only to the page that asked.
+    pub fn poll(&self, id: &str, page: Option<&str>) -> Answer {
         let state = |state| Reply::json("200 OK", json!({ "state": state }));
         let mut s = self.inner.lock();
         s.asks.retain(|a| !a.until.passed());
-        let Some(at) = s.asks.iter().position(|a| a.id == id) else { return state("expired").into() };
+        let Some(at) = s.asks.iter().position(|a| a.id == id && a.page.as_deref() == page) else { return state("expired").into() };
         match s.asks[at].allowed {
             None => state("waiting").into(),
             Some(false) => state("denied").into(),
             Some(true) => {
-                let name = s.asks.remove(at).name;
+                let Ask { name, page, phone, .. } = s.asks.remove(at);
                 match self.admit(&mut s, |book, token| {
+                    if let Some(old) = phone {
+                        book.phones.iter_mut().find(|p| p.id == old.id).context("the phone was removed")?.add(token, Some(&old.token), page);
+                        return Ok(());
+                    }
                     let added = chrono::Utc::now().timestamp_millis();
-                    book.phones.push(Paired { id: hex(&random::<8>()), name, added, last_used: Some(added), tokens: vec![token], control: false });
+                    book.phones.push(Paired {
+                        id: hex(&random::<8>()), name, added, last_used: Some(added), tokens: vec![token], control: false,
+                        homes: page.into_iter().collect(),
+                    });
                     Ok(())
                 }) {
                     Ok(cookie) => Answer { reply: state("allowed"), headers: cookie },
@@ -400,6 +450,7 @@ impl Access {
         for handoff in &mut s.handoffs { handoff.until.0 -= by; }
         for download in &mut s.downloads { download.until.0 -= by; }
         for (_, since) in s.wrong.values_mut() { *since -= by; }
+        for at in &mut s.asked { *at -= by; }
     }
 
     /// Only the clock goes on.
@@ -416,6 +467,23 @@ impl Access {
     pub fn look_away(&self) {
         self.inner.lock().looked = None;
     }
+}
+
+/// Puts the question on this computer's screen.
+fn ask(s: &mut Inner, body: &Value, page: Option<&str>, phone: Option<Visitor>) -> Answer {
+    let ask = Ask {
+        id: hex(&random::<16>()),
+        name: clean_name(body["name"].as_str().unwrap_or_default()),
+        // Rejecting the uneven tail keeps every number equally likely.
+        number: loop { let [n] = random(); if n < 180 { break 10 + n % 90; } },
+        allowed: None,
+        until: Until::after(ASKING_LIFE),
+        page: page.map(str::to_owned),
+        phone,
+    };
+    let reply = Reply::json("200 OK", json!({ "id": ask.id, "number": ask.number, "state": "waiting" }));
+    s.asks.push(ask);
+    reply.into()
 }
 
 pub(super) fn refused(removed: bool) -> Answer {

@@ -11,7 +11,7 @@ use buadive_voice::VoiceEngine;
 use parking_lot::RwLock;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -137,6 +137,7 @@ pub async fn run(phone: Phone) {
 }
 
 async fn supervise<A: App>(app: A, config: Arc<RwLock<AppConfig>>, access: Arc<Access>, machine: Machine) {
+    let machine = Arc::new(machine);
     let mut listening: Option<(Route, JoinSet<()>)> = None;
     loop {
         let wanted = Wanted::by(&config.read());
@@ -209,20 +210,20 @@ struct Site<A> {
     route: Route,
     /// SHA-256 of Dive's own certificate, on Wi-Fi.
     pin: Option<String>,
-    screen_sharing: SocketAddr,
+    machine: Arc<Machine>,
     #[cfg(target_os = "macos")]
     turns: socket::Phones,
     talking: socket::Phones,
 }
 
-async fn listen<A: App>(app: &A, access: &Arc<Access>, machine: &Machine, route: &Route) -> Result<JoinSet<()>> {
+async fn listen<A: App>(app: &A, access: &Arc<Access>, machine: &Arc<Machine>, route: &Route) -> Result<JoinSet<()>> {
     let (tls, pin) = match route.via {
         Via::Tailscale(_) => (None, None),
         Via::Wifi(_) => net::certificate(&machine.dir, route.bind.ip()).map(|(tls, pin)| (Some(tls), Some(pin)))?,
     };
     let listener = TcpListener::bind(route.bind).await?;
     let site = Site {
-        app: app.clone(), access: Arc::clone(access), route: route.clone(), pin, screen_sharing: machine.screen_sharing,
+        app: app.clone(), access: Arc::clone(access), route: route.clone(), pin, machine: Arc::clone(machine),
         #[cfg(target_os = "macos")]
         turns: Default::default(),
         talking: Default::default(),
@@ -268,14 +269,31 @@ async fn accept<A: App>(listener: TcpListener, tls: Option<TlsAcceptor>, site: A
 
 async fn converse<A: App>(mut stream: impl AsyncRead + AsyncWrite + Unpin + Send, from: IpAddr, site: &Site<A>) {
     if let Err(answer) = answer(&mut stream, from, site).await {
-        let _ = write(&mut stream, answer, &site.route.host).await;
+        let _ = write(&mut stream, answer, &site.route).await;
     }
 }
 
 /// `Ok` when the connection became a WebSocket and is over. `Err` is what still has to be sent.
 async fn answer<A: App>(stream: &mut (impl AsyncRead + AsyncWrite + Unpin + Send), from: IpAddr, site: &Site<A>) -> Result<(), Answer> {
     let slow = |_| Reply::error("408 Request Timeout", "The connection is too slow. Try again.");
-    let (mut request, rest) = timeout(HEAD_TIME, read_head(stream)).await.map_err(slow)??;
+    let (request, rest) = timeout(HEAD_TIME, read_head(stream)).await.map_err(slow)??;
+    site.gate(&request)?;
+    let page = site.sibling(&request).map(str::to_owned);
+    serve(stream, request, rest, from, site).await.map_err(|mut answer| {
+        // Also on refusals, because the page has to learn why.
+        if let Some(page) = page {
+            answer.headers += &format!("Access-Control-Allow-Origin: {page}\r\nAccess-Control-Allow-Credentials: true\r\nVary: Origin\r\n");
+        }
+        answer
+    })
+}
+
+/// A request that got past the listener.
+async fn serve<A: App>(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin + Send), mut request: Request, rest: Vec<u8>, from: IpAddr, site: &Site<A>,
+) -> Result<(), Answer> {
+    let slow = |_| Reply::error("408 Request Timeout", "The connection is too slow. Try again.");
+    if request.method == "OPTIONS" { return Err(site.preflight(&request)); }
     let visitor = site.admit(&request)?;
     if let Some(visitor) = visitor.as_ref().filter(|_| socket::wanted(&request)) {
         return socket::open(stream, &request, rest, visitor, site).await;
@@ -300,14 +318,16 @@ async fn answer<A: App>(stream: &mut (impl AsyncRead + AsyncWrite + Unpin + Send
     })
 }
 
-async fn write(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), Answer { reply, headers }: Answer, host: &str) -> Result<()> {
+async fn write(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), Answer { reply, headers }: Answer, route: &Route) -> Result<()> {
+    let host = &route.host;
+    let others = route.tailnet().map(|net| format!(" https://*.{net} wss://*.{net}")).unwrap_or_default();
     // Safari doesn't count wss as 'self'.
     let head = format!(
         "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\
          X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\n\
          Cross-Origin-Resource-Policy: same-origin\r\nCross-Origin-Opener-Policy: same-origin\r\n\
          Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-         font-src 'self'; img-src 'self' blob: data:; connect-src 'self' wss://{host}; manifest-src 'self'; \
+         font-src 'self'; img-src 'self' blob: data:; connect-src 'self' wss://{host}{others}; manifest-src 'self'; \
          worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n",
         reply.status, reply.kind, reply.body.len());
     timeout(SEND_TIME, stream.write_all(head.as_bytes())).await??;
@@ -384,8 +404,7 @@ async fn android_app() -> Answer {
 }
 
 impl<A: App> Site<A> {
-    /// Who is asking, or `None` for what anyone who reaches the listener may see.
-    fn admit(&self, request: &Request) -> Result<Option<Visitor>, Answer> {
+    fn gate(&self, request: &Request) -> Result<(), Answer> {
         let header = |name: &str| request.headers.get(name).map(String::as_str);
         let refuse = |message: &str| Err(Reply::error("403 Forbidden", message).into());
         // A website that points its own name at this Mac must not get in.
@@ -396,19 +415,57 @@ impl<A: App> Site<A> {
             && !header("tailscale-user-login").is_some_and(|login| login.eq_ignore_ascii_case(owner)) {
             return refuse("Open this page through Tailscale, signed in with the same account as this Mac.");
         }
+        Ok(())
+    }
+
+    /// The page of another computer in this tailnet, when that sent the request.
+    fn sibling<'a>(&self, request: &'a Request) -> Option<&'a str> {
+        request.headers.get("origin").map(String::as_str).filter(|origin| self.route.sibling(origin))
+    }
+
+    /// What a browser asks before another computer's page may send a request. It carries no cookie.
+    fn preflight(&self, request: &Request) -> Answer {
+        let meets = request.path == "/api/hello" || request.path == "/api/pair" || request.path.starts_with("/api/pair/");
+        if !self.sibling(request).is_some_and(|page| meets || self.access.knows(page)) {
+            return Reply::error("403 Forbidden", "Open the page again.").into();
+        }
+        Answer {
+            reply: Reply { status: "204 No Content", kind: "text/plain", body: Vec::new() },
+            headers: "Access-Control-Allow-Methods: GET, POST\r\nAccess-Control-Allow-Headers: content-type, x-dive\r\n\
+                Access-Control-Max-Age: 600\r\n".into(),
+        }
+    }
+
+    /// Who is asking, or `None` for what anyone who reaches the listener may see.
+    fn admit(&self, request: &Request) -> Result<Option<Visitor>, Answer> {
+        let header = |name: &str| request.headers.get(name).map(String::as_str);
+        let refuse = |message: &str| Err(Reply::error("403 Forbidden", message).into());
         let (sends, socket) = (request.method != "GET", socket::wanted(request));
         // Another website can send a request here, but not with this header.
         if sends && header("x-dive") != Some("1") { return refuse("Open the page again."); }
-        if (sends || socket) && header("origin").map_or(socket, |origin| !origin.eq_ignore_ascii_case(&self.route.base())) {
+        let sibling = self.sibling(request);
+        if sibling.is_none() && header("origin").map_or(socket, |origin| !origin.eq_ignore_ascii_case(&self.route.base())) {
             return refuse("Open the page again.");
         }
         let public = match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/" | "/manifest.webmanifest" | "/sw.js") | ("POST", "/api/pair") => true,
+            ("GET", "/api/hello") => self.route.tailnet().is_some(),
             ("GET", "/app.apk") => self.access.may_download(&request.query),
             ("GET", path) => path.starts_with("/assets/") || path.starts_with("/api/pair/"),
             _ => false,
         };
-        if public { Ok(None) } else { self.access.visitor(header("cookie")).map(Some) }
+        if public {
+            // The interface itself is only for this computer's own page.
+            if sibling.is_some() && !request.path.starts_with("/api/") { return refuse("Open the page again."); }
+            return Ok(None);
+        }
+        let visitor = self.access.visitor(header("cookie"))?;
+        if sibling.is_some_and(|page| !self.access.acts_for(&visitor, page)) {
+            return Err(Reply::json("403 Forbidden", json!({
+                "error": "This phone has to be allowed here again. Add this computer again.", "reason": "unpaired",
+            })).into());
+        }
+        Ok(Some(visitor))
     }
 
     /// `State` in docs/phone.md, for the phone that asks.
@@ -421,9 +478,29 @@ impl<A: App> Site<A> {
     async fn respond(&self, request: Request, visitor: Option<Visitor>, from: IpAddr) -> Answer {
         let missing = || Reply::error("404 Not Found", "Not found").into();
         let Some(visitor) = visitor else {
+            let page = self.sibling(&request);
             return match (request.method.as_str(), request.path.strip_prefix("/api/pair")) {
-                ("POST", _) => self.access.pair(&request.body, from),
-                (_, Some(id)) => self.access.poll(id.trim_start_matches('/')),
+                ("POST", _) => {
+                    // Whoever is let in may act for the phone, so a colleague's computer in the same tailnet may not ask.
+                    if let Some(page) = page {
+                        match net::own(&self.machine, &self.route, page).await {
+                            Ok(true) => {}
+                            Ok(false) => return Reply::error("403 Forbidden", "Both computers have to be in Tailscale with your own account.").into(),
+                            Err(e) => {
+                                tracing::warn!("Tailscale didn't say whose computer asks: {e:#}");
+                                return Reply::error("503 Service Unavailable", "Tailscale didn't answer on that computer. Try again.").into();
+                            }
+                        }
+                    }
+                    let known = page.and_then(|_| self.access.visitor(request.headers.get("cookie").map(String::as_str)).ok());
+                    self.access.pair(&request.body, from, page, known)
+                }
+                (_, Some(id)) => self.access.poll(id.trim_start_matches('/'), page),
+                _ if request.path == "/api/hello" => {
+                    let name = tokio::task::spawn_blocking(net::computer_name).await.unwrap_or_default();
+                    let os = if cfg!(target_os = "macos") { "mac" } else if cfg!(windows) { "windows" } else { "linux" };
+                    Reply::json("200 OK", json!({ "dive": true, "name": name, "os": os, "app": actions::app() })).into()
+                }
                 _ if request.path == "/app.apk" => android_app().await,
                 _ => assets::serve(&request.path, request.headers.get("if-none-match").map(String::as_str)).unwrap_or_else(missing),
             };
@@ -435,6 +512,7 @@ impl<A: App> Site<A> {
                 let mode = if self.pin.is_some() { "wifi" } else { "tailscale" };
                 Reply::json("200 OK", json!({ "name": visitor.name, "mode": mode, "mac": mac, "pin": self.pin })).into()
             }
+            ("GET", "/api/computers") => Reply::json("200 OK", json!({ "computers": net::computers(&self.machine, &self.route).await })).into(),
             ("POST", "/api/handoff") => {
                 let base = self.route.base().replace(':', "%3A").replace('/', "%2F");
                 let mut url = format!("buadive://open?base={base}&code={}", self.access.handoff(&visitor));

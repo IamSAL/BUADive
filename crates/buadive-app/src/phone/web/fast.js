@@ -1,4 +1,5 @@
 // The Mac's screen as video, and the line that carries input to it: /api/control in docs/phone.md.
+import { socket } from './net.js';
 const HEAD = 13;
 /// Tried in turn. Some phones refuse the first although they can decode.
 const DECODERS = [{ hardwareAcceleration: 'prefer-hardware' }, {}];
@@ -28,7 +29,7 @@ export class Fast {
 
   open() {
     clearTimeout(this.again);
-    const ws = this.ws = new WebSocket(`${location.protocol === 'http:' ? 'ws' : 'wss'}://${location.host}/api/control`);
+    const ws = this.ws = socket('/api/control');
     ws.binaryType = 'arraybuffer';
     this.last = this.worth = 0;
     this.waits = performance.now();

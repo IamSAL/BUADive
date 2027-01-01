@@ -18,13 +18,19 @@ private const val LOST = 4
 private const val PROBLEM = 5
 private const val LONGEST_TITLE = 60
 
-/** Everything the service shows in the notification shade. */
-class Notices(private val context: Context) {
+/**
+ * What the service shows in the notification shade for one computer. [tag] keeps those of several apart
+ * and is null for the first, which is the only one most phones have.
+ */
+class Notices(private val context: Context, private val base: String = "", private val tag: String? = null) {
     private val manager = NotificationManagerCompat.from(context)
     private val keyguard = context.getSystemService(KeyguardManager::class.java)
     private val power = context.getSystemService(PowerManager::class.java)
     private var approval: Approval? = null
     private var finished: Turn? = null
+
+    /** Set while there are several computers, so each notification says which one it is about. */
+    var computer: Computer? = null
 
     init {
         channel("connection", R.string.channel_connection, R.string.channel_connection_about, NotificationManager.IMPORTANCE_LOW)
@@ -41,15 +47,22 @@ class Notices(private val context: Context) {
     }
 
     /** The notice Android requires while the connection stays open. */
-    fun connection(connected: Boolean): Notification =
-        build("connection", context.getString(if (connected) R.string.connected else R.string.reconnecting), null)
+    fun connection(title: String): Notification =
+        build("connection", title, null)
             .setOngoing(true)
             .setSilent(true)
             .setCategory(Notification.CATEGORY_SERVICE)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .build()
 
-    fun showConnection(connected: Boolean) = show(ConnectionService.NOTICE, connection(connected))
+    fun showConnection(title: String) = show(ConnectionService.NOTICE, connection(title))
+
+    /** Takes back what an ended process left: questions that may be answered by now, and computers no longer in [tags]. */
+    fun clearLeftovers(tags: List<String?>) = manager.activeNotifications
+        .filter { it.id == APPROVAL || it.id == PROBLEM || (it.tag != null && it.tag !in tags) }
+        .forEach { manager.cancel(it.tag, it.id) }
+
+    fun clearAll() = manager.cancelAll()
 
     fun ask(approval: Approval) {
         this.approval = approval
@@ -58,8 +71,8 @@ class Notices(private val context: Context) {
 
     fun unask() {
         approval = null
-        manager.cancel(APPROVAL)
-        manager.cancel(PROBLEM)
+        manager.cancel(tag, APPROVAL)
+        manager.cancel(tag, PROBLEM)
     }
 
     fun answering() {
@@ -71,9 +84,12 @@ class Notices(private val context: Context) {
         showFinished(silent = false)
     }
 
-    fun lost() = show(LOST, build("lost", context.getString(R.string.lost_title), context.getString(R.string.lost_text)).build())
+    fun lost() {
+        val title = computer?.let { context.getString(R.string.lost_named, it.name) } ?: context.getString(R.string.lost_title)
+        show(LOST, build("lost", title, context.getString(R.string.lost_text)).build())
+    }
 
-    fun found() = manager.cancel(LOST)
+    fun found() = manager.cancel(tag, LOST)
 
     fun problem(title: Int, text: Int) =
         show(PROBLEM, build("approvals", context.getString(title), context.getString(text)).build())
@@ -81,8 +97,8 @@ class Notices(private val context: Context) {
     /** The app shows all of this itself once it is on screen. */
     fun clearSeen() {
         finished = null
-        manager.cancel(FINISHED)
-        manager.cancel(PROBLEM)
+        manager.cancel(tag, FINISHED)
+        manager.cancel(tag, PROBLEM)
     }
 
     fun clear() {
@@ -147,7 +163,7 @@ class Notices(private val context: Context) {
         val intent = Intent(context, ConnectionService::class.java)
             .setAction(if (allow) ConnectionService.ALLOW else ConnectionService.DENY)
             // Otherwise every question shares one intent, and a tap on an old one would answer the newest.
-            .setIdentifier(approval.id)
+            .setIdentifier(questionId(base, approval.id))
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         return NotificationCompat.Action.Builder(
             0,
@@ -162,17 +178,21 @@ class Notices(private val context: Context) {
             .setColor(context.getColor(R.color.blue))
             .setContentTitle(title)
             .setContentText(text?.ifEmpty { null })
+            .setSubText(computer?.name)
             .setContentIntent(openApp())
             .setAutoCancel(true)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
 
-    private fun openApp() = PendingIntent.getActivity(
-        context, 0, Intent(context, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
-    )
+    private fun openApp(): PendingIntent {
+        val intent = Intent(context, MainActivity::class.java)
+        // The extra alone would not tell one computer's intent from another's.
+        computer?.let { intent.putExtra(MainActivity.AT, it.mac.base).setIdentifier(it.mac.base) }
+        return PendingIntent.getActivity(context, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+    }
 
-    private fun isPosted(id: Int) = manager.activeNotifications.any { it.id == id }
+    private fun isPosted(id: Int) = manager.activeNotifications.any { it.id == id && it.tag == tag }
 
     // Without the permission Android drops the notification, which is what the user chose.
     @SuppressLint("MissingPermission")
-    private fun show(id: Int, notification: Notification) = manager.notify(id, notification)
+    private fun show(id: Int, notification: Notification) = manager.notify(tag, id, notification)
 }

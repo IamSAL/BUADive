@@ -1,21 +1,42 @@
 package com.buadive.phone
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.webkit.CookieManager
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.edit
 import java.security.MessageDigest
 
-/** What the app remembers. The connection's cookie stays in the WebView's own store. */
+/** What the app remembers. Each connection's cookie stays in the WebView's own store. */
 class Store(private val context: Context) {
     private val prefs = context.getSharedPreferences("dive", Context.MODE_PRIVATE)
 
     var mac: Mac?
         get() = prefs.getString("base", null)?.let { Mac(it, prefs.getString("pin", null)) }
         set(value) = prefs.edit {
+            if (value?.base != prefs.getString("base", null)) {
+                remove("computers")
+                remove("running")
+                forgetOthers(emptyList())
+            }
             putString("base", value?.base)
             putString("pin", value?.pin)
         }
+
+    /** Every computer the page showed last, or just [mac] when it never said. */
+    var computers: List<Computer>
+        get() {
+            val home = mac ?: return emptyList()
+            return readComputers(prefs.getString("computers", null), home)?.ifEmpty { null } ?: only(home)
+        }
+        set(value) {
+            val home = mac ?: return
+            prefs.edit {
+                putString("computers", writeComputers(value, home))
+                forgetOthers(value)
+            }
+        }
+
     var approvals: Boolean
         get() = prefs.getBoolean("approvals", true)
         set(value) = prefs.edit { putBoolean("approvals", value) }
@@ -32,26 +53,29 @@ class Store(private val context: Context) {
         set(value) = prefs.edit { putBoolean("askedNotifications", value) }
 
     /** Kept so a run that ends while Android has stopped the service is still reported. */
-    var running: Boolean
-        get() = prefs.getBoolean("running", false)
-        set(value) = prefs.edit { putBoolean("running", value) }
+    fun running(mac: Mac) = prefs.getBoolean(key("running", mac), false)
 
-    /** Digest of the cookie the Mac no longer accepts, so the service stays off until a new pairing. */
-    private var refused: String?
-        get() = prefs.getString("refused", null)
-        set(value) = prefs.edit { putString("refused", value) }
-
-    fun cookie(): String? = mac?.let { mac ->
-        CookieManager.getInstance().getCookie(mac.base)?.split("; ")?.firstOrNull { it.startsWith("dive=") }
-    }?.takeIf { sha256(it.toByteArray()) != refused }
-
-    fun refuse(cookie: String) {
-        refused = sha256(cookie.toByteArray())
+    fun setRunning(mac: Mac, value: Boolean) = prefs.edit {
+        if (value) putBoolean(key("running", mac), true) else remove(key("running", mac))
     }
+
+    fun cookie(mac: Mac): String? =
+        CookieManager.getInstance().getCookie(mac.base)?.split("; ")?.firstOrNull { it.startsWith("dive=") }
+            ?.takeIf { sha256(it.toByteArray()) != prefs.getString(key("refused", mac), null) }
+
+    /** Keeps the digest of a cookie [mac] no longer accepts, so the service leaves it alone until a new pairing. */
+    fun refuse(mac: Mac, cookie: String) = prefs.edit { putString(key("refused", mac), sha256(cookie.toByteArray())) }
+
+    private fun key(name: String, mac: Mac) = if (mac.base == prefs.getString("base", null)) name else "$name ${mac.base}"
+
+    private fun SharedPreferences.Editor.forgetOthers(kept: List<Computer>) = prefs.all.keys
+        .filter { ' ' in it && kept.none { one -> one.mac.base == it.substringAfter(' ') } }.forEach(::remove)
 
     fun notificationsOn() = NotificationManagerCompat.from(context).areNotificationsEnabled()
 
-    fun wantsConnection() = (approvals || finished) && notificationsOn() && cookie() != null
+    /** The computers the service connects to. */
+    fun watched(): List<Computer> = if (!(approvals || finished) || !notificationsOn()) emptyList()
+    else computers.filter { it.notify && cookie(it.mac) != null }
 }
 
 fun sha256(bytes: ByteArray): String =

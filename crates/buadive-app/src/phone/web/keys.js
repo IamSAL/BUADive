@@ -61,7 +61,7 @@ const strokes = text => [...clusters.segment(text)].flatMap(({ segment }) => /[\
 export class Keys {
   /// `host` gets focus for a hardware keyboard. The rest belongs to the live screen: `send(key, down)` with a
   /// keysym, or a name from the rows once `setNamed`, `write(text)` for names only, and `sent(label)`.
-  constructor(host, { send, write, sent }) {
+  constructor(host, { send, write, sent, name }) {
     Object.assign(this, { host, send, write, sent });
     this.sticky = new Map();
     this.down = new Map();
@@ -69,7 +69,7 @@ export class Keys {
 
     this.input = document.createElement('textarea');
     this.input.className = 'vnc-input';
-    this.input.setAttribute('aria-label', 'Type on your Mac');
+    this.input.setAttribute('aria-label', `Type on ${name ?? 'your Mac'}`);
     for (const [name, value] of Object.entries({ autocomplete: 'off', autocorrect: 'off', autocapitalize: 'off', spellcheck: 'false', enterkeyhint: 'enter' })) this.input.setAttribute(name, value);
     this.clear();
     this.input.addEventListener('input', () => this.typed());

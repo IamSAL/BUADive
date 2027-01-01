@@ -6,6 +6,7 @@ use buadive_core::PhoneMode;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use std::os::unix::fs::PermissionsExt;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use tokio::net::TcpStream;
@@ -15,6 +16,9 @@ use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
 const LOGIN: &str = "me@example.com";
 const HOST: &str = "mac.example.ts.net:8443";
+/// Another computer of the same tailnet, whose page the phone has open.
+const HOME: &str = "https://mini.example.ts.net:8443";
+const OFFICE: &str = "https://office.example.ts.net:8443";
 
 #[derive(Clone, Default)]
 struct Fake {
@@ -24,6 +28,9 @@ struct Fake {
     ears: talk::FakeEars,
     offs: Arc<AtomicUsize>,
 }
+
+/// What other computers answer to `/api/hello`, after so many milliseconds.
+type Hellos = Arc<Mutex<HashMap<String, (u64, Value)>>>;
 
 impl App for Fake {
     fn state(&self) -> Value {
@@ -62,6 +69,7 @@ struct Mac {
     access: Arc<Access>,
     config: Arc<RwLock<AppConfig>>,
     network: Arc<Mutex<Option<Network>>>,
+    hellos: Hellos,
     dir: PathBuf,
     port: u16,
     wifi: u16,
@@ -92,6 +100,7 @@ impl Mac {
         std::fs::write(dir.join("status"), json!({
             "BackendState": "Running", "CertDomains": ["mac.example.ts.net"],
             "Self": { "UserID": 7, "DNSName": "Mac.example.ts.net." }, "User": { "7": { "LoginName": LOGIN } },
+            "Peer": { "mini": { "UserID": 7, "DNSName": "mini.example.ts.net." }, "office": { "UserID": 7, "DNSName": "office.example.ts.net.", "Online": true } },
         }).to_string()).unwrap();
         std::fs::write(dir.join("serve"), "{}").unwrap();
         std::fs::write(dir.join("served"), served(HOST, port).to_string()).unwrap();
@@ -102,7 +111,7 @@ impl Mac {
         let config = AppConfig { phone_page: true, phone_mode: mode, phone_wifi_network: Some("home".into()), ..Default::default() };
         let mut mac = Self {
             app: Fake::default(), access: Arc::new(Access::load(&dir)), config: Arc::new(RwLock::new(config)),
-            network: Arc::new(Mutex::new(Some(home("home")))), dir, port, wifi, _task: JoinSet::new(),
+            network: Arc::new(Mutex::new(Some(home("home")))), hellos: Hellos::default(), dir, port, wifi, _task: JoinSet::new(),
         };
         mac.start(SocketAddr::from(([127, 0, 0, 1], 18_999)));
         mac
@@ -110,10 +119,18 @@ impl Mac {
 
     fn start(&mut self, screen_sharing: SocketAddr) {
         self._task = JoinSet::new();
-        let network = Arc::clone(&self.network);
+        let (network, hellos) = (Arc::clone(&self.network), Arc::clone(&self.hellos));
         self._task.spawn(supervise(self.app.clone(), Arc::clone(&self.config), Arc::clone(&self.access), Machine {
             dir: self.dir.clone(), tailscale: vec![self.dir.join("tailscale")], tailscale_port: self.port, wifi_port: self.wifi,
             screen_sharing, network: Arc::new(move || network.lock().clone()), published: Mutex::new(None),
+            hello: Arc::new(move |base| {
+                let known = hellos.lock().get(&base).cloned();
+                Box::pin(async move {
+                    let (wait, about) = known?;
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                    Some(about)
+                })
+            }),
         }));
     }
 
@@ -138,6 +155,22 @@ impl Mac {
         let raw = format!("{method} {path} HTTP/1.1\r\nHost: {HOST}\r\nTailscale-User-Login: {LOGIN}\r\nX-Dive: 1\r\n\
             Cookie: other=1; dive={cookie}\r\nContent-Length: {}\r\n\r\n", body.len());
         send(self.connect().await, &[raw.as_bytes(), body].concat()).await
+    }
+
+    /// As the page at `origin` would, without `X-Dive` for a GET and a preflight.
+    async fn from(&self, origin: &str, method: &str, path: &str, cookie: &str, body: Value) -> Got {
+        let body = if body.is_null() { String::new() } else { body.to_string() };
+        let x = if method == "POST" { "X-Dive: 1\r\n" } else { "" };
+        send(self.connect().await, format!("{method} {path} HTTP/1.1\r\nHost: {HOST}\r\nTailscale-User-Login: {LOGIN}\r\n{x}\
+            Origin: {origin}\r\nCookie: dive={cookie}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await
+    }
+
+    /// Lets the page at `origin` in, with the phone's cookie here if it has one.
+    async fn join(&self, origin: &str, cookie: &str) -> String {
+        let asked = self.from(origin, "POST", "/api/pair", cookie, json!({ "ask": true, "name": "Pixel" })).await.json();
+        let id = asked["id"].as_str().unwrap();
+        self.access.answer(id, true);
+        self.from(origin, "GET", &format!("/api/pair/{id}"), cookie, Value::Null).await.cookie()
     }
 
     async fn ask(&self, code: &str, name: &str) -> Got {
@@ -189,6 +222,13 @@ struct Got {
 impl Got {
     fn json(&self) -> Value {
         serde_json::from_slice(&self.body).unwrap()
+    }
+
+    /// Whether the page at `origin` may read this.
+    fn open_to(&self, origin: &str) -> bool {
+        let yes = self.head.contains(&format!("\r\nAccess-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Credentials: true\r\nVary: Origin"));
+        assert_eq!(yes, self.head.contains("Access-Control-Allow-Origin"), "{}", self.head);
+        yes
     }
 
     fn cookie(&self) -> String {
@@ -491,6 +531,7 @@ async fn the_interface_is_never_stale() {
     let page = mac.call("GET", "/", "", b"").await;
     assert_eq!(page.status, 200);
     assert!(page.head.contains("text/html") && page.head.contains("Cache-Control: no-cache") && page.head.contains("script-src 'self';"));
+    assert!(page.head.contains("connect-src 'self' wss://mac.example.ts.net:8443 https://*.example.ts.net:8443 wss://*.example.ts.net:8443; "));
     let etag = page.head.split_once("ETag: ").unwrap().1.lines().next().unwrap();
     for (tag, status) in [(etag.to_owned(), 304), (format!("\"old\", W/{etag}"), 304), ("\"old\"".into(), 200)] {
         let raw = format!("GET / HTTP/1.1\r\nHost: {HOST}\r\nTailscale-User-Login: {LOGIN}\r\nIf-None-Match: {tag}\r\n\r\n");
@@ -640,6 +681,18 @@ async fn wifi_uses_its_own_certificate_on_the_agreed_network_only() {
     };
     let url = |path: &str| format!("https://{host}{path}");
     assert!(curl(&[&url("/")]).await.contains("BUA Dive"));
+    assert!(curl(&["-o", "/dev/null", "-D", "-", &url("/")]).await.contains(&format!("connect-src 'self' wss://{host}; ")), "only itself");
+    for args in [
+        vec!["-X", "OPTIONS"], vec!["-H", "X-Dive: 1", "-d", r#"{"ask":true}"#],
+    ] {
+        for page in [HOME, "https://127.0.0.2:8443", "https://127.0.0.1:8443"] {
+            let origin = format!("Origin: {page}");
+            let got = curl(&[&args[..], &["-i", "-H", &origin, &url("/api/pair")]].concat()).await;
+            assert!(got.starts_with("HTTP/1.1 403") && !got.contains("Access-Control"), "{got}");
+        }
+    }
+    assert!(curl(&["-i", "-H", "X-Dive: 1", "-d", r#"{"ask":true}"#, &url("/api/pair")]).await.starts_with("HTTP/1.1 403"));
+    assert_eq!(curl(&["-o", "/dev/null", "-w", "%{http_code}", &url("/api/hello")]).await, "401");
     assert_eq!(curl(&["-o", "/dev/null", "-w", "%{http_code}", &url("/api/state")]).await, "401");
     let body = json!({ "code": code, "name": "Pixel" }).to_string();
     let asked: Value = serde_json::from_str(&curl(&["-H", "X-Dive: 1", "-d", &body, &url("/api/pair")]).await).unwrap();
@@ -649,6 +702,7 @@ async fn wifi_uses_its_own_certificate_on_the_agreed_network_only() {
     let jar = jar.to_str().unwrap();
     assert!(curl(&["-c", jar, &url(&format!("/api/pair/{id}"))]).await.contains("allowed"));
     let phone: Value = serde_json::from_str(&curl(&["-b", jar, &url("/api/phone")]).await).unwrap();
+    assert_eq!(curl(&["-b", jar, &url("/api/computers")]).await, r#"{"computers":[]}"#);
     let certificate = CertificateDer::from_pem_file(&pem).unwrap();
     let pin = pair::hex(&<sha2::Sha256 as sha2::Digest>::digest(&certificate));
     assert_eq!((&phone["name"], &phone["mode"], &phone["pin"]), (&json!("Pixel"), &json!("wifi"), &json!(pin)));
@@ -950,6 +1004,314 @@ async fn phones_from_before_stay_paired() {
     let access = Access::load(&mac.dir);
     let visitor = access.visitor(Some(&format!("dive={cookie}"))).ok().unwrap();
     assert!(!access.may_control(&visitor));
+
+    assert_eq!(book["phones"][0].as_object_mut().unwrap().remove("homes"), Some(json!([])));
+    std::fs::write(&file, book.to_string()).unwrap();
+    let access = Access::load(&mac.dir);
+    let visitor = access.visitor(Some(&format!("dive={cookie}"))).ok().unwrap();
+    assert!(!access.acts_for(&visitor, HOME) && !access.knows(HOME));
+}
+
+#[tokio::test]
+async fn only_a_page_that_was_let_in_may_act_for_a_phone() {
+    let mac = Mac::new(PhoneMode::Tailscale);
+    let plain = mac.pair("Own page").await;
+    let cookie = mac.join(HOME, "").await;
+    let socket = async |path: &str, origin: &str, cookie: &str| {
+        let mut request = upgrade(path, HOST, cookie);
+        request.headers_mut().insert("Origin", origin.parse().unwrap());
+        match tokio_tungstenite::client_async(request, mac.connect().await).await {
+            Ok(_) => 101,
+            Err(tokio_tungstenite::tungstenite::Error::Http(answer)) => answer.status().as_u16(),
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let mut sockets = vec!["/api/events", "/api/events?watch", "/api/vnc", "/api/live"];
+    if cfg!(target_os = "macos") { sockets.push("/api/control"); }
+
+    for (origin, cookie, status, reason, readable) in [
+        (HOME, &*cookie, 200, None, true),
+        (HOME, &plain, 403, Some("unpaired"), true),
+        (HOME, "", 401, Some("unpaired"), true),
+        (OFFICE, &cookie, 403, Some("unpaired"), true),
+        ("https://mini.other.ts.net:8443", &cookie, 403, None, false),
+        ("https://mini.example.ts.net", &cookie, 403, None, false),
+        ("https://mini.example.ts.net:443", &cookie, 403, None, false),
+        ("http://mini.example.ts.net:8443", &cookie, 403, None, false),
+        ("https://a.mini.example.ts.net:8443", &cookie, 403, None, false),
+        ("https://example.ts.net:8443", &cookie, 403, None, false),
+        ("https://.example.ts.net:8443", &cookie, 403, None, false),
+        ("https://mini.example.ts.net:8443.evil.example", &cookie, 403, None, false),
+        ("https://evil.example/mini.example.ts.net:8443", &cookie, 403, None, false),
+        ("https://x@mini.example.ts.net:8443", &cookie, 403, None, false),
+        ("https://mini\nX-Evil: 1.example.ts.net:8443", &cookie, 403, None, false),
+        ("https://MINI.example.ts.net:8443", &cookie, 403, None, false),
+        ("https://evil.example", &cookie, 403, None, false),
+        ("null", &cookie, 403, None, false),
+        ("", &cookie, 403, None, false),
+    ] {
+        for (method, path) in [("GET", "/api/state"), ("POST", "/api/voice")] {
+            let got = mac.from(origin, method, path, cookie, Value::Null).await;
+            assert_eq!((got.status, got.json()["reason"].as_str()), (status, reason), "{method} {origin}");
+            assert_eq!(readable, got.open_to(origin), "{method} {origin}");
+        }
+        for path in &sockets {
+            if origin.contains('\n') { continue; }
+            assert_eq!(socket(path, origin, cookie).await, if status == 200 { 101 } else { status }, "{path} {origin}");
+        }
+    }
+    let own = format!("https://{HOST}");
+    for cookie in [&plain, &cookie] {
+        let got = mac.from(&own, "GET", "/api/state", cookie, Value::Null).await;
+        assert!(got.status == 200 && !got.open_to(&own));
+    }
+    for path in ["/", "/sw.js", "/assets/app.js", "/app.apk"] {
+        assert_eq!(mac.from(HOME, "GET", path, "", Value::Null).await.status, if path == "/app.apk" { 401 } else { 403 }, "{path}");
+    }
+    // Other refusals have to be readable too, and the listener's own never are.
+    let long = mac.from(HOME, "POST", "/api/nothing", &cookie, Value::Null).await;
+    assert!(long.status == 404 && long.open_to(HOME));
+    for (host, login, x, status) in [("evil.example", LOGIN, "1", 403), (HOST, "other@example.com", "1", 403), (HOST, LOGIN, "0", 403)] {
+        let raw = format!("POST /api/voice HTTP/1.1\r\nHost: {host}\r\nTailscale-User-Login: {login}\r\nX-Dive: {x}\r\nOrigin: {HOME}\r\nCookie: dive={cookie}\r\n\r\n");
+        let got = send(mac.connect().await, raw.as_bytes()).await;
+        assert_eq!((got.status, got.open_to(HOME)), (status, x == "0"));
+    }
+
+    let restarted = Access::load(&mac.dir);
+    let visitor = restarted.visitor(Some(&format!("dive={cookie}"))).ok().unwrap();
+    assert!(restarted.acts_for(&visitor, HOME) && !restarted.acts_for(&visitor, OFFICE));
+    mac.access.remove(&visitor.id);
+    let gone = mac.from(HOME, "GET", "/api/state", &cookie, Value::Null).await;
+    assert!(gone.status == 401 && gone.json()["reason"] == "removed" && gone.open_to(HOME));
+    assert_eq!(mac.call("GET", "/api/state", &plain, b"").await.status, 200, "other phones stay");
+}
+
+#[tokio::test]
+async fn a_browser_is_told_first_what_another_page_may_send() {
+    let mac = Mac::new(PhoneMode::Tailscale);
+    mac.code().await;
+    let may = async |origin: &str, path: &str| {
+        let got = mac.from(origin, "OPTIONS", path, "", Value::Null).await;
+        if got.status == 204 {
+            assert!(got.open_to(origin) && got.body.is_empty());
+            for line in ["Access-Control-Allow-Methods: GET, POST", "Access-Control-Allow-Headers: content-type, x-dive", "Access-Control-Max-Age: 600"] {
+                assert!(got.head.contains(line), "{}", got.head);
+            }
+        } else {
+            assert!(got.status == 403 && !got.head.contains("Allow-Methods"));
+        }
+        got.status == 204
+    };
+    for path in ["/api/hello", "/api/pair", "/api/pair/abc"] {
+        assert!(may(HOME, path).await, "{path}");
+        for origin in ["https://evil.example", "null", "https://mini.other.ts.net:8443", &format!("https://{HOST}")] {
+            assert!(!may(origin, path).await, "{path} {origin}");
+        }
+    }
+    for path in ["/api/text", "/api/pairs", "/"] { assert!(!may(HOME, path).await, "{path}"); }
+    mac.join(HOME, "").await;
+    assert!(may(HOME, "/api/text").await && !may(OFFICE, "/api/text").await);
+    mac.access.remove(&mac.access.status().devices[0].id);
+    assert!(!may(HOME, "/api/text").await);
+}
+
+#[tokio::test]
+async fn another_computers_page_asks_without_a_code() {
+    let mac = Mac::new(PhoneMode::Tailscale);
+    mac.code().await;
+    let ask = async |origin: &str| mac.from(origin, "POST", "/api/pair", "", json!({ "ask": true, "name": "Pixel" })).await;
+    for origin in ["https://evil.example", "https://mini.other.ts.net:8443", "null", &format!("https://{HOST}")] {
+        let got = ask(origin).await;
+        assert!(got.status == 403 && !got.open_to(origin), "{origin}");
+    }
+    assert_eq!(mac.call("POST", "/api/pair", "", b"{\"ask\":true}").await.status, 403, "without an origin");
+    let raw = format!("POST /api/pair HTTP/1.1\r\nHost: {HOST}\r\nTailscale-User-Login: {LOGIN}\r\nOrigin: {HOME}\r\nContent-Length: 12\r\n\r\n{{\"ask\":true}}");
+    assert_eq!(send(mac.connect().await, raw.as_bytes()).await.status, 403, "without X-Dive");
+    assert!(!mac.access.asking());
+
+    mac.access.look_away();
+    let asked = ask(HOME).await;
+    assert!(asked.status == 200 && asked.open_to(HOME) && mac.access.asking(), "also while the window is closed");
+    let (asked, shown) = (asked.json(), mac.access.status().asking.unwrap());
+    assert_eq!((asked["number"].as_u64(), asked["state"].as_str()), (Some(shown.number.into()), Some("waiting")));
+    assert_eq!((&*shown.name, shown.page.as_deref()), ("Pixel", Some(HOME)));
+    let busy = ask(OFFICE).await;
+    assert!(busy.status == 409 && busy.json()["reason"] == "busy" && busy.open_to(OFFICE));
+
+    let poll = format!("/api/pair/{}", shown.id);
+    mac.access.answer(&shown.id, true);
+    assert!(!mac.access.asking());
+    for origin in [OFFICE, &format!("https://{HOST}")] {
+        assert_eq!(mac.from(origin, "GET", &poll, "", Value::Null).await.json()["state"], "expired", "{origin}");
+    }
+    assert_eq!(mac.from("https://evil.example", "GET", &poll, "", Value::Null).await.status, 403);
+    assert_eq!(mac.call("GET", &poll, "", b"").await.json()["state"], "expired");
+    let allowed = mac.from(HOME, "GET", &poll, "", Value::Null).await;
+    assert!(allowed.json()["state"] == "allowed" && allowed.open_to(HOME));
+    assert_eq!(mac.from(HOME, "GET", "/api/state", &allowed.cookie(), Value::Null).await.status, 200);
+
+    for _ in 0..4 {
+        let id = ask(HOME).await.json()["id"].as_str().unwrap().to_owned();
+        mac.access.answer(&id, false);
+        assert_eq!(mac.from(HOME, "GET", &format!("/api/pair/{id}"), "", Value::Null).await.json()["state"], "denied");
+    }
+    let often = ask(OFFICE).await;
+    assert!(often.status == 429 && often.open_to(OFFICE) && !mac.access.asking());
+    let coded = mac.from(OFFICE, "POST", "/api/pair", "", json!({ "code": mac.code().await, "name": "Pixel" })).await;
+    assert_eq!(coded.status, 200, "a code still works");
+    mac.access.answer(coded.json()["id"].as_str().unwrap(), false);
+    mac.access.age(Duration::from_secs(10 * 60));
+    assert_eq!(ask(HOME).await.status, 200);
+}
+
+#[tokio::test]
+async fn only_a_computer_of_the_same_user_may_ask() {
+    let mac = Mac::new(PhoneMode::Tailscale);
+    let (cookie, code) = (mac.pair("Pixel").await, mac.code().await);
+    let file = mac.dir.join("status");
+    let right: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let ask = async |body: Value| mac.from(HOME, "POST", "/api/pair", &cookie, body).await;
+    let (mut theirs, mut shared, mut unknown) = (right.clone(), right.clone(), right.clone());
+    theirs["Peer"]["mini"]["UserID"] = 8.into();
+    shared["Peer"]["mini"]["ShareeNode"] = true.into();
+    unknown["Peer"].as_object_mut().unwrap().remove("mini");
+    for (status, answer) in [(theirs.to_string(), 403), (shared.to_string(), 403), (unknown.to_string(), 403), (String::new(), 503)] {
+        std::fs::write(&file, status).unwrap();
+        for body in [json!({ "ask": true }), json!({ "code": code })] {
+            let got = ask(body).await;
+            assert!(got.status == answer && got.open_to(HOME) && !mac.access.asking(), "{got:?}");
+        }
+    }
+    std::fs::write(&file, right.to_string()).unwrap();
+    assert_eq!(ask(json!({ "code": code })).await.status, 200, "the code is still good, also while that computer is off");
+}
+
+#[tokio::test]
+async fn a_phone_that_is_here_already_gets_its_other_page_too() {
+    let mac = Mac::new(PhoneMode::Tailscale);
+    let (own, other) = (mac.pair("OnePlus").await, mac.pair("Other").await);
+    let from_home = mac.join(HOME, &own).await;
+    assert_eq!(mac.access.status().devices.iter().map(|d| &*d.name).collect::<Vec<_>>(), ["OnePlus", "Other"]);
+    for cookie in [&own, &from_home] {
+        assert_eq!(mac.from(HOME, "GET", "/api/state", cookie, Value::Null).await.status, 200);
+        assert_eq!(mac.call("GET", "/api/phone", cookie, b"").await.json()["name"], "OnePlus");
+    }
+    assert_eq!(mac.from(HOME, "GET", "/api/state", &other, Value::Null).await.status, 403, "another phone isn't touched");
+
+    // With a code it is the same, and asking again never pushes out the phone's other cookies.
+    let asked = mac.from(OFFICE, "POST", "/api/pair", &from_home, json!({ "code": mac.code().await, "name": "x" })).await.json();
+    let id = asked["id"].as_str().unwrap();
+    mac.access.answer(id, true);
+    let mut cookie = mac.from(OFFICE, "GET", &format!("/api/pair/{id}"), "", Value::Null).await.cookie();
+    for _ in 0..3 { cookie = mac.join(HOME, &cookie).await; }
+    for cookie in [&own, &from_home, &cookie] { assert_eq!(mac.call("GET", "/api/state", cookie, b"").await.status, 200); }
+    assert_eq!(mac.access.status().devices.len(), 2);
+
+    // The link that moves a phone into the app works from there as well.
+    let url = mac.call("POST", "/api/handoff", &other, b"").await.json()["url"].as_str().unwrap().to_owned();
+    let joined = mac.from(HOME, "POST", "/api/pair", "", json!({ "code": url.rsplit('=').next().unwrap() })).await;
+    assert!(joined.json()["state"] == "allowed" && joined.open_to(HOME));
+    assert_eq!(mac.from(HOME, "GET", "/api/state", &joined.cookie(), Value::Null).await.status, 200);
+
+    // Removed while its question was open: an answer must not bring it back.
+    mac.access.age(Duration::from_secs(10 * 60));
+    let id = mac.from(HOME, "POST", "/api/pair", &own, json!({ "ask": true })).await.json()["id"].as_str().unwrap().to_owned();
+    mac.access.answer(&id, true);
+    let phone = mac.access.status().devices.into_iter().find(|d| d.name == "OnePlus").unwrap();
+    mac.access.remove(&phone.id);
+    assert_eq!(mac.from(HOME, "GET", &format!("/api/pair/{id}"), &own, Value::Null).await.json()["state"], "expired");
+}
+
+#[tokio::test]
+async fn computers_of_the_same_user_are_found() {
+    let mac = Mac::new(PhoneMode::Tailscale);
+    let cookie = mac.pair("Pixel").await;
+    let hello = mac.from(HOME, "GET", "/api/hello", "", Value::Null).await;
+    assert!(hello.status == 200 && hello.open_to(HOME));
+    let about = hello.json();
+    assert!(about["dive"] == true && about["name"].as_str().is_some_and(|n| !n.is_empty()) && about["app"]["version"].is_string());
+    assert_eq!(about["os"], if cfg!(target_os = "macos") { "mac" } else { "linux" });
+    assert_eq!(mac.from("https://evil.example", "GET", "/api/hello", "", Value::Null).await.status, 403);
+    assert_eq!(mac.call("GET", "/api/computers", "", b"").await.status, 401);
+    assert_eq!(mac.call("GET", "/api/computers", &cookie, b"").await.json(), json!({ "computers": [] }));
+
+    let good = |name: &str| json!({ "dive": true, "name": name, "os": "windows" });
+    let base = |name: &str| format!("https://{name}.example.ts.net:8443");
+    let mut status: Value = serde_json::from_slice(&std::fs::read(mac.dir.join("status")).unwrap()).unwrap();
+    for (name, user, online, wait, about) in [
+        ("office", 7, true, 0, good("Office PC")),
+        ("Attic", 7, true, 1000, good("Attic PC")),
+        ("colleague", 8, true, 0, good("Colleague")),
+        ("off", 7, false, 0, good("Off")),
+        ("mac", 7, true, 0, good("This one")),
+        ("slow", 7, true, 20_000, good("Slow")),
+        ("slower", 7, true, 20_000, good("Slower")),
+        ("other", 7, true, 0, json!({ "name": "No Dive", "os": "mac" })),
+        ("strange", 7, true, 0, json!({ "dive": true, "name": "Strange", "os": "<b>" })),
+        ("wrong", 7, true, 0, json!(["dive"])),
+        ("nameless", 7, true, 0, good(" ")),
+        ("before", 7, true, 0, json!({ "old": true })),
+    ] {
+        status["Peer"][name] = json!({ "UserID": user, "DNSName": format!("{name}.example.ts.net."), "Online": online });
+        mac.hellos.lock().insert(base(&name.to_lowercase()), (wait, about));
+    }
+    status["Peer"]["shared"] = json!({ "UserID": 7, "DNSName": "shared.other.ts.net.", "Online": true });
+    mac.hellos.lock().insert("https://shared.other.ts.net:8443".into(), (0, good("Shared")));
+    status["Peer"]["sharee"] = json!({ "UserID": 7, "DNSName": "sharee.example.ts.net.", "Online": true, "ShareeNode": true });
+    mac.hellos.lock().insert(base("sharee"), (0, good("Sharee")));
+    status["Peer"]["before"]["HostName"] = "Basement".into();
+    status["Peer"]["silent"] = json!({ "UserID": 7, "DNSName": "silent.example.ts.net.", "Online": true });
+    std::fs::write(mac.dir.join("status"), status.to_string()).unwrap();
+    let started = Instant::now();
+    assert_eq!(mac.call("GET", "/api/computers", &cookie, b"").await.json(), json!({ "computers": [
+        { "base": base("attic"), "name": "Attic PC", "os": "windows" }, { "base": base("before"), "name": "Basement", "os": null, "old": true }, { "base": base("office"), "name": "Office PC", "os": "windows" },
+    ] }));
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn only_a_short_direct_answer_is_a_hello() {
+    let good = r#"{"dive":true}"#;
+    let long = format!(r#"{{"dive":true,"name":"{}"}}"#, "x".repeat(net::MAX_HELLO));
+    for (status, extra, body, right) in [
+        ("200 OK", "", good, true),
+        ("401 Unauthorized", "", r#"{"error":"","reason":"unpaired"}"#, true),
+        ("401 Unauthorized", "", good, false),
+        ("404 Not Found", "", good, false),
+        ("302 Found", "Location: /api/hello\r\n", good, false),
+        ("200 OK", "", &*long, false),
+        ("200 OK", "", "<html>", false),
+    ] {
+        let server = TcpListener::bind(("127.0.0.1", port())).await.unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        let answer = format!("HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let serve = tokio::spawn(async move {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let n = stream.read(&mut request).await.unwrap();
+            assert!(request[..n].starts_with(b"GET /api/hello HTTP/1.1\r\n"));
+            let _ = stream.write_all(answer.as_bytes()).await;
+            assert!(timeout(Duration::from_millis(200), server.accept()).await.is_err(), "one request only");
+        });
+        assert_eq!(net::hello(base).await.is_some(), right, "{status} {}", body.len());
+        serve.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn watching_beside_another_computer_does_not_keep_this_one_unlocked() {
+    let mac = Mac::new(PhoneMode::Tailscale);
+    let cookie = mac.pair("Pixel").await;
+    mac.access.stay_unlocked(true);
+    let mut watching = mac.socket("/api/events?watch", &cookie).await;
+    assert!(watching.next().await.unwrap().unwrap().is_text());
+    assert!(!mac.access.stays_unlocked());
+    drop(watching);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!mac.access.stays_unlocked());
+    let mut events = mac.socket("/api/events", &cookie).await;
+    assert!(events.next().await.unwrap().unwrap().is_text());
+    assert!(mac.access.stays_unlocked());
 }
 
 #[cfg(target_os = "macos")]

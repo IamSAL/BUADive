@@ -11,7 +11,8 @@ data class Mac(val base: String, val pin: String?) {
 
 data class Link(val mac: Mac, val code: String)
 
-private val TAILSCALE_HOST = Regex("""([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+ts\.net""")
+val LABEL = Regex("""[a-z0-9]([a-z0-9-]*[a-z0-9])?""")
+val TAILSCALE_HOST = Regex("""($LABEL\.)+ts\.net""")
 private val NUMBER = Regex("""0|[1-9]\d{0,2}""")
 private val PIN = Regex("""[0-9a-f]{64}""")
 private val CODE = Regex("""[A-Za-z0-9_-]{4,128}""")
@@ -74,7 +75,7 @@ fun isTailscale(address: ByteArray): Boolean {
     else bytes.take(6) == listOf(0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0)
 }
 
-private fun parse(text: String): URI? = try {
+fun parse(text: String): URI? = try {
     URI(text.trim())
 } catch (_: URISyntaxException) {
     null

@@ -226,6 +226,11 @@ fn current_run(phone: &Phone, running: bool) -> Option<String> {
     phone.harness.traces.with_runs(|runs| runs.last().map(|run| run.run_id.clone()))
 }
 
+/// Of the app on this computer.
+pub(super) fn app() -> Value {
+    json!({ "version": env!("CARGO_PKG_VERSION"), "build": env!("BUADIVE_BUILD").parse().unwrap_or(0u32) })
+}
+
 pub(super) fn state(phone: &Phone) -> Value {
     let status = phone.harness.status();
     let voice = phone.config.read().voice.clone();
@@ -246,7 +251,7 @@ pub(super) fn state(phone: &Phone) -> Value {
         "screen_sharing": mac::screen_sharing(),
         "android_app": *ANDROID_APP,
         "version": super::assets::version(),
-        "app": { "version": env!("CARGO_PKG_VERSION"), "build": env!("BUADIVE_BUILD").parse().unwrap_or(0u32) },
+        "app": app(),
         "android_version": *ANDROID_VERSION,
     })
 }

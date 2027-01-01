@@ -1,5 +1,5 @@
 // Live: cuts talk into sentences while it goes on, with the Mac listening along when it can.
-import { ApiError } from '/assets/net.js';
+import { ApiError, socket } from '/assets/net.js';
 const RATE = 16000;
 /** Seconds of quiet that end a sentence: found by the phone alone, and while the Mac should have said so long before. */
 const PAUSE = .9, LATE = 3;
@@ -41,7 +41,7 @@ export class Voice {
 export class Line {
   constructor(rec, { held, onopen, onpause, onwords, onclose }) {
     this.rate = rec.rate; this.step = rec.rate / RATE; this.half = Math.ceil(16 * Math.max(1, this.step)); this.filters = new Map(); this.next = 0; this.asked = new Map();
-    const ws = this.ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/live${held ? '?held' : ''}`); ws.binaryType = 'arraybuffer';
+    const ws = this.ws = socket('/api/live' + (held ? '?held' : '')); ws.binaryType = 'arraybuffer';
     ws.onopen = () => { if (this.gone) return; const r = rec.now; if (!r) return this.close(); this.open = true; this.base = this.begin = r.from; this.kept = new Int16Array(0); r.parts.forEach(p => this.feed(p)); onopen(); };
     ws.onmessage = e => {
       if (this.gone) return; const got = JSON.parse(e.data);
