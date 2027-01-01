@@ -154,7 +154,7 @@ fn pointer_screen(mtm: MainThreadMarker) -> Option<Retained<NSScreen>> {
     Some(screen)
 }
 
-fn create(mtm: MainThreadMarker, open_companion: Arc<AtomicBool>, quit: Arc<AtomicBool>) {
+fn create(mtm: MainThreadMarker, open_companion: Arc<AtomicBool>, quit: Arc<AtomicBool>, lang: UiLanguage) {
     if let Some(screen) = pointer_screen(mtm) {
         BACKING_SCALE.store((screen.backingScaleFactor() as f32).to_bits(), Ordering::Relaxed);
     }
@@ -179,10 +179,10 @@ fn create(mtm: MainThreadMarker, open_companion: Arc<AtomicBool>, quit: Arc<Atom
 
     let logo = include_bytes!(concat!(env!("OUT_DIR"), "/logo.rgba")).to_vec();
     let spec = TraySpec::new("buadive", "BUA Dive", TrayIcon::rgba(256, 256, logo))
-        .tooltip("BUA Dive · Click to toggle the mic · Right-click to open or quit")
+        .tooltip(tr(lang, "BUA Dive · Click to toggle the mic · Right-click to open or quit"))
         .menu(vec![
-            TrayItem::action(TrayCommand::Open.id().to_string(), "Open BUA Dive"),
-            TrayItem::action(TrayCommand::Quit.id().to_string(), "Quit BUA Dive"),
+            TrayItem::action(TrayCommand::Open.id().to_string(), tr(lang, "Open BUA Dive")),
+            TrayItem::action(TrayCommand::Quit.id().to_string(), tr(lang, "Quit BUA Dive")),
         ]);
     let tray = Tray::new(spec, move |event| match event {
         TrayEvent::Activate { .. } => send(Input::Toggle),
@@ -204,7 +204,8 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
     let (tx, rx) = channel();
     INPUT.set(tx).map_err(|_| anyhow!("The notch is already running"))?;
     let (open_companion, quit) = (Arc::clone(&shared.open_companion), Arc::clone(&shared.quit));
-    on_main(move |mtm| create(mtm, open_companion, quit));
+    let lang = shared.config.read().ui_language;
+    on_main(move |mtm| create(mtm, open_companion, quit, lang));
     wake();
 
     let mut next_frame = Instant::now();

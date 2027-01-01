@@ -10,7 +10,7 @@
 //! - `«escalate!vision,"canvas drawing"»` / `«escalate!plan,"multi-step formula"»`
 //! strictly into typed `PlannedStep` / `ReflexDecision` values checked by `validate_tool_schema`.
 
-use crate::decision::PlannedStep;
+use crate::parsing::plan::PlannedStep;
 use crate::stream_parser::{
     is_consequential_step, is_navigation_tool, validate_tool_schema, StreamParseEvent,
     StreamedAction,

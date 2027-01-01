@@ -132,6 +132,10 @@ fn focus_if_given(window: isize) -> Result<()> {
     }
     Ok(())
 }
+/// Panels are not clicked through by mistake here; see the Windows version.
+pub fn shell_covering(_window: isize, _x: i32, _y: i32) -> Option<(i32, i32, i32, i32)> {
+    None
+}
 pub fn mouse_click(window: isize, x: i32, y: i32, right: bool, double: bool) -> Result<()> {
     check_target(window, x, y)?;
     focus_if_given(window)?;

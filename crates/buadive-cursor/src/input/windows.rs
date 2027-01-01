@@ -103,6 +103,26 @@ fn same_process_hwnd(a: HWND, b: HWND) -> bool {
     pid_a != 0 && pid_a == pid_b
 }
 
+/// The taskbar or desktop that would take a click meant for `window` at (x, y), as
+/// (left, top, right, bottom). None when the window itself, or one of its popups, is hit.
+pub fn shell_covering(window: isize, x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
+    if window == 0 {
+        return None;
+    }
+    unsafe {
+        if is_windows_shell_surface(GetAncestor(HWND(window as *mut core::ffi::c_void), GA_ROOT)) {
+            return None;
+        }
+        let root = GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT);
+        if !is_windows_shell_surface(root) {
+            return None;
+        }
+        let mut r = RECT::default();
+        GetWindowRect(root, &mut r).ok()?;
+        Some((r.left, r.top, r.right, r.bottom))
+    }
+}
+
 impl PointerTarget {
     fn at(expected: isize, x: i32, y: i32) -> Result<Self> {
         Self::at_with_shell(expected, x, y, false)

@@ -1,6 +1,6 @@
 //! macOS access that BUA Dive needs, with ways to fix what is missing.
 use super::super::*;
-use std::process::Command;
+use std::{fs, io, path::Path, process::Command, time::UNIX_EPOCH};
 
 /// Matches `CFBundleIdentifier` in `scripts/Info.plist`.
 const BUNDLE_ID: &str = "com.buadive.app";
@@ -87,38 +87,95 @@ fn run(command: &mut Command) -> Result<(), String> {
 fn open_settings(s: &mut CompanionState, item: &Item) {
     let url = format!("x-apple.systempreferences:com.apple.preference.security?{}", item.pane);
     if let Err(e) = run(Command::new("/usr/bin/open").arg(url)) {
-        s.toast = Some(format!("System Settings did not open: {e}"));
+        s.toast = Some(i18n::system_settings_failed(s.lang(), &e));
     }
 }
 
 /// Forgets the saved choice, which macOS keeps for an older build even when the switch looks on.
+fn forget(item: &Item) -> Result<(), String> {
+    run(Command::new("/usr/bin/tccutil").args(["reset", item.service, BUNDLE_ID]))
+}
+
+/// An ad-hoc signature changes with every build, so access given to the last one is refused while
+/// its switch still looks on. Run before the startup prompts, so macOS can ask for this build.
+pub(crate) fn reset_after_update() {
+    // A bare binary uses the access of its terminal.
+    if crate::package::installed_path().is_err() {
+        return;
+    }
+    let build = match build_id() {
+        Ok(build) => build,
+        Err(e) => return tracing::warn!("Could not identify this build: {e}"),
+    };
+    let missing: Vec<_> = [
+        (&SCREEN, buadive_cursor::screenshot::can_record_screen()),
+        (&ACCESSIBILITY, buadive_uia::ax::trusted()),
+    ]
+    .into_iter()
+    .filter_map(|(item, allowed)| (!allowed).then_some(item))
+    .collect();
+    let seen = AppConfig::config_path().with_file_name("permissions-build");
+    if let Err(e) = reset_once_per_build(&seen, &build, &missing, forget) {
+        tracing::warn!("Could not reset access from an older build: {e}");
+    }
+}
+
+/// Changes with every build, but not when the same one is moved or reopened.
+fn build_id() -> io::Result<String> {
+    let exe = fs::metadata(std::env::current_exe()?)?;
+    let modified = exe.modified()?.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    Ok(format!("{} {} {modified}", env!("CARGO_PKG_VERSION"), exe.len()))
+}
+
+/// Only the first launch of a build resets, so access the user turns off later stays off.
+/// A failed reset is tried again on the next launch.
+fn reset_once_per_build(
+    seen: &Path,
+    build: &str,
+    missing: &[&Item],
+    mut forget: impl FnMut(&Item) -> Result<(), String>,
+) -> Result<(), String> {
+    if fs::read_to_string(seen).is_ok_and(|last| last == build) {
+        return Ok(());
+    }
+    for item in missing {
+        forget(item).map_err(|e| format!("{}: {e}", item.title))?;
+    }
+    if let Some(folder) = seen.parent() {
+        fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    }
+    fs::write(seen, build).map_err(|e| e.to_string())
+}
+
 fn reset(s: &mut CompanionState, item: &Item) {
-    s.toast = Some(match run(Command::new("/usr/bin/tccutil").args(["reset", item.service, BUNDLE_ID])) {
-        Ok(()) => format!("{} was reset. Quit and reopen BUA Dive, then allow access.", item.title),
-        Err(e) => format!("{} could not be reset: {e}", item.title),
+    let lang = s.lang();
+    let title = tr(lang, item.title);
+    s.toast = Some(match forget(item) {
+        Ok(()) => i18n::permission_reset_ok(lang, title),
+        Err(e) => i18n::permission_reset_err(lang, title, &e),
     });
     s.permissions = Permissions::check();
 }
 
-fn permission_row(item: &'static Item, access: Access, bundled: bool, k: &Kit, stack: bool) -> El {
-    let (label, color) = match access {
+fn permission_row(lang: UiLanguage, item: &'static Item, access: Access, bundled: bool, k: &Kit, stack: bool) -> El {
+    let (label_en, color) = match access {
         Access::Allowed => ("Allowed", success_color()),
         Access::NotAsked => ("Not asked yet", text_muted()),
         Access::Off => ("Not allowed", warning_color()),
     };
     let details = col().gap(4.)
         .child(row().gap(10.).items_center()
-            .child(text(item.title).font(inter_style(14., 510.).lh(19.)).color(text_primary()))
-            .child(pill_badge(label, color).key(format!("permission-{}", item.service))))
-        .child(text(item.purpose).w_full().wrap().font(inter_style(12.5, 420.).lh(18.)).color(text_dim()));
+            .child(text(tr(lang, item.title)).font(ui_style(lang, 14., 510.).lh(19.)).color(text_primary()))
+            .child(pill_badge(tr(lang, label_en), color).key(format!("permission-{}", item.service))))
+        .child(text(tr(lang, item.purpose)).w_full().wrap().font(ui_style(lang, 12.5, 420.).lh(18.)).color(text_dim()));
     let mut actions = row().gap(8.).items_center();
     if access == Access::Off {
         if bundled {
-            actions = actions.child(Button::new("Reset").variant(ButtonVariant::GhostMuted)
+            actions = actions.child(Button::new(tr(lang, "Reset")).variant(ButtonVariant::GhostMuted)
                 .on_press(|s: &mut CompanionState| reset(s, item))
                 .build(k).key(format!("permission-reset-{}", item.service)));
         }
-        actions = actions.child(Button::new("Open System Settings")
+        actions = actions.child(Button::new(tr(lang, "Open System Settings"))
             .on_press(|s: &mut CompanionState| open_settings(s, item))
             .build(k).key(format!("permission-open-{}", item.service)));
     }
@@ -131,25 +188,49 @@ fn permission_row(item: &'static Item, access: Access, bundled: bool, k: &Kit, s
 }
 
 pub(super) fn permission_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
+    let lang = s.lang();
     let p = s.permissions;
-    let summary = match p.missing() {
+    let summary = tr(lang, match p.missing() {
         0 => "BUA Dive has the access it needs to control this Mac.",
         1 => "One required permission is missing.",
         _ => "Two required permissions are missing.",
-    };
+    });
     let any_off = [p.screen, p.accessibility, p.microphone].contains(&Access::Off);
-    let help = if p.bundled {
+    let help = tr(lang, if p.bundled {
         "Turn on BUA Dive in System Settings, then quit and reopen it. If it is already on there, that access may belong to an older build. Press Reset, reopen BUA Dive and allow access again."
     } else {
         "Turn on the terminal that runs BUA Dive in System Settings, then restart that terminal."
-    };
-    section_card("Permissions", col().w_full().gap(10.)
+    });
+    section_card(tr(lang, "Permissions"), col().w_full().gap(10.)
         .child(field_label(summary))
-        .child(permission_row(&SCREEN, p.screen, p.bundled, k, stack))
-        .child(permission_row(&ACCESSIBILITY, p.accessibility, p.bundled, k, stack))
-        .child(permission_row(&MICROPHONE, p.microphone, p.bundled, k, stack))
+        .child(permission_row(lang, &SCREEN, p.screen, p.bundled, k, stack))
+        .child(permission_row(lang, &ACCESSIBILITY, p.accessibility, p.bundled, k, stack))
+        .child(permission_row(lang, &MICROPHONE, p.microphone, p.bundled, k, stack))
         .children(any_off.then(|| field_label(help)))
-        .child(row().child(Button::new("Check again").variant(ButtonVariant::GhostMuted)
+        .child(row().child(Button::new(tr(lang, "Check again")).variant(ButtonVariant::GhostMuted)
             .on_press(|s: &mut CompanionState| s.permissions = Permissions::check())
             .build(k).key("permissions-check"))))
+}
+
+#[test]
+fn missing_access_is_reset_once_for_each_build() {
+    let root = std::env::temp_dir().join(format!("bua-permissions-{}", std::process::id()));
+    let seen = root.join("permissions-build");
+    let launch = |build: &str, missing: &[&Item], works: bool| {
+        let mut services = Vec::new();
+        let result = reset_once_per_build(&seen, build, missing, |item| {
+            services.push(item.service);
+            if works { Ok(()) } else { Err("denied".into()) }
+        });
+        assert_eq!(result.is_ok(), works || services.is_empty());
+        services
+    };
+
+    assert_eq!(launch("1", &[&SCREEN, &ACCESSIBILITY], true), ["ScreenCapture", "Accessibility"]);
+    assert!(launch("1", &[&ACCESSIBILITY], true).is_empty(), "turned off by the user");
+    assert_eq!(launch("2", &[&ACCESSIBILITY], false), ["Accessibility"]);
+    assert_eq!(launch("2", &[&ACCESSIBILITY], true), ["Accessibility"], "a failed reset is retried");
+    assert!(launch("3", &[], true).is_empty(), "access that still works is kept");
+    assert!(launch("3", &[&SCREEN], true).is_empty());
+    fs::remove_dir_all(root).unwrap();
 }

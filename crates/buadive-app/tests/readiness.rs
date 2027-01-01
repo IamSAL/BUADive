@@ -10,12 +10,19 @@ fn unavailable_model_blocks_local_launch_before_tool_dispatch() {
     let mut config = AppConfig::default();
     config.provider = ProviderKind::OpenAiByok;
     config.model = "offline-test".into();
-    config.byok.openai_base_url = "http://127.0.0.1:1/v1".into();
-    for (key, expected) in [("", "Settings"), ("fixture", "Network")] {
-        config.byok.openai_api_key = key.into();
+    // A remote gateway needs a key; a local server does not, so it is only unreachable.
+    for (base, key, expected) in [
+        ("https://example.invalid/v1", "", "Settings"),
+        ("http://127.0.0.1:1/v1", "", "Network"),
+        ("http://127.0.0.1:1/v1", "fixture", "Network"),
+    ] {
+        config.byok.openai_base_url = base.into();
+        // Use the legacy on-disk format so this fixture never touches a real keyring.
+        let mut fixture = serde_json::to_value(&config).unwrap();
+        fixture["byok"]["openai_api_key"] = key.into();
         fs::write(
             dir.join("config.json"),
-            serde_json::to_vec(&config).unwrap(),
+            serde_json::to_vec(&fixture).unwrap(),
         )
         .unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_buadive"))

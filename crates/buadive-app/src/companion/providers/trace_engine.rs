@@ -98,18 +98,19 @@ impl CompanionState {
             })
         });
         match saved {
-            Ok(()) => self.byok_test_status = Some((true, "Connected to Trace Engine.".into())),
+            Ok(()) => self.byok_test_status = Some((true, tr(self.lang(), "Connected to Trace Engine.").into())),
             Err(error) => self.trace_engine.error = Some(error.to_string()),
         }
     }
 }
 
 pub(super) fn connect_row(s: &CompanionState, k: &Kit) -> El {
+    let lang = s.lang();
     let active = s.trace_engine.active();
     let button = if active.is_some() {
-        Button::new("Cancel").on_press(|s: &mut CompanionState| s.trace_engine.cancel())
+        Button::new(tr(lang, "Cancel")).on_press(|s: &mut CompanionState| s.trace_engine.cancel())
     } else {
-        Button::new("Connect Trace")
+        Button::new(tr(lang, "Connect Trace"))
             .disabled(!s.trace_engine_ready())
             .on_press(|s: &mut CompanionState| s.connect_trace_engine())
     };
@@ -121,10 +122,10 @@ pub(super) fn connect_row(s: &CompanionState, k: &Kit) -> El {
     match (active, &s.trace_engine.error) {
         (Some(Request { code: Some(code), .. }), _) => line
             .child(text(code.clone()).key("trace-engine-code").font(inter_style(15., 620.).lh(20.)).color(text_primary()))
-            .child(note("Check that Trace Engine shows this code, then approve it there.")),
-        (Some(_), _) => line.child(note("Asking Trace Engine…")),
+            .child(note(tr(lang, "Check that Trace Engine shows this code, then approve it there."))),
+        (Some(_), _) => line.child(note(tr(lang, "Asking Trace Engine…"))),
         (None, Some(error)) => line.child(note(error).color(warning_color())),
-        (None, None) => line.child(note(HINT)),
+        (None, None) => line.child(note(tr(lang, HINT))),
     }
 }
 

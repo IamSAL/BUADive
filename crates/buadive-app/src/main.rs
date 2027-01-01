@@ -1,5 +1,7 @@
 mod app_control;
 mod dependencies;
+mod i18n;
+mod locales;
 mod updates;
 mod package;
 mod art;
@@ -90,11 +92,17 @@ enum Commands {
         steer_delay_ms: u64,
         #[arg(long)]
         trace_out: Option<String>,
+        /// Start a new session instead of continuing the saved one
+        #[arg(long)]
+        fresh: bool,
     },
     /// Inspect foreground window accessibility DOM + estimated token count
     UiaDump {
         #[arg(long, default_value_t = 60)]
         max_nodes: usize,
+        /// Print the page text `read_page` returns, including scrolled-out content
+        #[arg(long)]
+        text: bool,
     },
     /// Probe all BYOS subscription CLIs and models
     Providers {
@@ -206,6 +214,9 @@ enum Commands {
         out: String,
         #[arg(long, default_value = "timeline")]
         tab: String,
+        /// Render the UI in this language (`en`, `zh-CN`, `bn`)
+        #[arg(long)]
+        lang: Option<String>,
     },
 }
 
@@ -264,6 +275,7 @@ fn main() -> Result<()> {
             steer_after,
             steer_delay_ms,
             trace_out,
+            fresh,
         } => run_desktop_task(&rt, run_cli_task(
             goal,
             provider,
@@ -276,8 +288,9 @@ fn main() -> Result<()> {
             steer_after,
             steer_delay_ms,
             trace_out,
+            fresh,
         )),
-        Commands::UiaDump { max_nodes } => rt.block_on(run_uia_dump(max_nodes)),
+        Commands::UiaDump { max_nodes, text } => rt.block_on(run_uia_dump(max_nodes, text)),
         Commands::Providers { discover } => rt.block_on(run_providers_probe(discover)),
         Commands::TestStt { wav, model } => run_test_stt(wav, model),
         Commands::TestReflex { goal, partial } => rt.block_on(run_test_reflex(goal, partial)),
@@ -375,15 +388,20 @@ fn main() -> Result<()> {
             println!("Signed {} (sha256: {}) -> {}", file, sha, sig_path.display());
             Ok(())
         }
-        Commands::Snap { out, tab } => {
+        Commands::Snap { out, tab, lang } => {
             if tab == "notch" { return notch::preview(&out); }
             if tab == "annotations" { return buadive_cursor::annotate::preview(&out); }
+            let lang = match lang {
+                Some(code) => Some(buadive_core::UiLanguage::from_code(&code)
+                    .ok_or_else(|| anyhow::anyhow!("Unknown UI language `{code}`"))?),
+                None => None,
+            };
             let t = match tab.to_ascii_lowercase().as_str() {
                 "models" => companion::ActiveTab::Models,
                 "tests" => companion::ActiveTab::Tests,
                 _ => companion::ActiveTab::Timeline,
             };
-            companion::render_headless_snap(&out, t, &tab)?;
+            companion::render_headless_snap(&out, t, &tab, lang)?;
             println!("Rendered Rune UI snapshot to {}", out);
             Ok(())
         }
@@ -429,6 +447,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     // Both calls show the system prompt once. The timeline reports a missing permission.
     #[cfg(target_os = "macos")]
     {
+        companion::reset_after_update();
         buadive_uia::ax::request_access();
         buadive_cursor::screenshot::request_screen_recording();
     }
@@ -440,7 +459,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         }
         buadive_cursor::lens::user_pointer()
     });
-    let traces = TraceStore::new();
+    let traces = TraceStore::new_persistent();
     let uia = UiaEngine::start()?;
     let apps = AppCatalog::new_indexed();
     let cursor = CursorAnimator::start(hub.clone(), cfg.read().human_override_enabled).ok();
@@ -476,10 +495,14 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let mut harness = AgentHarness::new(providers.clone(), executor, traces, hub.clone())
         .with_confirm_handler(move |action, target, detail| {
             // Respect live config toggle even if flipped mid-run via "Bypass all"
-            if !confirm_cfg.read().confirm_dialog_enabled {
+            let (confirm_enabled, ui_lang) = {
+                let c = confirm_cfg.read();
+                (c.confirm_dialog_enabled, c.ui_language)
+            };
+            if !confirm_enabled {
                 return true;
             }
-            match confirm::request_human_confirmation_live(
+            match confirm::request_human_confirmation_live_with_lang(
                 &confirm::ConfirmRequest {
                     action: action.to_string(),
                     target: target.to_string(),
@@ -487,6 +510,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                 },
                 Some(confirm_voice.clone()),
                 Some(confirm_hub.clone()),
+                ui_lang,
             ) {
                 confirm::ConfirmOutcome::Approved => true,
                 confirm::ConfirmOutcome::BypassAll => {
@@ -503,6 +527,10 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         let _guard = rt.enter();
         harness.observer.spawn_event_refresher(uia.clone(), w.change_signal());
     }
+    // The session continues across relaunches, and a model picked mid-task takes it over.
+    harness.persist_session = true;
+    let live_cfg = Arc::clone(&cfg);
+    harness = harness.with_live_settings(move || live_cfg.read().clone());
     let installed_names: Vec<String> = apps
         .search(None, 200)
         .into_iter()
@@ -595,6 +623,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         });
     }
     let new_session_signal = Arc::new(AtomicBool::new(false));
+    let reconfigured_signal = Arc::new(AtomicBool::new(false));
     let phone = phone::Phone {
         harness: harness.clone(),
         voice: voice.clone(),
@@ -606,6 +635,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let speaker = tts::Speaker::start(&rt, voice.clone());
     rt.spawn(start_tasks(
         phone.clone(),
+        Arc::clone(&reconfigured_signal),
         hub.subscribe(),
         None,
         #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
@@ -638,6 +668,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         quit_signal: quit,
         instance: Arc::clone(&instance),
         new_session_signal,
+        reconfigured_signal,
         start_in_background,
     });
 
@@ -673,12 +704,13 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
 /// Messages from phones are asked for only here, so one never meets the task before it.
 async fn start_tasks(
     phone: phone::Phone,
+    reconfigured: Arc<AtomicBool>,
     mut events: tokio::sync::broadcast::Receiver<SteerEvent>,
     window: Option<isize>,
     #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))] speaker: Option<tts::Speaker>,
 ) {
     let runner = &phone.harness;
-    let mut active_session: Option<buadive_agent::AgentRunOutcome> = None;
+    let mut active_session = runner.load_session();
     loop {
         let next = tokio::select! {
             // What is said at the Mac goes first.
@@ -724,6 +756,10 @@ async fn start_tasks(
         }
         if phone.new_session.swap(false, std::sync::atomic::Ordering::SeqCst) {
             active_session = None;
+            runner.forget_session();
+        }
+        if reconfigured.swap(false, std::sync::atomic::Ordering::SeqCst) && let Some(session) = active_session.as_mut() {
+            session.reconfigured();
         }
         notch::wake();
         let config = phone.config.read().clone();
@@ -739,6 +775,10 @@ async fn start_tasks(
                         let _ = published_at;
                         speaker.read(&live.output_text);
                     }
+                }
+                // Already handed over, so the next command need not do it again.
+                if outcome.switched_mid_task {
+                    reconfigured.store(false, std::sync::atomic::Ordering::SeqCst);
                 }
                 active_session = Some(outcome);
                 notch::wake();
@@ -844,6 +884,7 @@ async fn run_cli_task(
     steer_after: Option<String>,
     steer_delay_ms: u64,
     trace_out: Option<String>,
+    fresh: bool,
 ) -> Result<()> {
     let mut cfg = AppConfig::load();
     if let Some(p) = provider.and_then(|s| ProviderKind::from_id(&s)) {
@@ -865,7 +906,7 @@ async fn run_cli_task(
     if let Some(m) = model {
         cfg.model = m;
     }
-    if let Some(e) = effort.and_then(|s| ReasoningEffort::from_str_loose(&s)) {
+    if let Some(e) = effort.as_deref().and_then(ReasoningEffort::from_str_loose) {
         cfg.reasoning_effort = e;
     }
     if no_cursor {
@@ -894,7 +935,13 @@ async fn run_cli_task(
         executor = executor.with_uia_signal(w.change_signal());
         w.set_task_active(true);
     }
-    let harness = AgentHarness::new(providers.clone(), executor, traces.clone(), hub.clone());
+    let mut harness = AgentHarness::new(providers.clone(), executor, traces.clone(), hub.clone());
+    harness.fixed_effort = effort.as_deref().and_then(ReasoningEffort::from_str_loose).is_some();
+    harness.persist_session = true;
+    if fresh {
+        harness.forget_session();
+    }
+    let session = harness.load_session();
 
     let mut events = hub.subscribe();
     let initial_event = if let Some(extra_steer) = steer_after {
@@ -932,7 +979,7 @@ async fn run_cli_task(
     );
 
     let outcome = harness
-        .run_with_events(initial_event, cfg, None, None, &mut events)
+        .run_with_events(initial_event, cfg, None, session.as_ref(), &mut events)
         .await?;
     drop(watcher);
 
@@ -950,8 +997,15 @@ async fn run_cli_task(
     Ok(())
 }
 
-async fn run_uia_dump(max_nodes: usize) -> Result<()> {
+async fn run_uia_dump(max_nodes: usize, text: bool) -> Result<()> {
     let uia = UiaEngine::start()?;
+    if text {
+        let started = std::time::Instant::now();
+        let page = uia.read_page(0, 20_000).await?;
+        println!("{page}");
+        println!("--- {} chars in {}ms ---", page.chars().count(), started.elapsed().as_millis());
+        return Ok(());
+    }
     let snap = uia.snapshot_foreground(max_nodes).await?;
     let compact = snap.to_compact_prompt(max_nodes);
     let est_tokens = (compact.len() as f32 / 4.0).ceil() as usize;
@@ -996,14 +1050,14 @@ fn run_test_stt(wav_path: Option<String>, model_override: Option<String>) -> Res
     if let Some(m) = model_override {
         cfg.voice.stt_model_path = m;
     }
-    println!("Loading transcribe.cpp: {}", cfg.voice.transcribe_dll_path);
+    println!("Speech library:         {}", cfg.voice.transcribe_dll_path);
     println!("Loading STT model:      {}", cfg.voice.stt_model_path);
     let started = std::time::Instant::now();
     let mut eng = TranscribeEngine::load_for_voice(&cfg.voice)?;
     println!(
-        "Loaded {} (transcribe.cpp {}) in {}ms! ABI verified OK.",
+        "Loaded {} ({}) in {}ms!",
         eng.model_label(),
-        eng.version(),
+        eng.engine(),
         started.elapsed().as_millis()
     );
 

@@ -1,9 +1,11 @@
+// not Bend: BUADive implements its Codex app-server transport and tests in Rust.
+use crate::byok::client::openai_reasoning_effort;
 use crate::discovery::{account_env, command_for_provider, resolve_executable, spawn_cli_command};
-use crate::types::{ChatImage, TurnDelta, TurnRequest, TurnResponse};
+use crate::types::{ChatImage, ContextFill, TurnDelta, TurnRequest, TurnResponse};
 use anyhow::{anyhow, Context, Result};
 use buadive_core::{ProviderKind, ReasoningEffort};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -58,6 +60,7 @@ fn warm_thread_drops_unbound_and_previous_turn_events() {
 /// BUA Dive's compact `SYSTEM_PROMPT`, streams live deltas, and supports instant `turn/interrupt`.
 pub struct WarmCodexClient {
     pub(crate) isolated: bool,
+    prefer_ultrafast: bool,
     cwd: PathBuf,
     stdin: Arc<Mutex<ChildStdin>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>,
@@ -70,6 +73,11 @@ pub struct WarmCodexClient {
     active_effort: Arc<Mutex<ReasoningEffort>>,
     active_system_prompt: Arc<Mutex<String>>,
     standby_thread: Arc<Mutex<Option<StandbyThread>>>,
+    thread_models: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    /// How full each thread was after its latest model call.
+    contexts: Arc<std::sync::Mutex<HashMap<String, ContextFill>>>,
+    /// Models that refused reasoning effort "none".
+    refused_none: std::sync::Mutex<HashSet<String>>,
 }
 
 fn isolated_thread_config(config: &Value, skills: &Value) -> Result<Value> {
@@ -150,9 +158,13 @@ impl WarmCodexClient {
         #[cfg(windows)]
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn {} app-server", exe.display()))?;
+        Self::connect_child(child, cwd).await
+    }
+
+    pub(crate) async fn connect_child(mut child: Child, cwd: PathBuf) -> Result<Self> {
         let stdin = Arc::new(Mutex::new(child.stdin.take().unwrap()));
         let stdout = child.stdout.take().unwrap();
 
@@ -165,9 +177,14 @@ impl WarmCodexClient {
         let active_bg = Arc::clone(&active_turn);
         let notify_bg = Arc::clone(&turn_done_notify);
         let stdin_bg = Arc::clone(&stdin);
+        let thread_models: Arc<std::sync::Mutex<HashMap<String, String>>> = Arc::default();
+        let models_bg = Arc::clone(&thread_models);
+        let contexts: Arc<std::sync::Mutex<HashMap<String, ContextFill>>> = Arc::default();
+        let contexts_bg = Arc::clone(&contexts);
 
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
+            let mut token_totals = HashMap::new();
             while let Ok(Some(line)) = lines.next_line().await {
                 let trimmed = line.trim();
                 if !trimmed.starts_with('{') {
@@ -346,6 +363,17 @@ impl WarmCodexClient {
                             notify_bg.notify_waiters();
                         }
                     }
+                    "thread/tokenUsage/updated" => {
+                        let tid = params.get("threadId").and_then(|v| v.as_str()).unwrap_or("");
+                        if let (Some(fill), Ok(mut fills)) = (context_fill(params), contexts_bg.lock()) {
+                            fills.insert(tid.to_string(), fill);
+                        }
+                        let total = params.pointer("/tokenUsage/total").unwrap_or(&Value::Null);
+                        if let Some(call) = crate::usage::codex_call(&mut token_totals, tid, total) {
+                            let model = models_bg.lock().ok().and_then(|m| m.get(tid).cloned()).unwrap_or_default();
+                            crate::usage::record(&model, call);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -371,6 +399,7 @@ impl WarmCodexClient {
 
         let client = Self {
             isolated: false,
+            prefer_ultrafast: std::env::var("BUADIVE_CODEX_ULTRAFAST").as_deref() == Ok("1"),
             cwd,
             stdin,
             pending,
@@ -383,6 +412,9 @@ impl WarmCodexClient {
             active_effort: Arc::new(Mutex::new(ReasoningEffort::Low)),
             active_system_prompt: Arc::new(Mutex::new(String::new())),
             standby_thread: Arc::new(Mutex::new(None)),
+            thread_models,
+            contexts,
+            refused_none: Default::default(),
         };
 
         client
@@ -517,7 +549,22 @@ impl WarmCodexClient {
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("Codex thread/start returned no thread.id"))?
             .to_string();
+        if let Ok(mut models) = self.thread_models.lock() {
+            models.insert(tid.clone(), model.to_string());
+        }
         Ok(tid)
+    }
+
+    /// Whether a thread is open for the next turn to continue.
+    pub async fn has_conversation(&self) -> bool {
+        self.active_thread_id.lock().await.is_some()
+    }
+
+    /// Makes the next turn start a new thread, unless a turn is running.
+    pub async fn forget_conversation(&self) {
+        if self.active_turn.lock().await.is_none() {
+            *self.active_thread_id.lock().await = None;
+        }
     }
 
     pub async fn cancel_active_turn(&self) {
@@ -640,6 +687,19 @@ impl WarmCodexClient {
             };
             let input_items = build_turn_inputs(&prompt_text, &req.images);
 
+            // Ask the same account's app-server, not a global or cached discovery result.
+            // Older servers may not implement model/list; keep ordinary Fast in that case.
+            let ultrafast = req.codex_fast
+                && self.prefer_ultrafast
+                && self
+                    .request(
+                        "model/list",
+                        json!({"limit": 100, "includeHidden": false}),
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    .is_ok_and(|list| supports_ultrafast(&list, &clean_model));
+
             let (local_tx, mut local_rx) = mpsc::unbounded_channel::<TurnDelta>();
             let (done_tx, done_rx) = oneshot::channel::<TurnDone>();
             {
@@ -669,16 +729,23 @@ impl WarmCodexClient {
                 (text, thoughts)
             });
 
+            let effort = if req.effort == ReasoningEffort::None
+                && self.refused_none.lock().is_ok_and(|models| models.contains(&clean_model))
+            {
+                ReasoningEffort::Low
+            } else {
+                req.effort
+            };
             let mut turn_params = json!({
                 "threadId": thread_id,
-                "effort": req.effort.as_str(),
-                "summary": codex_reasoning_summary(req.effort),
+                "effort": openai_reasoning_effort(&clean_model, effort),
+                "summary": codex_reasoning_summary(effort),
                 "input": input_items
             });
             if !clean_model.is_empty() && clean_model != "default" {
                 turn_params["model"] = json!(clean_model);
             }
-            apply_codex_fast(&mut turn_params, req.codex_fast);
+            apply_codex_fast(&mut turn_params, req.codex_fast, ultrafast);
 
             let start_res = self
                 .request("turn/start", turn_params, Duration::from_secs(15))
@@ -699,6 +766,7 @@ impl WarmCodexClient {
                     self.active_turn.lock().await.take();
                     self.turn_done_notify.notify_waiters();
                     let _ = collector.await;
+                    self.note_refused_none(&clean_model, effort, &format!("{err:#}"));
                     if attempts < 2 {
                         tracing::warn!(
                             "Codex turn/start failed on attempt 1 ({err:#}); rotating to fresh thread"
@@ -755,7 +823,8 @@ impl WarmCodexClient {
                 let emsg = done
                     .error
                     .unwrap_or_else(|| "Codex turn failed without output".into());
-                if attempts < 2 && is_retryable_thread_error(&emsg) {
+                let refused = self.note_refused_none(&clean_model, effort, &emsg);
+                if attempts < 2 && (refused || is_retryable_thread_error(&emsg)) {
                     force_new_thread = true;
                     continue;
                 }
@@ -766,8 +835,22 @@ impl WarmCodexClient {
                 raw_text: text,
                 thoughts,
                 elapsed_ms: started.elapsed().as_millis() as u64,
+                context: self.contexts.lock().ok().and_then(|fills| fills.get(&thread_id).copied()),
             });
         }
+    }
+
+    /// GPT-6.2 Sol has no "none" level and fails the turn instead of using its lowest, so
+    /// remember the refusal and send that model "low" from then on.
+    fn note_refused_none(&self, model: &str, effort: ReasoningEffort, error: &str) -> bool {
+        let refused = effort == ReasoningEffort::None
+            && (error.contains("'none' is not supported") || error.contains("reasoning.effort"));
+        if refused {
+            if let Ok(mut models) = self.refused_none.lock() {
+                models.insert(model.to_string());
+            }
+        }
+        refused
     }
 
     pub async fn shutdown(&self) {
@@ -777,10 +860,37 @@ impl WarmCodexClient {
     }
 }
 
-fn apply_codex_fast(params: &mut Value, fast: bool) {
-    // A thread-level serviceTier would leak priority into later turns on reuse.
+/// The size of a thread after its latest call, from a token usage notification.
+fn context_fill(params: &Value) -> Option<ContextFill> {
+    let last = params.pointer("/tokenUsage/last")?;
+    let read = |key: &str| last.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let used = read("inputTokens") + read("outputTokens");
+    let window = params.pointer("/tokenUsage/modelContextWindow").and_then(Value::as_u64);
+    (used > 0).then_some(ContextFill { used, window })
+}
+
+fn supports_ultrafast(list: &Value, model: &str) -> bool {
+    let Some(entries) = list["data"].as_array() else {
+        return false;
+    };
+    entries
+        .iter()
+        .find(|entry| {
+            // Match the model sent to Codex, using the same id fallback as discovery.
+            entry
+                .get("model")
+                .or_else(|| entry.get("id"))
+                .and_then(Value::as_str)
+                == Some(model)
+        })
+        .and_then(|entry| entry["serviceTiers"].as_array())
+        .is_some_and(|tiers| tiers.iter().any(|tier| tier["id"] == "ultrafast"))
+}
+
+fn apply_codex_fast(params: &mut Value, fast: bool, ultrafast: bool) {
+    // A thread-level serviceTier would leak into later turns on reuse.
     if fast {
-        params["serviceTierForTurn"] = json!("priority");
+        params["serviceTierForTurn"] = json!(if ultrafast { "ultrafast" } else { "priority" });
     }
 }
 
@@ -879,10 +989,106 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_threads_size_is_its_last_call() {
+        let params = json!({"tokenUsage": {
+            "last": {"inputTokens": 900, "cachedInputTokens": 700, "outputTokens": 40},
+            "total": {"inputTokens": 5000, "outputTokens": 300},
+            "modelContextWindow": 1000,
+        }});
+        assert_eq!(context_fill(&params), Some(ContextFill { used: 940, window: Some(1000) }));
+        assert_eq!(context_fill(&json!({"tokenUsage": {}})), None);
+    }
+
+    #[test]
+    fn ultrafast_requires_an_explicit_tier_id_on_the_matching_model() {
+        let supports = |entry: Value| supports_ultrafast(&json!({"data": [entry]}), "chosen");
+        assert!(supports(json!({"id":"chosen", "serviceTiers":[{"id":"ultrafast"}]})));
+        assert!(!supports(json!({"model":"chosen"})));
+        assert!(!supports(json!({"model":"chosen", "serviceTiers":["ultrafast"]})));
+        assert!(!supports(json!({"model":"chosen", "serviceTiers":[{"name":"ultrafast"}]})));
+        assert!(!supports(json!({
+            "model":"other", "id":"chosen", "serviceTiers":[{"id":"ultrafast"}]
+        })));
+    }
+
+    #[tokio::test]
+    async fn ultrafast_checks_the_selected_model_on_each_fast_turn() -> Result<()> {
+        let server = r#"
+# not Bend: stdio fixture follows the existing Python CLI mock pattern.
+import json, sys
+lists = 0
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, params = msg['method'], msg['params']
+    reply = {'id': msg['id'], 'result': {}}
+    if method == 'thread/start':
+        assert 'serviceTier' not in params and 'serviceTierForTurn' not in params
+        reply['result'] = {'thread': {'id': 'warm'}}
+    elif method == 'model/list':
+        lists += 1
+        tiers = [{'id': 'ultrafast'}]
+        if lists == 3:
+            reply = {'id': msg['id'], 'error': {'message': 'Method not found'}}
+        else:
+            reply['result'] = {'data': [
+                {'model': 'other', 'serviceTiers': tiers},
+                {'model': 'chosen', 'serviceTiers': tiers if lists == 1 else [{'id': 'priority'}]}
+            ]}
+    elif method == 'turn/start':
+        turn = {'id': str(msg['id']), 'status': 'completed'}
+        reply['result'] = {'turn': turn}
+    else:
+        assert method == 'initialize'
+    print(json.dumps(reply), flush=True)
+    if method == 'turn/start':
+        print(json.dumps({"method": "turn/started", "params": {"threadId": "warm", "turn": {"id": turn["id"]}}}))
+        text = json.dumps([lists, params])
+        item = {'type': 'agentMessage', 'text': text}
+        print(json.dumps({'method': 'item/completed', 'params': {'threadId': 'warm', 'turnId': turn['id'], 'item': item}}))
+        print(json.dumps({'method': 'turn/completed', 'params': {'threadId': 'warm', 'turn': turn}}), flush=True)
+"#;
+        let child = tokio::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
+            .args(["-I", "-c", server])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut client = WarmCodexClient::connect_child(child, std::env::temp_dir()).await?;
+        // Vary the launch preference without mutating the test process environment.
+        for (opt_in, fast, lists, tier) in [
+            (false, true, 0, Some("priority")),
+            (true, true, 1, Some("ultrafast")),
+            (true, false, 1, None),
+            (true, true, 2, Some("priority")),
+            (true, true, 3, Some("priority")),
+        ] {
+            client.prefer_ultrafast = opt_in;
+            let req = TurnRequest {
+                system_prompt: String::new(),
+                prompt: "test".into(),
+                images: vec![],
+                model: " chosen ".into(),
+                effort: ReasoningEffort::High,
+                codex_fast: fast,
+                new_session: false,
+            };
+            let response = client.send_turn(&req, None).await?;
+            let (calls, params): (usize, Value) = serde_json::from_str(&response.raw_text)?;
+            assert_eq!(params.get("serviceTierForTurn"), tier.map(Value::from).as_ref());
+            assert_eq!(calls, lists);
+            assert!(params.get("serviceTier").is_none());
+            assert_eq!(params["model"], "chosen");
+            assert_eq!(params["effort"], "high");
+        }
+        client.shutdown().await;
+        Ok(())
+    }
+
+    #[test]
     fn fast_is_scoped_to_one_turn_and_preserves_reasoning() {
         for fast in [true, false] {
             let mut params = json!({"effort":"high", "model":"model"});
-            apply_codex_fast(&mut params, fast);
+            apply_codex_fast(&mut params, fast, false);
             assert_eq!(params["effort"], "high");
             assert_eq!(params["model"], "model");
             assert!(params.get("serviceTier").is_none());
@@ -911,6 +1117,57 @@ mod tests {
         assert_eq!(items[1]["detail"], "high");
         assert_eq!(items[2]["type"], "text");
         assert_eq!(items[2]["text"], "Click Send");
+    }
+
+    #[tokio::test]
+    async fn a_model_without_the_none_effort_gets_low() -> Result<()> {
+        let server = r#"
+import json, sys
+turns = 0
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, params = msg['method'], msg['params']
+    reply = {'id': msg['id'], 'result': {}}
+    if method == 'thread/start':
+        reply['result'] = {'thread': {'id': 'warm'}}
+    elif method == 'turn/start':
+        turns += 1
+        turn = {'id': str(msg['id']), 'status': 'completed'}
+        if params['effort'] == 'none':
+            turn = {'id': turn['id'], 'status': 'failed', 'error': {'message':
+                "Unsupported value: 'none' is not supported with the 'sol' model."}}
+        reply['result'] = {'turn': turn}
+    print(json.dumps(reply), flush=True)
+    if method == 'turn/start':
+        print(json.dumps({'method': 'turn/started', 'params': {'threadId': 'warm', 'turn': {'id': turn['id']}}}))
+        if turn['status'] == 'completed':
+            item = {'type': 'agentMessage', 'text': json.dumps([turns, params['effort']])}
+            print(json.dumps({'method': 'item/completed', 'params': {'threadId': 'warm', 'turnId': turn['id'], 'item': item}}))
+        print(json.dumps({'method': 'turn/completed', 'params': {'threadId': 'warm', 'turn': turn}}), flush=True)
+"#;
+        let child = tokio::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
+            .args(["-I", "-c", server])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let client = WarmCodexClient::connect_child(child, std::env::temp_dir()).await?;
+        let req = TurnRequest {
+            system_prompt: String::new(),
+            prompt: "open mail".into(),
+            images: Vec::new(),
+            model: "sol".into(),
+            effort: ReasoningEffort::None,
+            codex_fast: false,
+            new_session: false,
+        };
+        // The refused turn is retried with "low", and later turns go straight there.
+        for turns in [2, 3] {
+            let reply = client.send_turn(&req, None).await?;
+            assert_eq!(serde_json::from_str::<Value>(&reply.raw_text)?, json!([turns, "low"]));
+        }
+        client.shutdown().await;
+        Ok(())
     }
 
     #[test]

@@ -10,145 +10,15 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 #[cfg(windows)]
-use std::os::windows::io::AsRawHandle;
-#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
-#[cfg(windows)]
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+
+pub use buadive_core::process::KillOnCloseJob;
 
 pub const UIA_HELPER_TIMEOUT: Duration = Duration::from_millis(1500);
 #[cfg(windows)]
-const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
-#[cfg(windows)]
-const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
-#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-#[cfg(windows)]
-#[repr(C)]
-#[derive(Default)]
-struct JobObjectBasicLimitInformation {
-    per_process_user_time_limit: i64,
-    per_job_user_time_limit: i64,
-    limit_flags: u32,
-    minimum_working_set_size: usize,
-    maximum_working_set_size: usize,
-    active_process_limit: u32,
-    affinity: usize,
-    priority_class: u32,
-    scheduling_class: u32,
-}
-
-#[cfg(windows)]
-#[repr(C)]
-#[derive(Default)]
-struct IoCounters {
-    read_operation_count: u64,
-    write_operation_count: u64,
-    other_operation_count: u64,
-    read_transfer_count: u64,
-    write_transfer_count: u64,
-    other_transfer_count: u64,
-}
-
-#[cfg(windows)]
-#[repr(C)]
-#[derive(Default)]
-struct JobObjectExtendedLimitInformation {
-    basic_limit_information: JobObjectBasicLimitInformation,
-    io_info: IoCounters,
-    process_memory_limit: usize,
-    job_memory_limit: usize,
-    peak_process_memory_used: usize,
-    peak_job_memory_used: usize,
-}
-
-#[cfg(windows)]
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn CreateJobObjectW(lp_job_attributes: *const core::ffi::c_void, lp_name: *const u16)
-        -> HANDLE;
-    fn SetInformationJobObject(
-        h_job: HANDLE,
-        job_object_information_class: u32,
-        lp_job_object_information: *const core::ffi::c_void,
-        cb_job_object_information_length: u32,
-    ) -> i32;
-    fn AssignProcessToJobObject(h_job: HANDLE, h_process: HANDLE) -> i32;
-}
-
-/// RAII process supervisor (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` on Windows; Drop kills child on macOS).
-#[cfg(windows)]
-pub struct KillOnCloseJob {
-    handle: HANDLE,
-}
-
-#[cfg(not(windows))]
-pub struct KillOnCloseJob;
-
-#[cfg(windows)]
-unsafe impl Send for KillOnCloseJob {}
-#[cfg(windows)]
-unsafe impl Sync for KillOnCloseJob {}
-
-#[cfg(not(windows))]
-impl KillOnCloseJob {
-    pub fn new() -> Result<Self> {
-        Ok(Self)
-    }
-    pub fn assign_child(&self, _child: &Child) -> Result<()> {
-        Ok(())
-    }
-}
-
-#[cfg(windows)]
-impl KillOnCloseJob {
-    pub fn new() -> Result<Self> {
-        let handle = unsafe { CreateJobObjectW(core::ptr::null(), core::ptr::null()) };
-        if handle.is_invalid() || handle.0.is_null() {
-            return Err(anyhow!("CreateJobObjectW failed"));
-        }
-        let mut info = JobObjectExtendedLimitInformation::default();
-        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let ok = unsafe {
-            SetInformationJobObject(
-                handle,
-                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
-                &info as *const _ as *const core::ffi::c_void,
-                core::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
-            )
-        };
-        if ok == 0 {
-            unsafe {
-                let _ = CloseHandle(handle);
-            }
-            return Err(anyhow!("SetInformationJobObject(KILL_ON_JOB_CLOSE) failed"));
-        }
-        Ok(Self { handle })
-    }
-
-    pub fn assign_child(&self, child: &Child) -> Result<()> {
-        let raw = HANDLE(child.as_raw_handle());
-        let ok = unsafe { AssignProcessToJobObject(self.handle, raw) };
-        if ok == 0 {
-            return Err(anyhow!("AssignProcessToJobObject failed"));
-        }
-        Ok(())
-    }
-}
-
-#[cfg(windows)]
-impl Drop for KillOnCloseJob {
-    fn drop(&mut self) {
-        if !self.handle.is_invalid() && !self.handle.0.is_null() {
-            unsafe {
-                let _ = CloseHandle(self.handle);
-            }
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]

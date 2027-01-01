@@ -305,6 +305,7 @@ pub async fn play(
                             false,
                             Some(hub.clone()),
                             true,
+                            true,
                         )
                         .await?;
                     ensure!(!action.aborted_by_user, "Game interrupted");

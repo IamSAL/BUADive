@@ -534,6 +534,7 @@ mod tests {
         // An invalid window keeps the test from reading the real desktop.
         tokio::spawn(crate::start_tasks(
             phone.clone(),
+            Arc::default(),
             phone.hub.subscribe(),
             Some(-1),
             #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
