@@ -9,10 +9,12 @@ use buadive_cursor::{
     foreground_window_rect, format_som_legend, generate_arc_points, generate_ellipse_points,
     generate_star_points, hold_key, hover_point, manage_window_hwnd, mouse_click,
     mouse_drag_cancellable, mouse_scroll, relative_move, send_hotkey, show_screen_annotations,
-    type_unicode_text, wait_for_visual_transition, wait_for_visual_transition_cancellable,
+    wait_for_visual_transition, wait_for_visual_transition_cancellable,
     AnnotationItem, AppCatalog, BatchCursorScope, ClipboardContent, CursorAnimator, DragOptions,
     EaseCurve, MouseButton, ScreenResolution, ScreenshotScope, WindowAction,
 };
+#[cfg(not(windows))]
+use buadive_cursor::type_unicode_text;
 use buadive_cursor::input::{mouse_drag_drop_tracked, mouse_multi_drag_drop_tracked, draw_paced};
 use buadive_providers::ChatImage;
 use buadive_uia::{BrowserTab, UiNode, UiSnapshot, UiaChangeSignal, UiaEngine, WindowInfo};
@@ -1386,6 +1388,9 @@ impl ToolExecutor {
                     if !value_set && !text.is_empty() {
                         #[cfg(target_os = "linux")]
                         check_cancel()?;
+                        #[cfg(windows)]
+                        buadive_cursor::input::type_unicode_text_cancellable(text, || check_cancel().is_err())?;
+                        #[cfg(not(windows))]
                         type_unicode_text(text)?;
                     }
                     if press_enter {

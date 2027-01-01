@@ -1,5 +1,5 @@
 //! The phone's mouse and keyboard on this PC.
-use crate::input::{send_inputs_raw, vk_input};
+use crate::input::{send_inputs_raw, vk_input, TYPING_PACE};
 use crate::remote::hands::inputs::{Input, Inputs, Pc, hide, typed};
 use crate::remote::{Act, Button, Desk, Display, Event, Flags, Point};
 use std::sync::OnceLock;
@@ -22,9 +22,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::Owned;
 
-/// Notepad on Windows 11 loses or repeats characters that come faster. On a slow PC 8 ms failed in half
-/// of the tries and 16 in none.
-const PACE: Duration = Duration::from_millis(16);
 /// How often a release that Windows refused is tried again.
 const AGAIN: Duration = Duration::from_millis(500);
 
@@ -37,7 +34,7 @@ impl Desk for RealDesk {
         if let Event::Text(text) = &event {
             for c in text.chars() {
                 send(&typed(c));
-                std::thread::sleep(PACE);
+                std::thread::sleep(TYPING_PACE);
             }
             return;
         }

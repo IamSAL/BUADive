@@ -915,79 +915,44 @@ pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i
     Ok(())
 }
 
-/// Fast, reliable Unicode text typing via SendInput (handles newlines & arbitrary Unicode).
-/// For short strings (<=32 chars), dispatches 1 char per SendInput with a 2ms pace so WinUI 3
-/// editors never drop keys. For longer dictation/messages (>32 chars), batches up to 8 distinct
-/// consecutive Unicode characters per SendInput packet (flushing before repeated chars, `\n`, or
-/// `\t`), cutting 300-char typing from ~900ms down to ~110ms with zero dropped double-letters!
-pub fn type_unicode_text(text: &str) -> Result<()> {
-    let char_count = text.chars().count();
-    let max_chunk_chars = if char_count > 32 { 8 } else { 1 };
-    let pace_ms = if char_count <= 32 { 2 } else { 1 };
-    let mut batch: Vec<INPUT> = Vec::with_capacity(max_chunk_chars * 4);
-    let mut batch_chars = 0usize;
-    let mut prev_ch: Option<char> = None;
+/// Notepad on Windows 11 loses or repeats characters that come faster, or several at a time. On a slow
+/// PC 8 ms failed in half of the tries and 16 in none.
+pub(crate) const TYPING_PACE: Duration = Duration::from_millis(16);
 
-    let flush = |batch: &mut Vec<INPUT>, batch_chars: &mut usize, prev_ch: &mut Option<char>| -> Result<()> {
-        if !batch.is_empty() {
-            send_inputs(batch)?;
-            batch.clear();
-            *batch_chars = 0;
-            *prev_ch = None;
-            std::thread::sleep(Duration::from_millis(pace_ms));
-        }
-        Ok(())
-    };
-
-    for ch in text.chars() {
-        if ch == '\n' {
-            flush(&mut batch, &mut batch_chars, &mut prev_ch)?;
-            send_inputs(&[vk_input(VK_RETURN, false), vk_input(VK_RETURN, true)])?;
-            std::thread::sleep(Duration::from_millis(pace_ms));
-            continue;
-        }
-        if ch == '\t' {
-            flush(&mut batch, &mut batch_chars, &mut prev_ch)?;
-            send_inputs(&[vk_input(VK_TAB, false), vk_input(VK_TAB, true)])?;
-            std::thread::sleep(Duration::from_millis(pace_ms));
-            continue;
-        }
-        // Flush before identical consecutive chars or when chunk limit is reached so WinUI 3
-        // RichEdit never coalesces rapid repeated keystrokes.
-        if batch_chars >= max_chunk_chars || prev_ch == Some(ch) {
-            flush(&mut batch, &mut batch_chars, &mut prev_ch)?;
-        }
-        let mut utf16 = [0u16; 2];
-        for &mut unit in ch.encode_utf16(&mut utf16) {
-            batch.push(INPUT {
+/// The keys that type one character.
+fn character_inputs(ch: char) -> Vec<INPUT> {
+    match ch {
+        '\n' => vec![vk_input(VK_RETURN, false), vk_input(VK_RETURN, true)],
+        '\t' => vec![vk_input(VK_TAB, false), vk_input(VK_TAB, true)],
+        _ => {
+            let unit = |scan, flags| INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(0),
-                        wScan: unit,
-                        dwFlags: KEYEVENTF_UNICODE,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
+                    ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 },
                 },
-            });
-            batch.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(0),
-                        wScan: unit,
-                        dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            });
+            };
+            ch.encode_utf16(&mut [0; 2])
+                .iter()
+                .flat_map(|&scan| [unit(scan, KEYEVENTF_UNICODE), unit(scan, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)])
+                .collect()
         }
-        batch_chars += 1;
-        prev_ch = Some(ch);
     }
-    flush(&mut batch, &mut batch_chars, &mut prev_ch)?;
+}
+
+/// Types any Unicode text, one character at a time.
+pub fn type_unicode_text(text: &str) -> Result<()> {
+    type_unicode_text_cancellable(text, || false)
+}
+
+/// A long text takes seconds, so Stop has to work in the middle of it.
+pub fn type_unicode_text_cancellable(text: &str, cancelled: impl Fn() -> bool) -> Result<()> {
+    for ch in text.chars() {
+        if cancelled() {
+            return Err(anyhow!("Cancelled by user"));
+        }
+        send_inputs(&character_inputs(ch))?;
+        std::thread::sleep(TYPING_PACE);
+    }
     Ok(())
 }
 
@@ -1269,6 +1234,25 @@ pub fn manage_window_hwnd(hwnd_raw: isize, action: WindowAction) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_character_is_sent_on_its_own() {
+        let keys = |ch| {
+            character_inputs(ch)
+                .iter()
+                .map(|i| unsafe { (i.Anonymous.ki.wVk, i.Anonymous.ki.wScan, i.Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP)) })
+                .collect::<Vec<_>>()
+        };
+        let none = VIRTUAL_KEY(0);
+        assert_eq!(keys('e'), [(none, 'e' as u16, false), (none, 'e' as u16, true)]);
+        assert_eq!(keys('😀'), [(none, 0xD83D, false), (none, 0xD83D, true), (none, 0xDE00, false), (none, 0xDE00, true)]);
+        assert_eq!(keys('\n').iter().map(|k| (k.0, k.2)).collect::<Vec<_>>(), [(VK_RETURN, false), (VK_RETURN, true)]);
+    }
+
+    #[test]
+    fn stop_ends_typing_before_the_next_character() {
+        assert!(type_unicode_text_cancellable("never typed", || true).is_err());
+    }
 
     #[test]
     fn signed_monitor_coordinates_round_trip() {
