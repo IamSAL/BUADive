@@ -642,12 +642,7 @@ fn run_with_config(
             }
             Ok(VoiceCmd::Transcribe(samples, reply) | VoiceCmd::TranscribeIfFree(samples, reply)) => {
                 if engine.is_none() && unloaded_for_idle && cfg.enabled {
-                    engine = TranscribeEngine::load(
-                        Path::new(&cfg.transcribe_dll_path),
-                        Path::new(&cfg.stt_model_path),
-                        cfg.n_threads,
-                        cfg.use_vulkan,
-                    ).ok();
+                    engine = TranscribeEngine::load_for_voice(cfg).ok();
                     unloaded_for_idle = engine.is_none();
                     ui.write().unloaded_idle = unloaded_for_idle;
                     idle_since = Instant::now();
