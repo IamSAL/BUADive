@@ -12,11 +12,13 @@ buadive-core.workspace = true
 fontdue.workspace = true
 image.workspace = true
 parking_lot.workspace = true
+rustybuzz = "0.20"
 serde.workspace = true
 serde_json.workspace = true
 tiny-skia.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+unicode-bidi = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true

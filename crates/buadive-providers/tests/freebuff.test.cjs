@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const path = require('node:path')
 const os = require('node:os')
 const fs = require('node:fs')
-const plan = require('../src/freebuff.cjs')
+const plan = require('../src/byok/freebuff.cjs')
 
 test('Codebuff SDK sends the planner prompt and screenshot, and returns assistant text', async t => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'bua-test-'))

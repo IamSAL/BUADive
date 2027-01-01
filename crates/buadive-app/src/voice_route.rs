@@ -1,3 +1,4 @@
+// not Bend: regression test for the upstream Linux voice router.
 //! Filter only idle, ambiguous final speech, before opening a run or waking the UI.
 use buadive_core::{SteerEvent, SteerSignal, SteerSource, SteeringHub};
 use buadive_voice::audience;
@@ -89,6 +90,17 @@ pub(super) async fn skip(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn traditional_chinese_questions_still_reach_the_idle_filter() {
+        let hub = SteeringHub::new();
+        for text in ["開啟GitHub?", "開啟GitHub？", "打開計算機?", "“打開計算機”"] {
+            let signal = buadive_voice::steerer::classify_speech_signal(text);
+            let event = speech(text).with_signal(signal);
+            assert!(skip(&event, &hub, true, async { true }).await, "{text}: {signal:?}");
+            assert_eq!(signal, SteerSignal::Speech);
+        }
+    }
 
     fn speech(text: &str) -> SteerEvent {
         SteerEvent::voice_final(text, text.split_whitespace().count())

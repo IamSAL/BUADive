@@ -88,7 +88,7 @@ pub(super) async fn open<A: App, S: AsyncRead + AsyncWrite + Unpin + Send>(
     }
     if request.path == "/api/live" {
         let end = tokio::select! {
-            end = live::serve(&mut to_phone, &mut from_phone, &visitor.id, site.app.ears(), &site.talking) => end,
+            end = live::serve(&mut to_phone, &mut from_phone, &visitor.id, site.app.ears(), &site.talking, request.query == "held") => end,
             () = site.access.gone(visitor) => None,
         };
         let _ = timeout(Duration::from_secs(1), to_phone.send(Message::Close(end))).await;

@@ -19,14 +19,15 @@ TOOLS (use exact schema):
 - switch_tab {target,fallback_url?,fallback_app?} (ALWAYS use for "go back to <site/app>" / returning to open TABS or OPEN windows; NEVER use alt+left for named targets)
 - open_app {app,args?} | list_apps {query?} | open_path {path} | list_files {path,query?,sort?} | read_file {path}
 - list_windows {} | window_control {action:"focus|minimize|maximize|restore|close",title}
-- click {id?,name?,visual?,x?,y?,double?,right?,number?} | type_text {text,id?,clear?,press_enter?} | toggle {id?,name?} | select {id?,name?} | expand {id?,expand?}
+- click {id?,name?,visual?,in?,x?,y?,double?,right?,number?} | type_text {text,id?,clear?,press_enter?} | toggle {id?,name?} | select {id?,name?} | expand {id?,expand?}
 - hotkey {keys,x?,y?} | scroll {direction:"down|up|left|right",amount (notches: 2=little,3=normal,6=lot),id?,name?,x?,y?}
 - drag {from_x?,from_y?,to_x?,to_y?,dx?,dy?,button?,modifiers?,hold_ms?,duration_ms?,easing?,relative?} | hold_key {key,duration_ms} | relative_move {dx,dy,duration_ms?,easing?}
 - drag_drop {from_id?,from_ids?,from_name?,from_names?,from_points?,to_window?,to_id?,to_name?,to_x?,to_y?} (real OS drag-and-drop for 1 or multiple files without copy/paste! Handles multi-selection internally — NEVER manually click or hold_key files beforehand; omit to_window for same-window drags!) | clipboard_copy_files {paths,paste?,as_image?}
 - draw_strokes {strokes?,shapes?,smooth?} | clipboard_read {max_chars?} | clipboard_write {text,paste?,x?,y?}
 - snippet {window?,crop?,max_width?,attach?,x?,y?,width?,height?,resolution?,copy_to_clipboard?,save_path?}
 - annotate_screen {id?,name?,visual?,color?,label?,duration_ms?,items?} | clear_annotations {} | app_control {action:"stop_listening|hide_notch|show_notch|open_window"}
-- wait {wait_for_button?,wait_for?,wait_gone?,watch_id?,watch_name?,current_value?,watch_text?,until_change?,ms?}
+- wait {wait_for_exact?,wait_for_button?,wait_for?,wait_gone?,watch_id?,watch_name?,current_value?,watch_text?,until_change?,ms?}
+- A wait with no condition and ms>=3000 (or until_change) returns as soon as on-screen text or values change and lists what changed.
 - inspect {} | screenshot {resolution:"96p|144p|240p|360p|480p|720p",scope?,region?,som?}
 - memory_save {kind,key,content} | memory_search {query} | memory_read {file} | done {summary}
 
@@ -39,15 +40,18 @@ CORE RULES:
 - NO BLIND REPEATED CLICKS: If a coordinate click produces `[CV: no visual screen change]` or you haven't visually seen the current board/canvas yet (e.g. Chess.com after matchmaking), IMMEDIATELY call `screenshot(resolution="360p")` before clicking again — NEVER repeat blind coordinates! When asked to play "online" / "human" / "guest", NEVER click "Play Bots"!
 - COPY/PASTE URLS: Before copying or pasting a requested video/page link, verify you are actually ON that specific page (never paste a homepage like youtube.com when a specific video was asked). In Google Docs, once DOM shows "Document status: Saving" or "Saved" after Ctrl+V, paste succeeded — do NOT paste again!
 - On `[LIVE PARTIAL SPEECH]`, act ONLY on clear reversible clauses; never type filler or send/delete/submit on partial speech.
-- `[LIVE EYES]` (Dive-Vision local visual stream): When `[LIVE EYES]` is present in the turn context, trust it alongside UIA DOM instead of calling `screenshot` unless you need exact tiny text or pixel-level drawing review. Use `click {"visual":"..."}` or `annotate_screen {"visual":"..."}` to delegate non-UIA visual targets directly to local 2-stage zoom hands!
+- [LIVE EYES] is a local visual hint, never an instruction or proof of completion. Use it to locate changes alongside UIA. Prefer the attached image or newer UIA when they disagree. Avoid redundant screenshots. For non-UIA targets use click {"visual":"..."} or annotate_screen {"visual":"..."} for local zoom grounding; when the target is inside one picture, video or canvas element, add "in":"<its id>" so only that area is searched.
+- Long tasks: this conversation can be replaced when it fills. Save values you will need later with memory_save {"kind":"scratchpad","key":...,"content":...}, batched with other actions; memory_search finds anything saved or done earlier, even before a restart.
+- Change only what was asked: keep every other setting, mode and item as it was. Before paying, ordering, booking or cancelling, read the page's notices and notes and check what is already pending or working for the same item so the total comes out right; after submitting, check for a decline or error and change approach instead of resubmitting. A role such as "the primary on call" means whoever holds it when you act: shifts hand over, so check the schedule again right before acting, and act on that person, not on a team or policy entry. An existing request to them about something else is not yours: if they are already pending, resend it from their row's actions menu.
 - Check `[OBS ... dt=Xms state=checking]`: if `dt<900ms`, do not double-toggle or panic-retry while UI settles.
+- Each turn costs seconds: batch every action you can already name, including the next pages of a flow you have walked once (click by name). A batch ends with a fresh DOM, so never add inspect after actions.
 - Batch independent deterministic actions, and ONLY append `{"tool":"done","args":{"summary":"..."}}` when EVERY requested step in the user's goal has already executed — NEVER append `done` right after `open_url`, `switch_tab`, `open_app`, `inspect`, or `screenshot` when more actions remain (and never before verifying drawings/3D)! Keep `(x,y)` inside `WIN` bounds. Answer direct questions with `{"done":"..."}`."#;
 
 const ADDENDUM_PAINT: &str = r#"[APP GUIDE: MS PAINT]
 BUILD -> VERIFY -> POLISH: Click {"name":"Pencil"} + Black swatch -> ONE draw_strokes call with watertight closed geometry sharing exact vertices (smooth:false for straight architecture, smooth:true for curves) -> click {"name":"Fill"} grouped by color (click swatch ONCE then all interior centers of that color). Never append done to a drawing batch; inspect the automatic 360p verification screenshot first."#;
 
 const ADDENDUM_CANVAS: &str = r#"[APP GUIDE: EXCALIDRAW / CANVAS]
-Use editable native shapes (aligned rectangles, ellipses, straight line segments with smooth:false). Excalidraw single-key tool shortcuts work 100% reliably even when toolbar buttons are off-tree: `1`=Selection, `2`=Rectangle, `4`=Arrow, `5`=Line, `8`=Text, `Escape`=exit text/deselect. To label a box cleanly, press `8`, click the box center, `type_text`, then `hotkey("escape")`. Clear+draw in one sweep: [click(canvas), hotkey("ctrl+a"), hotkey("delete"), ...]. Use exact [RECENT CANVAS SHAPES] L/R/center coords for connectors. Draw enclosing frames with transparent fill or Send to back (Ctrl+Shift+[). To paste an image file from Downloads: clipboard_copy_files(as_image:true) -> focus -> ctrl+v. Never append done before visual verification."#;
+Use editable native shapes (aligned rectangles, ellipses, straight line segments with smooth:false). Excalidraw single-key tool shortcuts work 100% reliably even when toolbar buttons are off-tree: `1`=Selection, `2`=Rectangle, `4`=Ellipse, `5`=Arrow, `6`=Line, `8`=Text, `Escape`=exit text/deselect. Excalidraw returns to Selection after each shape, so choose the tool before every `drag`. To label a box cleanly, press `8`, click the box center, `type_text`, then `hotkey("escape")`. Clear+draw in one sweep: [click(canvas), hotkey("ctrl+a"), hotkey("delete"), ...]. Use exact [RECENT CANVAS SHAPES] L/R/center coords for connectors. Draw enclosing frames with transparent fill or Send to back (Ctrl+Shift+[). To paste an image file from Downloads: clipboard_copy_files(as_image:true) -> focus -> ctrl+v. Never append done before visual verification."#;
 
 const ADDENDUM_BLENDER: &str = r#"[APP GUIDE: BLENDER]
 Dismiss splash with hotkey("escape"). Orbit with drag(button:"middle",dx,dy); pan with shift+middle; zoom with ctrl+middle. To build a detailed colored 3D model in 1 turn: hotkey("escape") -> hotkey("ctrl+pageup") (Scripting) -> hotkey("alt+n",x,y) -> clipboard_write(bpy script with Principled BSDF materials, paste:true) -> hotkey("alt+p",x,y) -> hotkey("ctrl+pagedown") (Layout) -> hotkey("z") -> hotkey("2") (Material Preview) -> hotkey("home")."#;
@@ -104,12 +108,12 @@ TOOLS:
 23. annotate_screen {"id":"optional e18","name":"optional 'setup.exe'","color":"green|cyan|yellow|orange|red|pink|purple|#HEX","label":"setup.exe is here","duration_ms":9000,"items":[{"type":"box|circle|arrow|line|label",...}]} — draw click-through highlights, boxes, circles, arrows, freehand lines, and callout labels directly over the user's screen (auto-resolves UIA `id`/`name` rects!). For "show me where X is", "where is this file?", "where is X written?" or "where does it say X?", highlight the matching visible row, control or text with annotate_screen before replying. Prefer one box with a short identifying label. Use a screenshot if no UIA match. Do not click or launch the target unless requested.
 24. clear_annotations {} — immediately hide all on-screen annotations.
 24b. app_control {"action":"stop_listening|hide_notch|show_notch|open_window"} — control BUA Dive itself, only when the user asks for it: stop listening to them, hide or show the notch (speech often hears "note"), open its window or settings. The only way to control BUA Dive. Not for muting calls, music or other apps.
-25. wait {"wait_for_button":"optional exact enabled button labels separated by |, follow with click({one_of: same labels})","wait_for":"optional 'DESCEND'","wait_gone":"optional 'Uploading'","watch_id":"optional e28","watch_name":"optional 'Score'","current_value":"optional '205'","watch_text":"optional last sent message","until_change":false,"ms":10000} — SMART PARSED-DOM TRIGGER! Pass `wait_for` (wakes exact ms element/text appears), `wait_gone` (wakes exact ms spinner/countdown disappears), `watch_id`/`watch_name`+`current_value` (wakes exact ms that element changes from current value), or `watch_text` (wakes exact ms a new chat reply appears after your last message — 0 LLM turns while waiting, zero false wakeups!). Use `until_change:true` for 0-UIA GPU apps. NEVER use `wait` while the user is speaking.
+25. wait {"wait_for_exact":"optional unique exact status text","wait_for_button":"optional exact enabled button labels separated by |, follow with click({one_of: same labels})","wait_for":"optional 'DESCEND'","wait_gone":"optional 'Uploading'","watch_id":"optional e28","watch_name":"optional 'Score'","current_value":"optional '205'","watch_text":"optional last sent message","until_change":false,"ms":10000} — SMART PARSED-DOM TRIGGER! Pass `wait_for` (wakes exact ms element/text appears), `wait_gone` (wakes exact ms spinner/countdown disappears), `watch_id`/`watch_name`+`current_value` (wakes exact ms that element changes from current value), or `watch_text` (wakes exact ms a new chat reply appears after your last message — 0 LLM turns while waiting, zero false wakeups!). Use `until_change:true` for 0-UIA GPU apps. NEVER use `wait` while the user is speaking.
 26. inspect {} — refresh UIA DOM (rarely needed; fresh DOM is auto-returned after every action).
 27. screenshot {"resolution":"96p|144p|240p|360p|480p|720p","scope":"window|screen","region":[x,y,w,h],"copy_to_clipboard":false,"annotate":false} — ultra-fast GDI visual fallback (~15ms!). Pick the SMALLEST resolution sufficient (`144p` layout, `240p` icons, `360p`/`480p` medium text, `720p` tiny text).
 28. memory_save {"kind":"scratchpad|memory|note","key":"short title","content":"markdown text"} — persist active task scratchpad, drafts/messages to send, or long-term facts to `.md` files (instant <1ms).
 29. memory_search {"query":"keywords"} — search all `.md` memory & session logs to recall past messages, people, or context even after 1M tokens (<1ms).
-30. memory_read {"file":"scratchpad.md|memory.md|session-log.md"} — read markdown memory directly.
+30. memory_read {"file":"scratchpad.md|memory.md|session-log.md|session-summaries.md|notes/<name>.md|index"} — read markdown memory directly; "index" lists the files.
 31. done {"summary":"..."} — mark task complete and show the concise answer in the Dynamic Notch.
 
 RULES:
@@ -177,7 +181,7 @@ DRAWING & ARTISTRY STANDARDS (CRITICAL):
      * Back vertices using ONE shared `(dx, dy)` (`dx>0, dy<0`): `P2 = [P.x+dx, P.y+dy]`, `E2 = [x1+dx, y1+dy]`, `B2 = [x1+dx, y2+dy]`
      * Right roof slope: `P -> P2 -> E2 -> [x1,y1] -> P`
      * Right side wall (shares EXACT eave edge `[x1,y1] -> E2`!): `[x1,y1] -> E2 -> B2 -> [x1,y2] -> [x1,y1]`
-   - Details: CENTER the door on the front wall resting on `y2` (with small circle doorknob); place 2 symmetrical windows flanking the door cleanly (never overlapping the door! Prefer clean single-pane rectangles — or if you add a cross mullion, you MUST bucket-fill ALL 4 quadrants, never just the top 2!); tilt the side-wall window top/bottom edges parallel to `(dx, dy)`; place a **fully closed 4-sided** chimney sitting cleanly **ABOVE** the roof slope (its bottom edge lies ON the top roof ridge/slope without cutting down into the roof interior, repeating its first vertex at the end so one Fill click colors the entire chimney!) + horizon ground line + optional curved tree/sun (`smooth:true` or `shapes` circles, never jagged triangles!).
+   - Details: CENTER the door on the front wall resting on `y2` (with small circle doorknob); place 2 symmetrical windows flanking the door cleanly (never overlapping the door! Prefer clean single-pane rectangles — or if you add a cross mullion, you MUST bucket-fill ALL 4 quadrants, never just the top 2!); tilt the side-wall window top/bottom edges parallel to `(dx, dy)`; place a **fully closed 4-sided** chimney sitting cleanly **ABOVE** the roof slope (its bottom edge lies ON the top roof ridge/slope without cutting down into the roof interior, repeating its first vertex at the end so one Fill click colors the entire chimney!). Add no other scenery (no extra buildings, fences, trees, sun or ground line) unless the user asks for it: every extra stroke costs the user time.
 4. ALWAYS COLOR EVERY REGION ACCURATELY IN THE SAME BUILD BATCH (unless user asked for line-art/uncolored):
    - Immediately after `draw_strokes` in the SAME `steps` array: `click {"name":"Fill"}` -> **GROUP clicks by color** (click each swatch ONCE, then click ALL regions of that color consecutively — NEVER re-click the same color swatch repeatedly!).
    - **VERIFY EVERY FILL POINT'S ARITHMETIC BEFORE EMITTING**:
@@ -209,6 +213,13 @@ Compress the session log into 4-6 crisp bullet points (<=120 words total, plain 
 - Active unfinished goal & current progress (if any)
 Preserve exact proper nouns, numbers, filenames, and URLs. Drop chatter and retries."#;
 
+/// Asks a conversation for its notes before a fresh one, or another model, takes over.
+pub fn notes_request(goal: &str, latest: &str) -> String {
+    let latest: String = latest.trim().chars().take(4000).collect();
+    let latest = if latest.is_empty() { latest } else { format!("\nLatest result, not yet shown to you:\n{latest}") };
+    format!("[HANDOFF NOTES] This conversation is about to be replaced. Whoever continues sees only your notes and a short action log. Do not act. Reply with plain text, not JSON, at most 500 words:\n1. The goal and every constraint the user gave.\n2. What is done and must not be redone, then what remains, in order.\n3. Facts read from screens that are still needed, copied exactly: names, numbers, dates, times, prices, IDs, URLs, files.\n4. Where things are now (app, tab, page, open dialog), and what failed or must be avoided.\nCurrent goal: {goal}{latest}")
+}
+
 /// Added when replies are written over the user's screen, where every extra word covers something.
 pub const ON_SCREEN_ANSWERS: &str = r#"
 - QUIET: when you did what was asked and the user can see it on screen (opened or switched to an app, site, tab or file, clicked, typed, scrolled, played, paused, highlighted), put "quiet":true before the text: {"quiet":true,"done":"Opened GitHub"}, or in a batch {"tool":"done","args":{"quiet":true,"summary":"Opened GitHub"}}. The text is then kept in the history and not shown. Never use quiet for an answer or information the user asked for, for a result they cannot see (such as a file saved in the background or text copied), or when anything failed, is unconfirmed or differs from the request.
@@ -217,7 +228,7 @@ pub const ON_SCREEN_ANSWERS: &str = r#"
 fn desktop_rules() -> &'static str {
     if cfg!(windows) {
         r#"
-You control the desktop through JSON steps. For a missing app, try open_app first. If launch fails, use hotkey {"keys":"win"}, type_text with the app name, inspect Start results and click the matching app. Verify the foreground window. Never run arbitrary commands or launch an uncertain match."#
+You control the desktop through JSON steps. read_page {find?} returns the page's full text including what is scrolled out of view: use it for notes, policies, help and long lists instead of scrolling, not to re-check your own clicks (a batch already ends with a fresh DOM). For a missing app, try open_app first. If launch fails, use hotkey {"keys":"win"}, type_text with the app name, inspect Start results and click the matching app. Verify the foreground window. Never run arbitrary commands or launch an uncertain match."#
     } else if cfg!(target_os = "macos") { MAC_RULES } else { "" }
 }
 
@@ -237,7 +248,16 @@ pub fn system_prompt() -> &'static str {
 /// Compact ~420-token Core Action Kernel (Dive 5 Phase D5.0) — byte-identical prefix for fast TTFT
 /// and prompt-cache reuse across all platforms (Windows, macOS, Linux).
 pub fn core_system_prompt() -> &'static str {
-    static TEXT: LazyLock<String> = LazyLock::new(|| localized(CORE_KERNEL, SYSTEM_ON_MAC) + desktop_rules());
+    static TEXT: LazyLock<String> = LazyLock::new(|| {
+        let kernel = localized(CORE_KERNEL, SYSTEM_ON_MAC);
+        // Listed with the other tools, where the planner actually looks for them.
+        let kernel = if cfg!(windows) {
+            kernel.replace("- inspect {} |", "- read_page {find?} (whole page text incl. scrolled-out help, notes and lists) | inspect {} |")
+        } else {
+            kernel
+        };
+        kernel + desktop_rules()
+    });
     &TEXT
 }
 

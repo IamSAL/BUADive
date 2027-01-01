@@ -170,9 +170,11 @@ enum SttModelFamily {
     Qwen3Asr,
     WhisperUrdu,
     WhisperV3,
+    WhisperSindhi,
     WhisperBengali,
     WhisperTurkish,
     IndicFlexBengali,
+    TinyAsr,
     Generic,
 }
 
@@ -184,7 +186,11 @@ impl SttModelFamily {
             // From 600 ms on it returns the start of the real word, and a full "Стоп".
             Self::GigaAm => 9_600,
             // Wait 500 ms before the first Cohere 2 partial so clicks/breaths never trigger junk.
-            Self::CohereTranscribe2 | Self::ParakeetUltra => 8_000,
+            Self::CohereTranscribe2 | Self::ParakeetUltra | Self::TinyAsr => 8_000,
+            // Whisper pads even a one-second preview to 30 seconds. Sindhi can also
+            // invent long continuations on incomplete audio. Let the pause, window
+            // limit or finalization decode the clause once, before any preview.
+            Self::WhisperSindhi => self.max_window_len(),
             // Below about a second Qwen3 turns Indonesian speech into unrelated words.
             Self::Qwen3Asr | Self::WhisperUrdu | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperBengali | Self::WhisperV3 => 16_000,
             _ => 0,
@@ -194,7 +200,8 @@ impl SttModelFamily {
     /// Has no usable streaming mode here, so partials come from repeated `transcribe_run()` calls.
     fn is_windowed(self) -> bool {
         matches!(self, Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::ParakeetUltra
-            | Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperBengali | Self::WhisperV3)
+            | Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperSindhi | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperBengali | Self::WhisperV3
+            | Self::TinyAsr)
     }
 
     /// Moonshine is English-only and GigaAM detects its two languages itself. Both reject a language tag.
@@ -204,11 +211,12 @@ impl SttModelFamily {
     fn language(self, cohere_vietnamese: bool) -> Option<&'static CStr> {
         match self {
             Self::WhisperUrdu => Some(c"ur"),
+            Self::WhisperSindhi => Some(c"sd"),
             Self::WhisperTurkish => Some(c"tr"),
             Self::WhisperBengali | Self::IndicFlexBengali => Some(c"bn"),
             Self::CohereTranscribe2 if cohere_vietnamese => Some(c"vi"),
             Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::ParakeetUltra | Self::GigaAm
-            | Self::Qwen3Asr => None,
+            | Self::Qwen3Asr | Self::TinyAsr => None,
             Self::ParakeetNemotron | Self::WhisperV3 | Self::Generic => Some(c"en"),
         }
     }
@@ -251,7 +259,7 @@ impl SttModelFamily {
         } else {
             16_000 // 1000ms @ 16kHz
         };
-        if matches!(self, Self::ParakeetUltra | Self::Qwen3Asr | Self::WhisperUrdu | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperBengali | Self::WhisperV3) || self.uses_cohere_tail() {
+        if matches!(self, Self::ParakeetUltra | Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperSindhi | Self::IndicFlexBengali | Self::WhisperTurkish | Self::WhisperBengali | Self::WhisperV3 | Self::TinyAsr) || self.uses_cohere_tail() {
             base.max((last_decode.as_secs_f64() * 1.5 * 16_000.0) as usize)
         } else {
             base
@@ -265,7 +273,15 @@ fn detect_model_family_and_label(model_path: &Path) -> (SttModelFamily, String) 
         .and_then(|s| s.to_str())
         .unwrap_or("Local STT");
     let lower = stem.to_ascii_lowercase();
-    if lower.contains("cohere") {
+    if let Some(language) = crate::tiny_asr::language_of(model_path) {
+        let language = match language {
+            "bn" => "Bengali",
+            "en" => "English",
+            "tr" => "Turkish",
+            other => other,
+        };
+        (SttModelFamily::TinyAsr, format!("TinyASR ({language})"))
+    } else if lower.contains("cohere") {
         let label = if lower.contains("nano") {
             "Cohere Transcribe 2 Nano"
         } else if lower.contains("2.0") || lower.contains("2-") {
@@ -288,6 +304,8 @@ fn detect_model_family_and_label(model_path: &Path) -> (SttModelFamily, String) 
     } else if lower.contains("gigaam") {
         let label = if lower.contains("v4") { "GigaAM v4" } else { "GigaAM" };
         (SttModelFamily::GigaAm, label.to_string())
+    } else if lower == "whisper-small-sindhi-transcribe-q5_k_m" {
+        (SttModelFamily::WhisperSindhi, "Whisper Small (Sindhi, Pakistan)".to_string())
     } else if lower == "whisper-small-q5_k_m" {
         (SttModelFamily::WhisperUrdu, "Whisper Small (Urdu, Pakistan)".to_string())
     } else if lower == "indic-transcribe-flex-q8_0" {
@@ -447,16 +465,28 @@ fn join_clauses(left: &str, right: &str) -> String {
     }
 }
 
-/// Safe Rust wrapper around native `transcribe.dll` for local streaming ASR
-/// (Moonshine Medium Streaming, Nemotron 3.5 Streaming, Parakeet, etc.).
+/// Local streaming speech recognition: the native `transcribe.dll` (Cohere, Whisper, Parakeet, etc.)
+/// or the built-in TinyASR.
 pub struct TranscribeEngine {
-    _lib: Library,
-    session: *mut c_void,
-    version: String,
+    backend: Backend,
     model_family: SttModelFamily,
     cohere_vietnamese: bool,
     romanian_speech: bool,
     model_label: String,
+    stream_active: bool,
+    moonshine_window: MoonshineWindowedStream,
+}
+
+enum Backend {
+    Native(Box<Native>),
+    TinyAsr(Box<crate::tiny_asr::TinyAsr>),
+}
+
+/// A model opened in `transcribe.dll`.
+struct Native {
+    _lib: Library,
+    session: *mut c_void,
+    version: String,
     fn_status_string: FnStatusString,
     fn_run_params_init: FnRunParamsInit,
     fn_stream_params_init: FnStreamParamsInit,
@@ -472,8 +502,6 @@ pub struct TranscribeEngine {
     fn_stream_finalize: FnStreamFinalize,
     fn_stream_get_text: FnStreamGetText,
     fn_stream_reset: FnStreamReset,
-    stream_active: bool,
-    moonshine_window: MoonshineWindowedStream,
 }
 
 // TranscribeEngine owns its session pointer exclusively and is accessed from a single voice worker thread.
@@ -481,18 +509,40 @@ unsafe impl Send for TranscribeEngine {}
 
 impl TranscribeEngine {
     pub fn load_for_voice(cfg: &buadive_core::VoiceConfig) -> Result<Self> {
-        let mut engine = Self::load(
-            Path::new(&cfg.transcribe_dll_path),
-            Path::new(&cfg.stt_model_path),
-            cfg.n_threads,
-            cfg.use_vulkan,
-        )?;
+        let model = Path::new(&cfg.stt_model_path);
+        let mut engine = if crate::tiny_asr::language_of(model).is_some() {
+            Self::load_tiny_asr(model, Path::new(&cfg.vad_model_path), cfg.n_threads)?
+        } else {
+            Self::load(Path::new(&cfg.transcribe_dll_path), model, cfg.n_threads, cfg.use_vulkan)?
+        };
         engine.cohere_vietnamese = cfg.cohere_vietnamese;
         engine.romanian_speech = cfg.romanian_speech;
         Ok(engine)
     }
 
+    fn load_tiny_asr(model_path: &Path, vad_path: &Path, n_threads: i32) -> Result<Self> {
+        let tiny = crate::tiny_asr::TinyAsr::load(model_path, vad_path, n_threads)?;
+        Ok(Self::new(Backend::TinyAsr(Box::new(tiny)), model_path))
+    }
+
+    fn new(backend: Backend, model_path: &Path) -> Self {
+        let (model_family, model_label) = detect_model_family_and_label(model_path);
+        Self {
+            backend,
+            model_family,
+            cohere_vietnamese: false,
+            romanian_speech: false,
+            model_label,
+            stream_active: false,
+            moonshine_window: MoonshineWindowedStream::default(),
+        }
+    }
+
+    /// Loads a model. A TinyASR one ignores the library and takes the VAD file next to it.
     pub fn load(dll_path: &Path, model_path: &Path, n_threads: i32, use_vulkan: bool) -> Result<Self> {
+        if crate::tiny_asr::language_of(model_path).is_some() {
+            return Self::load_tiny_asr(model_path, &model_path.with_file_name("silero_vad.onnx"), n_threads);
+        }
         if !dll_path.is_file() {
             return Err(anyhow!("Speech library not found at {}", dll_path.display()));
         }
@@ -601,14 +651,10 @@ impl TranscribeEngine {
                 ));
             }
 
-            Ok(Self {
+            let native = Native {
                 _lib: lib,
                 session,
                 version,
-                model_family,
-                cohere_vietnamese: false,
-                romanian_speech: false,
-                model_label,
                 fn_status_string,
                 fn_run_params_init,
                 fn_stream_params_init,
@@ -624,14 +670,17 @@ impl TranscribeEngine {
                 fn_stream_finalize,
                 fn_stream_get_text,
                 fn_stream_reset,
-                stream_active: false,
-                moonshine_window: MoonshineWindowedStream::default(),
-            })
+            };
+            Ok(Self::new(Backend::Native(Box::new(native)), model_path))
         }
     }
 
-    pub fn version(&self) -> &str {
-        &self.version
+    /// What decodes the model, such as "transcribe.cpp 0.6.0".
+    pub fn engine(&self) -> String {
+        match &self.backend {
+            Backend::Native(native) => format!("transcribe.cpp {}", native.version),
+            Backend::TinyAsr(_) => "built in".into(),
+        }
     }
 
     pub fn model_label(&self) -> &str {
@@ -641,8 +690,11 @@ impl TranscribeEngine {
     /// Fuzzy name matching only knows which English words to leave alone, so it could turn an
     /// Indonesian or Romanian word into a similar app name.
     pub fn allows_fuzzy_names(&self) -> bool {
+        if let Backend::TinyAsr(tiny) = &self.backend {
+            return tiny.language() == "en";
+        }
         !matches!(self.model_family,
-            SttModelFamily::ParakeetUltra | SttModelFamily::Qwen3Asr | SttModelFamily::WhisperUrdu
+            SttModelFamily::ParakeetUltra | SttModelFamily::Qwen3Asr | SttModelFamily::WhisperUrdu | SttModelFamily::WhisperSindhi
                 | SttModelFamily::IndicFlexBengali | SttModelFamily::WhisperTurkish | SttModelFamily::WhisperBengali)
     }
 
@@ -653,28 +705,34 @@ impl TranscribeEngine {
 
     fn uses_windowed_run(&self) -> bool {
         self.model_family.is_windowed()
-            && self.fn_run.is_some()
-            && self.fn_full_text.is_some()
+            && match &self.backend {
+                Backend::Native(native) => native.fn_run.is_some() && native.fn_full_text.is_some(),
+                Backend::TinyAsr(_) => true,
+            }
     }
 
     fn run_oneshot(&mut self, samples_16k: &[f32]) -> Result<String> {
         if samples_16k.len() < 1_600 {
             return Ok(String::new());
         }
-        let fn_run = self
+        let native = match &self.backend {
+            Backend::TinyAsr(tiny) => return Ok(tiny.transcribe(samples_16k)),
+            Backend::Native(native) => native,
+        };
+        let fn_run = native
             .fn_run
             .ok_or_else(|| anyhow!("transcribe_run symbol unavailable"))?;
-        let fn_full_text = self
+        let fn_full_text = native
             .fn_full_text
             .ok_or_else(|| anyhow!("transcribe_full_text symbol unavailable"))?;
         unsafe {
             let mut run_params = std::mem::zeroed::<TranscribeRunParams>();
-            (self.fn_run_params_init)(&mut run_params);
+            (native.fn_run_params_init)(&mut run_params);
             if let Some(language) = self.model_family.language(self.cohere_vietnamese) {
                 run_params.language = language.as_ptr();
             }
             let rc = fn_run(
-                self.session,
+                native.session,
                 samples_16k.as_ptr(),
                 samples_16k.len() as c_int,
                 &run_params,
@@ -682,10 +740,10 @@ impl TranscribeEngine {
             if !self.model_family.has_transcript(rc) {
                 return Err(anyhow!(
                     "transcribe_run failed: {}",
-                    status_to_str(self.fn_status_string, rc)
+                    status_to_str(native.fn_status_string, rc)
                 ));
             }
-            let ptr = fn_full_text(self.session);
+            let ptr = fn_full_text(native.session);
             if ptr.is_null() {
                 return Ok(String::new());
             }
@@ -712,29 +770,32 @@ impl TranscribeEngine {
             self.stream_active = true;
             return Ok(());
         }
+        let Backend::Native(native) = &self.backend else {
+            return Err(anyhow!("TinyASR decodes whole windows"));
+        };
         unsafe {
             let mut run_params = std::mem::zeroed::<TranscribeRunParams>();
-            (self.fn_run_params_init)(&mut run_params);
+            (native.fn_run_params_init)(&mut run_params);
             if let Some(language) = self.model_family.language(self.cohere_vietnamese) {
                 run_params.language = language.as_ptr();
             }
 
             let mut stream_params = std::mem::zeroed::<TranscribeStreamParams>();
-            (self.fn_stream_params_init)(&mut stream_params);
+            (native.fn_stream_params_init)(&mut stream_params);
 
             let mut ms_ext = std::mem::zeroed::<TranscribeMoonshineStreamingStreamExt>();
             let mut pk_ext = std::mem::zeroed::<TranscribeParakeetStreamExt>();
 
             match self.model_family {
                 SttModelFamily::MoonshineStreaming => {
-                    if let Some(init_fn) = self.fn_moonshine_ext_init {
+                    if let Some(init_fn) = native.fn_moonshine_ext_init {
                         init_fn(&mut ms_ext);
                         ms_ext.min_decode_interval_ms = 600;
                         stream_params.family = &ms_ext.ext as *const TranscribeExt;
                     }
                 }
                 SttModelFamily::ParakeetNemotron => {
-                    if let Some(init_fn) = self.fn_parakeet_ext_init {
+                    if let Some(init_fn) = native.fn_parakeet_ext_init {
                         init_fn(&mut pk_ext);
                         // att_context_right = 6 (560ms lookahead): high accuracy at 2x faster cadence than 1120ms.
                         pk_ext.att_context_right = 6;
@@ -745,27 +806,26 @@ impl TranscribeEngine {
                 | SttModelFamily::ParakeetUltra
                 | SttModelFamily::GigaAm
                 | SttModelFamily::Qwen3Asr
-                | SttModelFamily::WhisperUrdu
-                | SttModelFamily::WhisperV3
+                | SttModelFamily::WhisperUrdu | SttModelFamily::WhisperSindhi | SttModelFamily::WhisperV3
                 | SttModelFamily::IndicFlexBengali | SttModelFamily::WhisperTurkish | SttModelFamily::WhisperBengali
-                | SttModelFamily::Generic => {}
+                | SttModelFamily::TinyAsr | SttModelFamily::Generic => {}
             }
 
-            let rc = (self.fn_stream_begin)(self.session, &run_params, &stream_params);
+            let rc = (native.fn_stream_begin)(native.session, &run_params, &stream_params);
             if rc != TRANSCRIBE_OK && !stream_params.family.is_null() {
                 // Retry without family extension if this DLL/model expects default stream params
                 stream_params.family = std::ptr::null();
-                let rc2 = (self.fn_stream_begin)(self.session, &run_params, &stream_params);
+                let rc2 = (native.fn_stream_begin)(native.session, &run_params, &stream_params);
                 if rc2 != TRANSCRIBE_OK {
                     return Err(anyhow!(
                         "transcribe_stream_begin failed: {}",
-                        status_to_str(self.fn_status_string, rc2)
+                        status_to_str(native.fn_status_string, rc2)
                     ));
                 }
             } else if rc != TRANSCRIBE_OK {
                 return Err(anyhow!(
                     "transcribe_stream_begin failed: {}",
-                    status_to_str(self.fn_status_string, rc)
+                    status_to_str(native.fn_status_string, rc)
                 ));
             }
             self.stream_active = true;
@@ -825,8 +885,11 @@ impl TranscribeEngine {
             // - >=224ms dip after >=3.2s of audio, OR
             // - >=128ms dip once window >=6.0s (eagerly seeks the nearest word boundary), OR
             // - hard cap at 12.0s (8.0s for Qwen3) if speaking nonstop without any pause.
-            let pause_commit = !self.waits_for_sentence() && ((cur_len >= 51_200 && voiced_len >= 16_000 && quiet_len >= 3_584)
-                || (cur_len >= 96_000 && voiced_len >= 32_000 && quiet_len >= 2_048));
+            // TinyASR writes a full stop wherever a window ends, and is quick enough to re-decode the
+            // whole utterance, so a breath doesn't split its window.
+            let pause_commit = self.model_family != SttModelFamily::TinyAsr && !self.waits_for_sentence()
+                && ((cur_len >= 51_200 && voiced_len >= 16_000 && quiet_len >= 3_584)
+                    || (cur_len >= 96_000 && voiced_len >= 32_000 && quiet_len >= 2_048));
             let hard_commit = cur_len >= self.model_family.max_window_len();
             // Padding alone can push a completed phrase past the clause threshold.
             // Keep the entire window available for a correction without re-decoding it.
@@ -860,11 +923,14 @@ impl TranscribeEngine {
             }
             return Ok(self.moonshine_window.combined_text());
         }
+        let Backend::Native(native) = &self.backend else {
+            return Err(anyhow!("TinyASR decodes whole windows"));
+        };
         unsafe {
             let mut update = std::mem::zeroed::<TranscribeStreamUpdate>();
-            (self.fn_stream_update_init)(&mut update);
-            let rc = (self.fn_stream_feed)(
-                self.session,
+            (native.fn_stream_update_init)(&mut update);
+            let rc = (native.fn_stream_feed)(
+                native.session,
                 samples_16k.as_ptr(),
                 samples_16k.len() as c_int,
                 &mut update,
@@ -872,7 +938,7 @@ impl TranscribeEngine {
             if rc != TRANSCRIBE_OK {
                 return Err(anyhow!(
                     "transcribe_stream_feed failed: {}",
-                    status_to_str(self.fn_status_string, rc)
+                    status_to_str(native.fn_status_string, rc)
                 ));
             }
             self.current_text()
@@ -910,12 +976,15 @@ impl TranscribeEngine {
             self.stream_active = false;
             return Ok(full);
         }
+        let Backend::Native(native) = &self.backend else {
+            return Err(anyhow!("TinyASR decodes whole windows"));
+        };
         unsafe {
             let mut update = std::mem::zeroed::<TranscribeStreamUpdate>();
-            (self.fn_stream_update_init)(&mut update);
-            let _ = (self.fn_stream_finalize)(self.session, &mut update);
+            (native.fn_stream_update_init)(&mut update);
+            let _ = (native.fn_stream_finalize)(native.session, &mut update);
             let text = self.current_text().unwrap_or_default();
-            (self.fn_stream_reset)(self.session);
+            (native.fn_stream_reset)(native.session);
             self.stream_active = false;
             Ok(text)
         }
@@ -925,9 +994,9 @@ impl TranscribeEngine {
         if self.stream_active {
             if self.uses_windowed_run() {
                 self.moonshine_window.reset();
-            } else {
+            } else if let Backend::Native(native) = &self.backend {
                 unsafe {
-                    (self.fn_stream_reset)(self.session);
+                    (native.fn_stream_reset)(native.session);
                 }
             }
             self.stream_active = false;
@@ -938,14 +1007,17 @@ impl TranscribeEngine {
         if self.uses_windowed_run() {
             return Ok(self.moonshine_window.combined_text());
         }
+        let Backend::Native(native) = &self.backend else {
+            return Err(anyhow!("TinyASR decodes whole windows"));
+        };
         unsafe {
             let mut st = std::mem::zeroed::<TranscribeStreamText>();
-            (self.fn_stream_text_init)(&mut st);
-            let rc = (self.fn_stream_get_text)(self.session, &mut st);
+            (native.fn_stream_text_init)(&mut st);
+            let rc = (native.fn_stream_get_text)(native.session, &mut st);
             if rc != TRANSCRIBE_OK {
                 return Err(anyhow!(
                     "transcribe_stream_get_text failed: {}",
-                    status_to_str(self.fn_status_string, rc)
+                    status_to_str(native.fn_status_string, rc)
                 ));
             }
             if st.full_text.is_null() {
@@ -966,7 +1038,7 @@ impl TranscribeEngine {
     }
 }
 
-impl Drop for TranscribeEngine {
+impl Drop for Native {
     fn drop(&mut self) {
         if !self.session.is_null() {
             unsafe {
@@ -1017,6 +1089,27 @@ mod tests {
         assert_eq!(engine.model_family, SttModelFamily::IndicFlexBengali);
         assert!(engine.uses_windowed_run());
         engine.run_oneshot(&vec![0.0; 16_000]).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires transcribe.cpp, Whisper Sindhi and a 16 kHz mono s16le speech clip"]
+    fn sindhi_native_decoder_smoke() {
+        let dll = std::env::var_os("BUADIVE_TEST_TRANSCRIBE").unwrap();
+        let model = std::env::var_os("BUADIVE_TEST_SINDHI").unwrap();
+        let pcm = std::fs::read(std::env::var_os("BUADIVE_TEST_SINDHI_PCM").unwrap()).unwrap();
+        let samples: Vec<f32> = pcm.chunks_exact(2)
+            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0)
+            .collect();
+        let mut engine = TranscribeEngine::load(Path::new(&dll), Path::new(&model), 4, false).unwrap();
+        assert_eq!(engine.model_family, SttModelFamily::WhisperSindhi);
+        assert!(engine.uses_windowed_run());
+        assert!(!engine.allows_fuzzy_names());
+        engine.begin_stream().unwrap();
+        for frame in samples.chunks(512) {
+            engine.feed(frame).unwrap();
+        }
+        let text = engine.finalize().unwrap();
+        assert!(text.chars().any(|c| ('\u{0600}'..='\u{06ff}').contains(&c) && c.is_alphabetic()), "{text}");
     }
 
     #[test]
@@ -1074,6 +1167,34 @@ mod tests {
         assert_eq!(family.language(false), Some(c"ur"));
         assert_eq!(family.language(true), Some(c"ur"));
         assert_eq!(family.first_decode_len(), 16_000);
+    }
+
+    #[test]
+    fn sindhi_model_selects_windowed_sindhi_after_language_switch() {
+        let model = buadive_core::SpeechModel::WhisperSindhi;
+        assert!(buadive_core::SpeechModel::PRIMARY.contains(&model));
+        assert_eq!(buadive_core::SpeechModel::from_path(model.file_name()), model);
+        let (family, label) = detect_model_family_and_label(Path::new(model.file_name()));
+        assert_eq!(family, SttModelFamily::WhisperSindhi);
+        assert_eq!(label, "Whisper Small (Sindhi, Pakistan)");
+        assert!(family.is_windowed());
+        assert_eq!(family.language(false), Some(c"sd"));
+        assert_eq!(family.language(true), Some(c"sd"));
+        assert_eq!(family.first_decode_len(), family.max_window_len());
+        assert_eq!(family.max_window_len(), 192_000);
+    }
+
+    #[test]
+    fn sindhi_waits_for_clause_boundaries_without_delaying_urdu() {
+        let family = SttModelFamily::WhisperSindhi;
+        let mut window = MoonshineWindowedStream::default();
+        window.append_frame(&vec![0.05; 16_384], true);
+        assert!(!window.partial_due(family));
+        assert!(window.partial_due(SttModelFamily::WhisperUrdu));
+        let remaining = family.max_window_len() - 1 - window.window_pcm.len();
+        window.append_frame(&vec![0.05; remaining], true);
+        assert!(!window.partial_due(family));
+        assert_eq!(window.speech_len(family), family.max_window_len() - 1);
     }
 
     #[test]

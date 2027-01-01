@@ -181,6 +181,9 @@ impl Backend {
     pub fn read_text_rows(&self, id: &str) -> Result<Vec<String>> {
         self.0.call(json!(["rows", id]))
     }
+    pub fn read_page(&self, _hwnd: isize, _max_chars: usize) -> Result<String> {
+        Err(anyhow!("read_page is only available on Windows; scroll to read the page"))
+    }
     fn tab_nodes(&self, h: isize) -> Result<Vec<(BrowserTab, String)>> {
         let w = window_info(h).ok_or_else(|| anyhow!("Window closed"))?;
         let nodes = self.query_controls(h, &["tab".into()], None, 100)?;

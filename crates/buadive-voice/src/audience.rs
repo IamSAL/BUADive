@@ -1,3 +1,4 @@
+// not Bend: upstream BUADive routes microphone input in Rust.
 //! Route continuous microphone input before it can steer a task or trigger a local action.
 //! While a task is running, both partial and final transcripts need evidence of
 //! a request. Unrelated speech must never reach the interruption queue.
@@ -57,19 +58,27 @@ pub fn follow_up(raw: &str) -> bool {
     .any(|prefix| line.starts_with(prefix))
 }
 
+// Capture skips identical decoder updates. Require a sentence end here,
+// never a whitespace boundary or an inferred split inside a target.
+fn partial_instruction(raw: &str, line: &str) -> bool {
+    instruction(line)
+        || (crate::steerer::unspaced_chinese_form(raw, false)
+            && crate::steerer::classify_speech_signal(raw) == buadive_core::SteerSignal::DirectLocal)
+}
+
 pub fn can_steer_early(raw: &str, active: bool) -> bool {
     let line = words(raw);
     if let Some(request) = payload(&line) {
         return request.split_whitespace().count() >= 2;
     }
-    let eligible = if active { instruction(&line) } else { site_clause(&line).is_some() };
+    let eligible = if active { partial_instruction(raw, &line) } else { site_clause(&line).is_some() };
     eligible && !side_conversation(raw)
 }
 
 // Display an intended request even when its destination is incomplete or
 // the action must wait for final speech. Never display a bystander's aside.
 pub(crate) fn show_partial(raw: &str, active: bool, user_activated: bool) -> bool {
-    addressed(raw) || ((active || user_activated) && instruction(&words(raw)) && !side_conversation(raw))
+    addressed(raw) || ((active || user_activated) && partial_instruction(raw, &words(raw)) && !side_conversation(raw))
 }
 
 /// Check the final text independently. A rejected partial can otherwise

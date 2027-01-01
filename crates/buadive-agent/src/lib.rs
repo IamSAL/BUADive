@@ -8,6 +8,7 @@ mod linux_blocks;
 mod linux_gameplay;
 mod search;
 mod agenda;
+mod route_watch;
 mod local;
 #[cfg(target_os = "linux")]
 mod jev_navigation;
@@ -32,6 +33,7 @@ pub mod prompt;
 pub mod reflex_guard;
 pub mod sandbox;
 pub mod settle;
+pub mod stream_shadow;
 pub mod task_record;
 pub mod thought_spec;
 pub mod tictactoe;
@@ -48,3 +50,6 @@ pub use sandbox::{
     TestCaseResult, TestMode,
 };
 pub use task_record::TaskRecord;
+
+mod session_chain;
+mod session_recall;

@@ -78,7 +78,7 @@ impl SessionPreparer {
             if let Some(cached) = fresh_snap {
                 return Some(cached);
             }
-            let snap = uia.snapshot_foreground(90).await.ok();
+            let snap = uia.snapshot_foreground(crate::executor::VIEW_NODES).await.ok();
             if let Some(ref s) = snap {
                 self.store_snapshot(s.clone());
             }

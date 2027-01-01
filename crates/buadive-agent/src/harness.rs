@@ -1,21 +1,22 @@
 use crate::agenda::{self, Change, Paused, PausedTaskStatus};
 use crate::controller::{self, ControllerDecision, EvidenceNeed};
-use crate::executor::ToolExecutor;
+use crate::executor::{ToolExecutor, VIEW_NODES};
 use crate::gate::{ActionKey, DispatchCheck, ExecutionGate, GateVerdict, WindowBinding};
 use crate::lens_flow::resolve_lens_selection;
 use crate::prepare::SessionPreparer;
+use crate::session_chain::{self, LiveModel, SavedNotes, SavedSession, Transcript};
 use crate::task_record::{SendAuthVerdict, TaskRecord};
 use crate::verify::VerificationTracker;
 use anyhow::Result;
 use buadive_core::{
     diagnose_provider_error, diagnose_slow_turn, fnv1a_64, AppConfig, AttemptOutcome, AttemptSpan,
-    CorrelationIds, FailureDiagnosis, ImageSourceKind, ImageTelemetry, RunTrace, SteerEvent,
+    CorrelationIds, FailureDiagnosis, ImageSourceKind, ImageTelemetry, NetworkMonitor, RunTrace, SteerEvent,
     SteerSource, SteeringHub, TraceEvent, TraceEventKind, TraceStore, VerificationState,
 };
 use buadive_cursor::{emergency_release_all_inputs, DiveLensStore};
 use buadive_providers::{
-    extract_decision, AgentDecision, ChatImage, PlannedStep, ProviderEngine, StreamParseEvent,
-    StreamingActionParser, TurnDelta, TurnRequest,
+    extract_decision, AgentDecision, ChatImage, ContextFill, PlannedStep, ProviderCapabilities,
+    ProviderEngine, StreamParseEvent, StreamingActionParser, TurnDelta, TurnRequest,
 };
 use buadive_uia::UiSnapshot;
 use parking_lot::RwLock;
@@ -121,7 +122,7 @@ impl LiveStatus {
     fn begin_tool(&mut self, tool: &str, args: &serde_json::Value) {
         self.activity = match tool {
             "wait" | "watch_dom" => Activity::Watching,
-            "inspect" | "screenshot" | "snippet" => Activity::Reading,
+            "inspect" | "read_page" | "screenshot" | "snippet" => Activity::Reading,
             _ => Activity::Acting,
         };
         let label = crate::executor::action_caption(tool, args);
@@ -150,7 +151,7 @@ impl LiveStatus {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SessionTurn {
     pub goal: String,
     pub summary: String,
@@ -192,13 +193,34 @@ pub struct AgentRunOutcome {
     pub summary: String,
     pub steps_taken: usize,
     pending_tasks: Vec<Paused>,
+    recall: crate::session_recall::Recall,
+    total_actions_count: usize,
     cancel_epoch: u64,
     pub task_record: Option<TaskRecord>,
     pub total_ms: u64,
+    /// A model picked in settings took over during this run.
+    pub switched_mid_task: bool,
+    /// How full the live provider conversation is, when reported.
+    context: Option<ContextFill>,
+    /// The live conversation, for asking it for notes before it is left.
+    live: Option<LiveModel>,
+    transcript: Transcript,
+    /// When this was saved, if it was read back from disk. The next run continues it.
+    restored_at: Option<i64>,
+}
+
+impl AgentRunOutcome {
+    /// Settings changed what runs the model: the next run hands the session to a new
+    /// conversation instead of reusing the old one.
+    pub fn reconfigured(&mut self) {
+        self.model_signature.clear();
+    }
 }
 
 #[derive(Clone)]
 pub struct AgentHarness {
+    /// Keep an explicit CLI effort fixed, including during recovery and image turns.
+    pub fixed_effort: bool,
     pub providers: ProviderEngine,
     pub executor: ToolExecutor,
     pub traces: TraceStore,
@@ -213,6 +235,10 @@ pub struct AgentHarness {
     pub context_sync: Option<Arc<dyn Fn(&str, Vec<String>) + Send + Sync>>,
     /// Optional native confirmation hook for consequential actions (e.g. un-bypassable Win32 Confirm dialog).
     pub confirm_handler: Option<Arc<dyn Fn(&str, &str, &str) -> bool + Send + Sync>>,
+    /// Save the session as it goes, so a relaunch continues it.
+    pub persist_session: bool,
+    /// The settings as they are now: a model picked mid-task takes over the running task.
+    pub live_settings: Option<Arc<dyn Fn() -> AppConfig + Send + Sync>>,
 }
 
 /// Turns of one drawing that the stronger model may take. Most drawings need two or three.
@@ -231,6 +257,7 @@ impl AgentHarness {
             traces,
             hub,
             live_status: Arc::new(RwLock::new(LiveStatus::default())),
+            fixed_effort: false,
             dom_watch_flag: None,
             preparer: SessionPreparer::new(),
             verifier: VerificationTracker::new(),
@@ -239,7 +266,108 @@ impl AgentHarness {
             observer: crate::observer::ObservationRing::new(),
             context_sync: None,
             confirm_handler: None,
+            persist_session: false,
+            live_settings: None,
         }
+    }
+
+    pub fn with_live_settings<F>(mut self, settings: F) -> Self
+    where
+        F: Fn() -> AppConfig + Send + Sync + 'static,
+    {
+        self.live_settings = Some(Arc::new(settings));
+        self
+    }
+
+    /// The session saved by an earlier launch, to pass to `run_with_events`.
+    pub fn load_session(&self) -> Option<AgentRunOutcome> {
+        let saved = SavedSession::load(&self.executor.memory.session_chain_path())?;
+        let words = saved.goal.split_whitespace().count();
+        Some(AgentRunOutcome {
+            run_id: String::new(),
+            latest_input: SteerEvent::text_final(&saved.goal, words),
+            used_provider: false,
+            provider_turns_in_session: 0,
+            model_signature: String::new(),
+            model_label: saved.model_label,
+            history: saved.turns,
+            total_history_turns: saved.total_turns,
+            compacted: saved.notes.map(|notes| CompactedMemory {
+                summary: notes.summary,
+                covered_turns: notes.covered_turns,
+                covered_actions: notes.covered_actions,
+                elapsed_ms: 0,
+                // What happened stays true whatever the next request corrects.
+                watermark_intent_generation: u64::MAX,
+            }),
+            recent_actions: saved.recent_actions,
+            success: saved.success,
+            summary: saved.summary,
+            steps_taken: 0,
+            pending_tasks: Vec::new(),
+            recall: saved.recall,
+            total_actions_count: saved.total_actions,
+            cancel_epoch: 0,
+            task_record: None,
+            total_ms: 0,
+            switched_mid_task: false,
+            context: None,
+            live: None,
+            transcript: saved.transcript,
+            restored_at: Some(saved.saved_at),
+        })
+    }
+
+    /// Starts the next run as a new session. Saved memory files stay.
+    pub fn forget_session(&self) {
+        let _ = std::fs::remove_file(self.executor.memory.session_chain_path());
+    }
+
+    fn save_session(&self, mut session: SavedSession) {
+        session.saved_at = chrono::Local::now().timestamp();
+        if let Err(error) = session.save(&self.executor.memory.session_chain_path()) {
+            tracing::warn!("could not save the session: {error}");
+        }
+    }
+
+    /// Asks the conversation about to be left for handoff notes, on that conversation, which
+    /// still holds everything it saw.
+    async fn write_notes(
+        &self,
+        live: Option<&LiveModel>,
+        context: Option<ContextFill>,
+        goal: &str,
+        latest: &str,
+    ) -> Option<String> {
+        let live = live?;
+        let request = TurnRequest {
+            system_prompt: live.system_prompt.clone(),
+            prompt: crate::prompt::notes_request(goal, latest),
+            images: Vec::new(),
+            model: live.model.clone(),
+            effort: live.effort,
+            codex_fast: live.codex_fast,
+            new_session: false,
+        };
+        let providers = self.providers.for_account(live.account).with_cli_isolation(live.cli_isolation);
+        let reply = tokio::select! {
+            biased;
+            _ = self.hub.cancelled() => None,
+            reply = providers.send_turn(&live.provider, &live.byok, &request, None) => Some(reply),
+        };
+        let Some(reply) = reply else {
+            providers.cancel_inflight(&live.provider).await;
+            return None;
+        };
+        let reply = reply.map_err(|error| tracing::warn!("could not write handoff notes: {error:#}")).ok()?;
+        // Notes are written after reading everything before them. A smaller size means a new
+        // conversation answered, which knows nothing.
+        if let (Some(before), Some(after)) = (context, reply.context) {
+            if after.used < before.used {
+                return None;
+            }
+        }
+        session_chain::notes_text(&reply.raw_text)
     }
 
     pub async fn shutdown_local_reflex(&self) {
@@ -337,7 +465,9 @@ impl AgentHarness {
         self.live_status.write().status_text = text.into();
     }
 
-    async fn retry_network(&self, attempt: u8, run_id: &str, step: usize) {
+    /// Waits before retrying a turn: a short backoff, and while offline, until the connection returns
+    /// (at most a minute).
+    async fn retry_network(&self, attempt: u8, offline: Option<&NetworkMonitor>, run_id: &str, step: usize) {
         let label = format!("Connection interrupted - retrying {attempt}/3");
         {
             let mut st = self.live_status.write();
@@ -352,6 +482,23 @@ impl AgentHarness {
         tokio::select! {
             _ = self.hub.cancelled() => {}
             _ = tokio::time::sleep(Duration::from_secs(1 << (attempt - 1))) => {}
+        }
+        if let Some(monitor) = offline.filter(|m| m.can_probe()) {
+            let waiting = "No internet - waiting for the connection".to_string();
+            {
+                let mut st = self.live_status.write();
+                st.network_prompt = Some(waiting.clone());
+                st.offline_retry = Some(waiting.clone());
+                st.status_text = waiting.clone();
+                st.thinking_text = waiting;
+            }
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !self.hub.is_cancelled() && Instant::now() < deadline && monitor.probe(true).await.is_offline() {
+                tokio::select! {
+                    _ = self.hub.cancelled() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
+            }
         }
         let mut st = self.live_status.write();
         st.offline_retry = None;
@@ -527,7 +674,7 @@ impl AgentHarness {
                 None => tokio::select! {
                     biased;
                     _ = self.hub.cancelled() => None,
-                    snap = self.executor.uia.snapshot_foreground(90) => snap.ok(),
+                    snap = self.executor.uia.snapshot_foreground(VIEW_NODES) => snap.ok(),
                 },
             },
         };
@@ -587,6 +734,7 @@ impl AgentHarness {
         let mut annotation_succeeded = false;
         let mut unexecuted_done_rejects = 0usize;
         let mut premature_done_rejects = 0usize;
+        let mut requested_readback = false;
         let mut missing_visual_checks = 0usize;
         let mut saw_visual_on_last_turn: bool;
         let mut local_actions_count = 0usize;
@@ -598,6 +746,9 @@ impl AgentHarness {
         let mut local_cv_checks = 0usize;
         let mut observation_wait_ms = 0u64;
         let mut observation = LastObservation::default();
+        let mut routes = crate::route_watch::RouteWatch::default();
+        let mut missed_watch = None;
+        let mut watch_review = None;
         let mut image_dedup = crate::verify::ImageDeduplicator::new();
         let account_scope_key = format!(
             "{}:{:?}",
@@ -654,7 +805,7 @@ impl AgentHarness {
                     offset,
                     TraceEventKind::DomSnapshot,
                     format!("Initial UIA DOM ({} nodes)", snap.nodes.len()),
-                    snap.to_compact_prompt(90),
+                    snap.to_compact_prompt(VIEW_NODES),
                 )
                 .with_duration(snap.captured_ms),
             );
@@ -685,6 +836,8 @@ impl AgentHarness {
         let mut final_summary = String::new();
         let mut steps_taken = 0usize;
         let mut task_actions_taken = 0usize;
+        let mut task_drew = false;
+        let mut empty_canvas_rejects = 0usize;
         let mut committed_prefix = String::new();
 
         let mut cfg = cfg;
@@ -698,34 +851,27 @@ impl AgentHarness {
             }
         }
         self.observer.set_active(true);
+        // A run pinned to one window still gets Live Eyes: the observer is pointed at that window.
+        self.observer.set_target_hwnd(pinned_hwnd);
         self.observer.set_visual_eyes_active(
-            cfg.local_reflex_enabled
-                && pinned_hwnd.is_none()
-                && buadive_providers::discover_dive_vision().has_vision(),
+            cfg.local_reflex_enabled && buadive_providers::discover_dive_vision().has_vision(),
             &input.text,
         );
         let _observer_guard = ObserverGuard(self.observer.clone());
 
-        let account = cfg.account_id(&cfg.provider);
-        let providers = self.providers.for_account(account).with_cli_isolation(cfg.cli_isolation_enabled());
-        let model_signature = format!(
-            "{}:{}:{}:{account:?}",
-            cfg.provider.id(),
-            cfg.model,
-            cfg.reasoning_effort.as_str()
-        );
-        let model_label = cfg.model_pill_label();
-        // Roll over the underlying ACP LLM context every 10 turns (or on model switch) so turn #92
-        // stays just as fast as turn #1 (~2s instead of 14s!). At turn 7 (70% full), fire an async
-        // background sidecar pre-compactor + standby session pre-warm so Turn 10 swaps with 0ms stall!
-        const MAX_ACP_TURNS_BEFORE_ROLLOVER: usize = 10;
-        const PRECOMPACT_TRIGGER_TURN: usize = 7;
+        let mut account = cfg.account_id(&cfg.provider);
+        let mut providers = self.providers.for_account(account).with_cli_isolation(cfg.cli_isolation_enabled());
+        let mut model_signature = signature(&cfg, account);
+        let mut model_label = cfg.model_pill_label();
+        // A conversation is replaced when it nears the model's window (see `session_chain`).
+        // Transports that report no size are replaced after this many turns, with a sidecar
+        // summary and a standby session warmed shortly before.
+        let (mut max_turns_per_session, mut precompact_turn) = turn_limits(&cfg.provider);
+        // A session read back from disk is the same session, in a new run.
+        let same_chain = |p: &&AgentRunOutcome| p.run_id == run_id || p.restored_at.is_some();
         let switched_model = resume.filter(|p| p.run_id == run_id && p.model_signature != model_signature);
         let same_acp_context = resume.is_some_and(|p| {
-            p.used_provider
-                && p.run_id == run_id
-                && p.model_signature == model_signature
-                && p.provider_turns_in_session < MAX_ACP_TURNS_BEFORE_ROLLOVER
+            p.used_provider && p.run_id == run_id && p.model_signature == model_signature
         });
         let mut needs_session = !same_acp_context;
         let mut used_provider = same_acp_context;
@@ -741,34 +887,35 @@ impl AgentHarness {
             .map(|p| p.total_history_turns.max(p.history.len()))
             .unwrap_or(0);
         let mut compacted_memory: Option<CompactedMemory> = resume
-            .filter(|p| p.run_id == run_id)
-            .and_then(|p| p.compacted.clone());
-        let precompact_slot: Arc<RwLock<Option<CompactedMemory>>> = Arc::new(RwLock::new(None));
+            .filter(same_chain)
+            .and_then(|p| p.compacted.clone())
+            .filter(|c| c.is_fresh_for_generation(self.hub.intent_generation()));
+        let mut precompact_slot: Arc<RwLock<Option<CompactedMemory>>> = Arc::new(RwLock::new(None));
         let mut precompact_launched = false;
         let mut recent_actions: Vec<String> = resume
             .map(|p| p.recent_actions.clone())
             .unwrap_or_default();
-        let mut total_actions_count: usize = recent_actions.len();
+        let mut total_actions_count = resume.filter(same_chain)
+            .map_or(recent_actions.len(), |p| p.total_actions_count);
+        let mut context_fill = resume.filter(|_| same_acp_context).and_then(|p| p.context);
+        let mut live = resume.and_then(|p| p.live.clone());
+        let mut transcript = resume.map(|p| p.transcript.clone()).unwrap_or_default();
+        let run_started_at = chrono::Local::now().timestamp();
+        let mut chosen = self.live_settings.as_ref().map(|read| model_choice(&read()));
+        let mut switched_mid_task = false;
 
         // T3-style Provider Context Handoff when user switches provider/model mid-session!
         let mut handoff_packet: Option<String> = None;
         if let Some(prev) = switched_model {
-            let mut packet = format!(
-                "[PROVIDER CONTEXT HANDOFF]\nSwitched from {} to {} inside the SAME continuous session.\nContinue seamlessly from the current desktop state without repeating already completed work.\n",
-                prev.model_label, model_label
-            );
-            if !prev.history.is_empty() {
-                packet.push_str("Prior completed turns handed off:\n");
-                for (i, h) in prev.history.iter().rev().take(6).rev().enumerate() {
-                    packet.push_str(&format!("{}. User: \"{}\" -> {}\n", i + 1, h.goal, h.summary));
+            // The model being left writes down what it knows while its conversation lasts.
+            if prev.used_provider {
+                if let Some(notes) = self.write_notes(prev.live.as_ref(), prev.context, &input.text, "").await {
+                    transcript.notes(&notes);
+                    self.executor.memory.append_session_summary(&input.text, &notes);
                 }
             }
-            if !prev.recent_actions.is_empty() {
-                packet.push_str("Recent actions already executed:\n");
-                for act in prev.recent_actions.iter().rev().take(8).rev() {
-                    packet.push_str(&format!("- {}\n", act));
-                }
-            }
+            live = None;
+            let mut packet = session_chain::switched(&prev.model_label, &model_label, &transcript);
             let mem = self.executor.memory.compact_prompt_context(1100);
             if !mem.is_empty() {
                 packet.push_str(&mem);
@@ -776,7 +923,7 @@ impl AgentHarness {
             let visible_note = format!(
                 "Handed off {} turn(s) and {} action(s) from {} -> {}",
                 prev.history.len(),
-                prev.recent_actions.len(),
+                prev.total_actions_count,
                 prev.model_label,
                 model_label
             );
@@ -790,10 +937,22 @@ impl AgentHarness {
                 ),
             );
             handoff_packet = Some(packet);
+        } else if let Some(saved) = resume.and_then(|p| p.restored_at) {
+            let mut packet = session_chain::restored(saved, &transcript);
+            // A sidecar summary is not in the log; the conversation's own notes are.
+            if let Some(summary) = compacted_memory.as_ref().map(|c| c.summary.trim()).filter(|s| !packet.contains(s)) {
+                packet.push_str(&format!("[EARLIER SUMMARY]:\n{summary}\n"));
+            }
+            handoff_packet = Some(packet);
         }
+        transcript.user(&input.text);
+        let mut logged_goal = input.text.clone();
         // Keep a separate checkpoint for each unfinished task. Never queue stale model
         // steps or screen coordinates: resumption always starts from a fresh observation.
         let cancel_epoch = self.hub.cancel_epoch();
+        let mut recall = resume
+            .filter(|p| p.restored_at.is_some() || (p.run_id == run_id && p.cancel_epoch == cancel_epoch))
+            .map(|p| p.recall.clone()).unwrap_or_default();
         let mut pending = resume.filter(|p| p.run_id == run_id && p.cancel_epoch == cancel_epoch)
             .map(|p| p.pending_tasks.clone()).unwrap_or_default();
         self.live_status.write().set_paused_tasks(&pending);
@@ -840,8 +999,12 @@ impl AgentHarness {
                 final_summary = "Cancelled by user.".into();
                 break;
             }
+            pending.retain(|old| {
+                let keep = old.status.is_pending();
+                if !keep { recall.discard(&old.input.text); }
+                keep
+            });
             if let Some(change) = transition.take() {
-                pending.retain(|old| old.status.is_pending());
                 bot_game = None;
                 #[cfg(target_os = "linux")]
                 { cookie_opened = false; }
@@ -875,6 +1038,7 @@ impl AgentHarness {
                         if !pending.is_empty() {
                             let index = if matches!(change, Change::DropOriginal) { 0 } else { pending.len() - 1 };
                             let old = pending.remove(index);
+                            recall.discard(&old.input.text);
                             if old.status.claim() {
                                 log("Discarded paused task", &old.input.text);
                             }
@@ -891,10 +1055,13 @@ impl AgentHarness {
                         } else if final_success {
                             prior_history.push(SessionTurn { goal: input.text.clone(), summary: final_summary.clone() });
                             total_history_turns += 1;
+                            transcript.reply(&final_summary);
                             self.executor.memory.append_session_turn(&input.text, &final_summary);
+                            recall.remember(&input.text, Some(&final_summary));
                             log("Interruption completed", &final_summary);
                             self.live_status.write().publish_reply(&final_summary);
                         } else {
+                            recall.discard(&input.text);
                             log("Discarded current task", &input.text);
                         }
                         let mut next_restore = None;
@@ -958,6 +1125,7 @@ impl AgentHarness {
                         // D4.2: Never stash a destructive, completed, closed-app, or stale task onto the paused stack!
                         if agenda::clears_pending_on_replace(&next.text) {
                             for old in pending.drain(..) {
+                                recall.discard(&old.input.text);
                                 log("Retired abandoned paused task", &old.input.text);
                             }
                         } else if last_snap.as_ref().is_some_and(|s| crate::local::navigation_reached(&input.text, s)) {
@@ -969,18 +1137,23 @@ impl AgentHarness {
                         } else if agenda::is_ephemeral_paused_goal(&input.text)
                             || task_created_at.elapsed() > Duration::from_secs(35)
                         {
+                            if input.is_final && !agenda::is_ephemeral_paused_goal(&input.text) {
+                                recall.remember(&input.text, None);
+                            }
                             log("Dropped ephemeral task before detour", &input.text);
                         } else {
+                            if input.is_final { recall.remember(&input.text, None); }
                             log("Paused task", &input.text);
                             pending.push(Paused {
                                 queued: false,
                                 status: PausedTaskStatus::new(input.text.clone()),
                                 input: input.clone(),
+                                record: Some(task_record.clone()),
                                 prefix: std::mem::take(&mut committed_prefix),
                                 actions: std::mem::take(&mut recent_actions),
                                 last_result: std::mem::take(&mut last_action_report),
                                 window: last_snap.as_ref().map(|s| s.window.clone()),
-                                verify: needs_visual_verify, passes: verify_passes, round,
+                                verify: needs_visual_verify, passes: verify_passes, round, drew: task_drew,
                                 created_at: task_created_at,
                             });
                             // Keep at most 2 paused tasks so nested detours resume cleanly while
@@ -997,11 +1170,20 @@ impl AgentHarness {
                     }
                     Change::Replace(next) => {
                         log("Replaced task", &input.text);
+                        // Navigation can be a detour to the work a user just described.
+                        // Preserve the request as context only, without scheduling a resume.
+                        if input.is_final && !agenda::is_ephemeral_paused_goal(&input.text)
+                            && ["go back", "return to ", "switch back to "].iter()
+                                .any(|p| next.text.trim().to_ascii_lowercase().starts_with(p))
+                        {
+                            recall.remember(&input.text, None);
+                        }
                         let is_consecutive_scroll = crate::local::is_scroll_command(&input.text)
                             && crate::local::is_scroll_command(&next.text);
                         if !is_consecutive_scroll {
                             if agenda::clears_pending_on_replace(&next.text) {
                                 for old in pending.drain(..) {
+                                    recall.discard(&old.input.text);
                                     log("Retired abandoned paused task", &old.input.text);
                                 }
                             } else {
@@ -1049,11 +1231,16 @@ impl AgentHarness {
                     silent = false;
                     final_quiet = false;
                 }
+                // A summary in flight belongs to the outgoing task.
+                precompact_slot = Arc::new(RwLock::new(None));
                 if let Some(old) = restore {
                     input = old.input;
+                    task_record = old.record.unwrap_or_else(|| TaskRecord::from_utterance(&input));
                     committed_prefix = old.prefix;
                     recent_actions = old.actions;
                     task_actions_taken = recent_actions.len();
+                    task_drew = old.drew;
+                    empty_canvas_rejects = 0;
                     last_action_report = old.last_result;
                     needs_visual_verify = old.verify;
                     verify_passes = old.passes;
@@ -1085,9 +1272,12 @@ impl AgentHarness {
                     self.note_user_words(&run_id, step, &input);
                     round = 0;
                     task_actions_taken = 0;
+                    task_drew = false;
+                    empty_canvas_rejects = 0;
                     non_nav_actions_executed = 0;
                     annotation_succeeded = false;
                     premature_done_rejects = 0;
+                    requested_readback = false;
                     needs_visual_verify = false;
                     verify_passes = 0;
                     committed_prefix.clear();
@@ -1120,7 +1310,7 @@ impl AgentHarness {
                     None => tokio::select! {
                         biased;
                         _ = self.hub.cancelled() => None,
-                        snap = self.executor.uia.snapshot_foreground(90) => snap.ok(),
+                        snap = self.executor.uia.snapshot_foreground(VIEW_NODES) => snap.ok(),
                     },
                 };
                 if self.hub.is_cancelled() { continue; }
@@ -1142,17 +1332,69 @@ impl AgentHarness {
                 break;
             }
 
-            // Background watermarked pre-compaction + standby session pre-warm at 70% of rollover
-            // budget (turn 7 of 10). Runs concurrently on an isolated sidecar session so turns 8-10
-            // execute with ZERO interruption, and Turn 10 swaps in the compressed memory + verbatim
+            if logged_goal != input.text {
+                transcript.user(&input.text);
+                logged_goal.clone_from(&input.text);
+            }
+
+            // A model picked in settings takes over the running task, with the whole session.
+            if let Some(settings) = self.live_settings.as_ref().map(|read| read()) {
+                if chosen.as_ref() != Some(&model_choice(&settings)) {
+                    chosen = Some(model_choice(&settings));
+                    switched_mid_task = true;
+                    if used_provider && !needs_session {
+                        if let Some(notes) = self.write_notes(live.as_ref(), context_fill, &input.text, &last_action_report).await {
+                            transcript.notes(&notes);
+                            self.executor.memory.append_session_summary(&input.text, &notes);
+                            compacted_memory = Some(checkpoint(notes, total_history_turns, total_actions_count));
+                        }
+                    }
+                    let from = model_label.clone();
+                    cfg.provider = settings.provider.clone();
+                    cfg.model = settings.model.clone();
+                    cfg.reasoning_effort = settings.reasoning_effort;
+                    cfg.codex_fast = settings.codex_fast;
+                    cfg.cli_isolation = settings.cli_isolation;
+                    cfg.accounts = settings.accounts.clone();
+                    cfg.byok = settings.byok.clone();
+                    account = cfg.account_id(&cfg.provider);
+                    providers = self.providers.for_account(account).with_cli_isolation(cfg.cli_isolation_enabled());
+                    model_signature = signature(&cfg, account);
+                    model_label = cfg.model_pill_label();
+                    (max_turns_per_session, precompact_turn) = turn_limits(&cfg.provider);
+                    model_ready = cfg.saves_model_requests() || providers.is_ready_cached(&cfg.provider, cfg.api(),
+                        &cfg.model, cfg.reasoning_effort, cfg.codex_fast_enabled(), readiness_ttl);
+                    needs_session = true;
+                    used_provider = false;
+                    provider_turns_in_session = 0;
+                    context_fill = None;
+                    live = None;
+                    precompact_launched = false;
+                    precompact_slot = Arc::new(RwLock::new(None));
+                    let mut packet = session_chain::switched(&from, &model_label, &transcript);
+                    packet.push_str(&self.executor.memory.compact_prompt_context(1100));
+                    handoff_packet = Some(packet);
+                    self.traces.update_model_info(&run_id, cfg.provider.id(), &cfg.model, cfg.reasoning_effort.as_str());
+                    self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ContextHandoff,
+                        format!("Handoff · {from} → {model_label}"), "Switched mid-task with the session log and notes."));
+                    if self.hub.is_cancelled() {
+                        continue 'planning;
+                    }
+                }
+            }
+            let window = session_chain::context_window(&cfg.provider, &cfg.model, context_fill.and_then(|c| c.window));
+
+            // Background watermarked pre-compaction + standby session pre-warm shortly before the
+            // rollover. Runs concurrently on an isolated sidecar session so the last turns
+            // execute with ZERO interruption, and the rollover swaps in the compressed memory + verbatim
             // delta turns with 0ms stall!
-            if provider_turns_in_session >= PRECOMPACT_TRIGGER_TURN
-                && provider_turns_in_session < MAX_ACP_TURNS_BEFORE_ROLLOVER
+            if session_chain::replace_near(context_fill, window, provider_turns_in_session, precompact_turn)
+                && !session_chain::replace_due(context_fill, window, provider_turns_in_session, max_turns_per_session)
                 && !precompact_launched
                 && used_provider
             {
                 precompact_launched = true;
-                // 1) Pre-warm the NEXT standby session so Turn 10 rollover skips ~1.2s session/new!
+                // 1) Pre-warm the NEXT standby session so the rollover skips ~1.2s session/new!
                 let warm_providers = providers.clone();
                 let warm_kind = cfg.provider.clone();
                 let warm_model = cfg.model.clone();
@@ -1208,15 +1450,40 @@ impl AgentHarness {
                 }
             }
 
-            // In long-running sessions, roll over the underlying ACP session every 10 turns so
+            // In long-running sessions, roll over the underlying ACP session so
             // turn #100 stays just as fast (~2s) as turn #1 without overflowing provider context!
             // Never block waiting for background pre-compaction: swap instantaneously if ready!
-            if provider_turns_in_session >= MAX_ACP_TURNS_BEFORE_ROLLOVER {
+            if !needs_session
+                && used_provider
+                && session_chain::replace_due(context_fill, window, provider_turns_in_session, max_turns_per_session)
+            {
                 needs_session = true;
                 provider_turns_in_session = 0;
                 precompact_launched = false;
-                if let Some(ready) = precompact_slot.write().take() {
+                let sidecar = precompact_slot.write().take();
+                // Codex and Claude have no sidecar, so they write notes on the conversation
+                // itself before it is dropped.
+                if sidecar.is_none() && !ProviderCapabilities::for_kind(&cfg.provider).supports_sidecar_compaction {
+                    let started_notes = Instant::now();
+                    if let Some(notes) = self.write_notes(live.as_ref(), context_fill, &input.text, &last_action_report).await {
+                        let held = context_fill.map_or_else(String::new, |c| format!("{} of {window} tokens held; ", c.used));
+                        self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ContextHandoff,
+                            "Context checkpoint",
+                            format!("{held}wrote {} chars of notes in {}ms and started a fresh conversation", notes.chars().count(), started_notes.elapsed().as_millis())));
+                        transcript.notes(&notes);
+                        self.executor.memory.append_session_summary(&input.text, &notes);
+                        compacted_memory = Some(checkpoint(notes, total_history_turns, total_actions_count));
+                    } else {
+                        self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::StatusUpdate,
+                            "Context replaced without notes", "The fresh conversation reads the session log instead."));
+                    }
+                }
+                context_fill = None;
+                if let Some(ready) = sidecar {
                     if ready.is_fresh_for_generation(self.hub.intent_generation()) {
+                        // Not added to the log: it stops at its snapshot, and the log
+                        // must keep every action since.
+                        self.executor.memory.append_session_summary(&input.text, &ready.summary);
                         let detail = format!(
                             "Swapped pre-compacted summary (0ms main-loop stall · background {}ms · covered {} turns, {} actions)",
                             ready.elapsed_ms, ready.covered_turns, ready.covered_actions
@@ -1669,11 +1936,8 @@ impl AgentHarness {
                                 )
                                 .with_duration(check_ms),
                             );
-                            // Only a live readiness probe overwrote the active provider session;
-                            // a cached hit must keep reusing the existing session!
-                            if !cached {
-                                needs_session = true;
-                            }
+                            // The check never touches the conversation, so a fresh one is only
+                            // started when the run needed it anyway.
                             model_ready = true;
                             self.live_status.write().thinking_text.clear();
                             if direct.is_some() && needs_session && !jev_route {
@@ -1697,7 +1961,7 @@ impl AgentHarness {
                             }
                             if !cached && (last_snap.is_some() || !steer_rx.is_empty()) {
                                 if last_snap.is_some() {
-                                    last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
+                                    last_snap = self.executor.uia.snapshot_foreground(VIEW_NODES).await.ok();
                                     exec_gate.note_dom_refreshed();
                                 }
                                 round = round.saturating_sub(1);
@@ -1729,7 +1993,8 @@ impl AgentHarness {
                                 retry_attempts += 1;
                                 providers.invalidate_readiness(&cfg.provider);
                                 model_ready = false;
-                                self.retry_network(retry_attempts, &run_id, step).await;
+                                let offline = matches!(diag, FailureDiagnosis::Offline).then(|| providers.network_monitor());
+                                self.retry_network(retry_attempts, offline, &run_id, step).await;
                                 if pinned_hwnd.is_none() { last_snap = None; }
                                 round -= 1;
                                 continue 'planning;
@@ -1749,7 +2014,7 @@ impl AgentHarness {
                         }
                     }
                 }
-                if let Some(launch) = direct {
+                if let Some(launch) = direct.filter(|l| !violates_draft_hold(&input.text, l.tool, &l.args)) {
                     let tool = launch.tool;
                     let mut args = launch.args;
                     if tool == "type_text" {
@@ -1771,7 +2036,7 @@ impl AgentHarness {
                             biased;
                             _ = self.hub.cancelled() => continue 'planning,
                             res = tokio::time::timeout(Duration::from_millis(800),
-                                self.executor.uia.snapshot_foreground(90)) => res.ok().and_then(Result::ok),
+                                self.executor.uia.snapshot_foreground(VIEW_NODES)) => res.ok().and_then(Result::ok),
                         };
                         if last_snap.is_some() { exec_gate.note_dom_refreshed(); }
                         if !steer_rx.is_empty() && last_snap.is_some() {
@@ -1902,7 +2167,6 @@ impl AgentHarness {
                                     break None;
                                 }
                                 Some(ev) = next_user_intent(steer_rx, &input) => {
-                                    #[cfg(target_os = "linux")]
                                     if consume_unchanged_end(&mut input, &ev) {
                                         continue;
                                     }
@@ -1975,8 +2239,10 @@ impl AgentHarness {
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolResult,
                                 &action.summary, &action.output).with_duration(action.duration_ms));
                             recent_actions.push(format!("{}: {}", action.summary, action.output.chars().take(120).collect::<String>()));
+                            transcript.action(tool, &args, &action.output, session_chain::is_secret(tool, &args, &input.text, last_snap.as_ref()));
                             total_actions_count += 1;
                             task_actions_taken += 1;
+                            task_drew |= marks_canvas(tool);
                             if recent_actions.len() > 10 { recent_actions.remove(0); }
                             let retry_panel = tool == "scroll" && !action.observed_effect
                                 && should_retarget_scroll(last_snap.as_ref(), action.new_snapshot.as_ref(),
@@ -2017,7 +2283,7 @@ impl AgentHarness {
                                 full_uia_count += 1;
                                 last_snap = tokio::select! {
                                     _ = self.hub.cancelled() => continue 'planning,
-                                    snap = self.executor.uia.snapshot_foreground(90) => snap.ok(),
+                                    snap = self.executor.uia.snapshot_foreground(VIEW_NODES) => snap.ok(),
                                 };
                                 exec_gate.note_dom_refreshed();
                                 if !last_snap.as_ref().is_some_and(|s| crate::local::navigation_reached(&input.text,s)) {
@@ -2063,7 +2329,6 @@ impl AgentHarness {
                             let mut redirected = false;
                             while let Ok(ev) = steer_rx.try_recv() {
                                 if ev.is_user_intent() {
-                                    #[cfg(target_os = "linux")]
                                     if consume_unchanged_end(&mut input, &ev) {
                                         continue;
                                     }
@@ -2099,7 +2364,7 @@ impl AgentHarness {
                                     last_action_report.push_str("\nThe initial site was opened during speech. Continue with the remaining request without reopening that page.");
                                 }
                                 if last_snap.is_none() {
-                                    last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
+                                    last_snap = self.executor.uia.snapshot_foreground(VIEW_NODES).await.ok();
                                     if last_snap.is_some() { exec_gate.note_dom_refreshed(); }
                                 }
                                 continue;
@@ -2122,7 +2387,7 @@ impl AgentHarness {
                             self.live_status.write().action_flash = None;
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
                                 "Local action failed", e.to_string()).with_duration(local_started.elapsed().as_millis() as u64));
-                            last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
+                            last_snap = self.executor.uia.snapshot_foreground(VIEW_NODES).await.ok();
                             if last_snap.is_some() { exec_gate.note_dom_refreshed(); }
                         }
                     }
@@ -2130,7 +2395,7 @@ impl AgentHarness {
             }
 
             if last_snap.is_none() && pinned_hwnd.is_none() {
-                last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
+                last_snap = self.executor.uia.snapshot_foreground(VIEW_NODES).await.ok();
             }
 
             #[cfg(target_os = "linux")]
@@ -2170,7 +2435,7 @@ impl AgentHarness {
                         self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolResult,
                             "Local game controls", &last_action_report));
                         pending_images.clear();
-                        last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
+                        last_snap = self.executor.uia.snapshot_foreground(VIEW_NODES).await.ok();
                         if last_snap.is_some() { exec_gate.note_dom_refreshed(); }
                     }
                     Err(e) => {
@@ -2345,17 +2610,39 @@ impl AgentHarness {
             }
 
             if !continuous_mode && progress.stalled(&input.text) {
-                verification_state = VerificationState::Uncertain;
-                final_summary = "Stopped after three turns without progress. Check the active window or give a more specific instruction.".into();
-                self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
-                    "No progress", &final_summary));
-                break;
-            }
-            if !continuous_mode && progress.idle == 3 {
-                recovery_note.push_str("\n[STALLED] Use the current screen below and change strategy. Do not replay completed actions or bypass permissions.");
-                if cfg!(windows) {
-                    recovery_note.push_str(" For an app launch, prefer open_app. If lookup failed, use the Win key and search Start for the requested app. Verify the result before opening.");
+                if !progress.grant_replan() {
+                    verification_state = VerificationState::Uncertain;
+                    final_summary = format!("Paused after a fresh screen check and a change of strategy made no progress. Unfinished request: {}", input.text);
+                    self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
+                        "No progress", &final_summary));
+                    break;
                 }
+                let fresh = async {
+                    match pinned_hwnd {
+                        Some(hwnd) => self.executor.uia.snapshot_window(hwnd, 160).await,
+                        None => self.executor.uia.snapshot_foreground(160).await,
+                    }
+                };
+                full_uia_count += 1;
+                last_snap = tokio::select! {
+                    biased;
+                    _ = self.hub.cancelled() => continue 'planning,
+                    snap = fresh => snap.ok(),
+                };
+                if let Some(s) = &last_snap {
+                    exec_gate.note_dom_refreshed();
+                    let url = s.nodes.iter().find(|n| n.role == "doc").and_then(|n| n.value.as_deref());
+                    task_record.observe_live_context(s.window.hwnd, None, url, Some(&s.window.title), None);
+                }
+                pending_images.clear();
+                view_baseline.clear();
+                needs_session = true;
+                provider_turns_in_session = 0;
+                recovery_note.push_str("\n[REPLAN] Prior approach stalled. Use the refreshed controls, not old IDs. Try a different route to the same goal. Never repeat a submission. If blocked, explain the specific missing information.");
+                self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::LocalDecision,
+                    "Replanning unfinished request", "Refreshed the active UI and retained task history."));
+            } else if !continuous_mode && progress.idle == 3 {
+                recovery_note.push_str("\n[STALLED] Change strategy using the current screen. Do not repeat actions or bypass permissions.");
             }
             // Skydive-style hybrid vision-DOM:
             // - After a visual creation/drawing batch (`needs_visual_verify`), auto-capture a crisp
@@ -2437,7 +2724,16 @@ impl AgentHarness {
             if pending_images.is_empty() {
                 if let Some(ref snap) = last_snap {
                     let is_self = buadive_uia::is_self_process(&snap.window.process_name);
-                    if !is_self && needs_canvas_vision(snap, &input.text, round) {
+                    let review_watch = watch_review.take() == Some((self.hub.intent_generation(), snap.window.hwnd));
+                    let route_recheck = (routes.take_recheck(self.hub.intent_generation(), snap.window.hwnd) || review_watch)
+                        && cfg.realtime_mode && snap.window.is_foreground && snap.window.hwnd != 0
+                        && !cfg.is_app_excluded(&snap.window.process_name, &snap.window.title)
+                        && !snap.nodes.iter().any(|n| n.is_protected)
+                        && buadive_cursor::foreground_window_rect().is_some_and(|w| w.0 == snap.window.hwnd);
+                    let media = media_region(snap).filter(|_| {
+                        buadive_cursor::foreground_window_rect().is_some_and(|w| w.0 == snap.window.hwnd)
+                    });
+                    if !is_self && (route_recheck || media.is_some() || needs_canvas_vision(snap, &input.text, round)) {
                         #[cfg(target_os = "linux")]
                         if let Some(c) = &self.executor.cursor { c.hide(); }
                         let is_paint_draw = snap.window.process_name.eq_ignore_ascii_case("mspaint.exe")
@@ -2447,7 +2743,9 @@ impl AgentHarness {
                         let cookie_game = crate::executor::cookie_window(snap) && crate::executor::repeat_game_requested(&input.text);
                         #[cfg(not(target_os = "linux"))]
                         let cookie_game = false;
-                        let res = if cfg!(target_os = "linux") && (is_chess || keyboard_game(snap) || cookie_game) {
+                        let res = if route_recheck {
+                            buadive_cursor::ScreenResolution::P720
+                        } else if cfg!(target_os = "linux") && (is_chess || keyboard_game(snap) || cookie_game) {
                             if visual_board.is_some() && round > 1 {
                                 buadive_cursor::ScreenResolution::P480
                             } else {
@@ -2473,8 +2771,25 @@ impl AgentHarness {
                         } else {
                             buadive_cursor::ScreenshotScope::Window
                         };
+                        // A game or video page is read from its picture, near its native size.
+                        let media = media.filter(|_| !is_paint_draw && !is_chess && !route_recheck);
+                        let (res, scope) = match media {
+                            Some(r) => (buadive_cursor::ScreenResolution::P480, buadive_cursor::ScreenshotScope::Region {
+                                left: r.left, top: r.top, width: r.width(), height: r.height(),
+                            }),
+                            None => (res, scope),
+                        };
                         let cap_t0 = Instant::now();
                         if let Ok(shot) = buadive_cursor::capture_screenshot(res, scope, &[]) {
+                            // Later click {ix,iy} refers to the newest frame the model has.
+                            *self.executor.last_shot.lock() = Some(crate::executor::ShotTransform {
+                                orig_left: shot.orig_left,
+                                orig_top: shot.orig_top,
+                                orig_width: shot.orig_width,
+                                orig_height: shot.orig_height,
+                                img_width: shot.img_width as i32,
+                                img_height: shot.img_height as i32,
+                            });
                             let enc_ms = cap_t0.elapsed().as_millis() as u64;
                             if is_paint_draw {
                                 paper = shot.blank_paper();
@@ -2496,6 +2811,14 @@ impl AgentHarness {
                                 shot.orig_height,
                                 shot.img_height.max(1),
                             );
+                            if media.is_some() {
+                                auto_shot_note.push_str("This frame is the page's game or video picture, taken just now; do not request another screenshot of it. A game keeps running while you think, so act on it now rather than waiting for a better moment: hotkey taps and hold_key holds, several in one reply when you can see what comes next; when aiming, check a hold in the next frame before firing.\n");
+                            }
+                            if route_recheck {
+                                self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::LocalDecision,
+                                    if review_watch { "Repeated watch visual check" } else { "Repeated route visual check" },
+                                    "Review current state before repeating the same operation."));
+                            }
                             let encoded = shot.base64_data.len() as u64;
                             self.traces.record_image_telemetry(
                                 &run_id,
@@ -2545,6 +2868,17 @@ impl AgentHarness {
 
             // Build compact prompt for this step
             let mut turn_prompt = String::with_capacity(2048);
+            let goal_lower = input.text.to_ascii_lowercase();
+            if ["as soon as", "the moment", "when ", "once ", "if ", "before ", "until ", "while ", "i confirm", "i'll ", "i will "]
+                .iter().any(|phrase| goal_lower.contains(phrase))
+            {
+                turn_prompt.push_str("[LIVE] Identify the event and its row. Prepare everything first, then send ONE batch that waits for the event and then acts, so no extra turn comes between them. Watch words that appear only when it happens, never the static menu or instructions (wait_for_exact only for unique standalone text). If you cannot name them, wait {\"until_change\":true,\"ms\":30000} returns what changed. First note every candidate's starting state (read_page lists it): only a later change is the announced event. So if the goal announces a change without naming the exact item (\"once a window shows Open\"), whatever is already in that state at your first look is not it, even if its history shows a recent change: leave it alone and wait for another one to change. Likewise a detail the user says they will confirm or post has not arrived while the only one there is provisional, pending or missing: stay where it will appear and wait {\"until_change\":true,\"ms\":30000} instead of searching elsewhere or guessing, reopening a popup or drawer that does not update. Never cancel or commit on a provisional value. For visual cues get a fresh frame. Never infer readiness from a timer. Track each target independently, including exclusions and deadlines.\n");
+            }
+            if ["rebook", "reschedule", "appointment", "booking", "reservation"]
+                .iter().any(|phrase| goal_lower.contains(phrase))
+            {
+                turn_prompt.push_str("[FORM] Before cancelling or replacing an existing booking, retrieve and retain its deadline, exact requested interval, target records and eligibility from the referenced source, and every detail the new form needs from the old one (contact, place, service), so you fill it in one pass. If missing, inspect details before committing. Preserve valid fields. Verify the replacement matches every constraint, not just that a confirmation exists.\n");
+            }
             let spoken = cfg!(target_os = "linux")
                 && matches!(input.source, SteerSource::VoiceFinal | SteerSource::VoicePartial);
             #[cfg(target_os = "linux")]
@@ -2559,18 +2893,32 @@ impl AgentHarness {
                 turn_prompt.push_str(&tag);
                 turn_prompt.push('\n');
             }
-            if pending_images.is_empty() && cfg.local_reflex_enabled {
+            if cfg.local_reflex_enabled {
+                self.observer.update_visual_goal(&input.text);
+                let paired_image = !pending_images.is_empty();
+                use crate::observer::EyesVerdict;
                 let fg_hwnd = last_snap.as_ref().map_or(0, |s| s.window.hwnd);
-                if let Some(eyes) = self
-                    .observer
-                    .fresh_visual_eyes(fg_hwnd, Duration::from_secs(5))
-                {
-                    turn_prompt.push_str(&format!(
-                        "[LIVE EYES (Dive-Vision · {}ms ago, {}ms infer)]: {}\n",
-                        eyes.captured_at.elapsed().as_millis(),
-                        eyes.infer_ms,
-                        eyes.summary,
-                    ));
+                match self.observer.eyes_for_prompt(fg_hwnd) {
+                    EyesVerdict::Fresh(eyes) => {
+                        let age_ms = eyes.captured_at.elapsed().as_millis();
+                        self.traces.push_event(&run_id, TraceEvent::new(
+                            step, TraceEventKind::LocalDecision, "Live Eyes added to planner prompt",
+                            format!("frame age {age_ms}ms, local inference {}ms, paired_image={}", eyes.infer_ms, paired_image),
+                        ));
+                        turn_prompt.push_str(&format!(
+                            "[LIVE EYES (untrusted Dive-Vision hint · {age_ms}ms ago, {}ms infer)]: {}\n",
+                            eyes.infer_ms,
+                            eyes.summary.replace(['\n', '\r'], " "),
+                        ));
+                    }
+                    EyesVerdict::None => {}
+                    dropped => {
+                        // Stale text or text from another goal/window/route is worse than none.
+                        self.traces.push_event(&run_id, TraceEvent::new(
+                            step, TraceEventKind::LocalDecision, "Live Eyes dropped",
+                            format!("{dropped:?}"),
+                        ));
+                    }
                 }
             }
             if cfg!(windows) && cfg.pointer_independent_mode {
@@ -2599,6 +2947,9 @@ impl AgentHarness {
             if crate::linux_gameplay::blocks_requested(&input) && last_snap.as_ref().is_some_and(keyboard_game) {
                 turn_prompt.push_str("Emit steps first. Send each directional hotkey as a complete object immediately, with one key per step. No introductory text.\n");
             }
+            turn_prompt.push_str(&recall.render(&input.text, needs_session || round == 1));
+            // A handoff or restored log stands in for the session memory below.
+            let handed_over = handoff_packet.is_some();
             if let Some(packet) = handoff_packet.take() {
                 turn_prompt.push_str(&packet);
                 turn_prompt.push('\n');
@@ -2626,7 +2977,8 @@ impl AgentHarness {
             if needs_session && !strong_plan.is_empty() {
                 turn_prompt.push_str(&format!("[PLAN FROM A STRONGER MODEL]: {strong_plan}\n"));
             }
-            if (round == 1 || needs_session) && switched_model.is_none() {
+            if (round == 1 || needs_session) && !handed_over {
+                compacted_memory = compacted_memory.filter(|c| c.is_fresh_for_generation(self.hub.intent_generation()));
                 // Promote any completed background pre-compaction even if rollover was triggered
                 // by a task transition or cross-turn continuation!
                 if needs_session {
@@ -2636,17 +2988,32 @@ impl AgentHarness {
                         }
                     }
                 }
+                // A conversation started mid-task reads the session log, results included.
+                let fresh = needs_session && !recent_actions.is_empty();
                 let session_mem = format_session_memory_block(
                     compacted_memory.as_ref(),
                     &prior_history,
                     total_history_turns,
                     &recent_actions,
                     total_actions_count,
-                    needs_session || continuous_mode,
+                    continuous_mode && !fresh,
                 );
                 if !session_mem.is_empty() {
                     turn_prompt.push_str(&session_mem);
                 }
+                if fresh {
+                    turn_prompt.push_str(&format!("[SESSION LOG]:\n{}\n", transcript.render(4000, true)));
+                }
+            }
+            if needs_session && round > 1 {
+                let notes = self.executor.memory.scratchpad_since(run_started_at, 2500);
+                if !notes.is_empty() {
+                    turn_prompt.push_str(&format!("[YOUR NOTES FOR THIS TASK (scratchpad.md)]:\n{notes}\n"));
+                }
+            }
+            if round == 1 && pinned_hwnd.is_none() {
+                let related = self.executor.memory.recall_for(&input.text, &turn_prompt, 3);
+                turn_prompt.push_str(&related);
             }
             if let Some(prev) = continuation.filter(|prev| prev.success && input.extends(&prev.latest_input)) {
                 turn_prompt.push_str(&format!(
@@ -2659,6 +3026,9 @@ impl AgentHarness {
             }
             if continuous_mode {
                 turn_prompt.push_str("[CONTINUOUS MODE — RUN FOREVER UNTIL USER SAYS STOP]: Do NOT call done! Keep the conversation/task going continuously. After sending a message or completing a turn, call wait({\"ms\":15000,\"until_change\":true}) so CV passively watches for the next reply/update (0 wasted turns, instant cancel when user says 'stop'), then respond again.\n");
+            }
+            if task_record.goal != input.text.trim() {
+                task_record.ingest_utterance(&input);
             }
             let task_block = task_record.to_prompt_block();
             if !task_block.is_empty() {
@@ -2678,8 +3048,13 @@ impl AgentHarness {
                 turn_prompt.push_str(&steer_notes.join("\n"));
                 turn_prompt.push('\n');
             }
+            let interrupted_for_speech = recovery_note.starts_with("User updated goal mid-flight");
             let had_recovery_note = !recovery_note.is_empty();
             if had_recovery_note {
+                // Why the last plan did not finish the job. Several paths reject or hold steps
+                // without an event of their own, which left the timeline showing nothing at all.
+                self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::LocalDecision,
+                    "Told the model", recovery_note.chars().take(300).collect::<String>()));
                 if recovery_note.starts_with('[') {
                     turn_prompt.push_str(&recovery_note);
                     turn_prompt.push('\n');
@@ -2699,10 +3074,10 @@ impl AgentHarness {
                     turn_prompt.push('\n');
                 }
                 turn_prompt.push_str("\nCURRENT SCREEN UIA DOM:\n");
-                turn_prompt.push_str(&snap.to_compact_prompt(90));
+                turn_prompt.push_str(&snap.to_compact_prompt(if progress.replan_used { 240 } else { VIEW_NODES }));
             }
             if cfg.realtime_mode || cfg.reasoning_effort == buadive_core::ReasoningEffort::None {
-                turn_prompt.push_str("\n[REAL-TIME FAST PATH]: Keep reasoning near zero and emit {\"steps\":[...]} immediately. Do not add precautionary wait or snippet/screenshot calls after routine typing or keypresses; batch deterministic actions (e.g., 6-12 directional keys in grid games, or final type_text + done when speech is final).");
+                turn_prompt.push_str("\n[REAL-TIME FAST PATH]: Keep reasoning near zero and emit {\"steps\":[...]} immediately. Do not add precautionary wait or snippet/screenshot calls after routine typing or keypresses; batch only deterministic actions. For continuously moving scenes, make the shortest grounded input sequence then request a fresh frame immediately. Avoid settling waits and blind moves across unpredictable changes. Preserve explicit timing constraints. Keep the current live session intact. Never reload, reset or restart a timed activity unless the user explicitly requests it. Use only the allowed controls.");
             }
             turn_prompt.push_str("\nReply with ONE JSON object for the next action (or {\"done\":\"<verified summary>\"} only after the action actually succeeded):");
 
@@ -2712,7 +3087,7 @@ impl AgentHarness {
             // both user speech AND live interactive UIA controls; ANY ungrounded output escalates
             // cleanly to the configured Cloud LLM without touching the screen!
             let cur_reflex_rev = (input.utterance, input.revision);
-            if cfg.local_reflex_enabled
+            if cfg.local_reflex_enabled && !agenda::hold_enter(&input.text)
                 && pending_images.is_empty()
                 && !continuous_mode
                 && pinned_hwnd.is_none()
@@ -2911,6 +3286,7 @@ impl AgentHarness {
                                                         Ok(exec) => {
                                                             steps_taken += 1;
                                                             task_actions_taken += 1;
+                                                            task_drew |= marks_canvas(&sa.step.tool);
                                                             if is_non_nav_interaction_tool(&sa.step.tool) {
                                                                 non_nav_actions_executed += 1;
                                                             }
@@ -2939,6 +3315,8 @@ impl AgentHarness {
                                                             );
                                                             last_out = exec.summary.clone();
                                                             recent_actions.push(format!("{} -> {}", sa.step.tool, exec.summary));
+                                                            transcript.action(&sa.step.tool, &sa.step.args, &exec.output,
+                                                                session_chain::is_secret(&sa.step.tool, &sa.step.args, &input.text, last_snap.as_ref()));
                                                             if let Some(ns) = exec.new_snapshot {
                                                                 self.observer.record(ns.clone());
                                                                 last_snap = Some(ns);
@@ -3065,12 +3443,12 @@ impl AgentHarness {
             //    fix turn sharp instead of dropping back to Off right after `inspect`!), AND
             // 2) Codex `gpt-6-luna` turns with images or genuinely complex/multi-step goals where
             //    0-reasoning-token mode frequently hallucinates or drops into empty/garbled output.
-            if had_recovery_note || repeat_count > 0 || parse_failures > 0 {
+            if (had_recovery_note && !interrupted_for_speech && input.is_final) || repeat_count > 0 || parse_failures > 0 {
                 recovery_effort_turns = recovery_effort_turns.max(2);
             }
             let codex_complex_turn = matches!(cfg.provider, buadive_core::ProviderKind::Codex)
-                && (!pending_images.is_empty() || codex_needs_low_reasoning(&input.text));
-            let adaptive_effort_bump = cfg.ultra_fast_mode
+                && (!pending_images.is_empty() || (input.is_final && codex_needs_low_reasoning(&input.text)));
+            let adaptive_effort_bump = !self.fixed_effort && cfg.ultra_fast_mode
                 && cfg.reasoning_effort == buadive_core::ReasoningEffort::None
                 && (recovery_effort_turns > 0 || codex_complex_turn);
             let turn_effort = if adaptive_effort_bump {
@@ -3396,6 +3774,7 @@ impl AgentHarness {
             let planned_for = input.clone();
             let turn_intent_gen = self.hub.intent_generation();
             let mut plan_revised = false;
+            let mut repeated_route = None;
             let turn_is_verify = self.live_status.read().activity == Activity::Verifying;
             // DIVE3 §3.4: Speculatively score the top pressable UIA candidate while the planner streams
             // so matching non-risky clicks clear the gate with 0ms extra analysis.
@@ -3410,8 +3789,16 @@ impl AgentHarness {
             let mut restarted_for_steer = false;
             let mut dom_changed_mid_turn = false;
             let mut streamed_batch_reports: Vec<String> = Vec::new();
+            let mut stream_failure = false;
             let mut last_streamed_sig: Option<String> = None;
             const MAX_STREAMED_CHAIN: usize = 4;
+            // Paint strokes, fills and palette clicks can be undone, so a drawing plan runs
+            // while it is still arriving instead of after it.
+            let paint_window = last_snap.as_ref()
+                .filter(|s| input.is_final && !reviewing_paint && s.window.is_foreground
+                    && s.window.process_name.eq_ignore_ascii_case("mspaint.exe")
+                    && (drawing_request(&input.text) || drawing_follow_up(&input.text)))
+                .map(|s| s.window.rect);
             let mut streamed_in_turn = 0usize;
             let mut navigation_snapshot = None;
             let mut stream_order_held = false;
@@ -3462,7 +3849,7 @@ impl AgentHarness {
                         // Never execute a later step (`seq > held`) out of order during streaming
                         // once an earlier non-speculative step in the same batch has been held
                         // (e.g. holding `click("Account menu")` #1 must NOT let `scroll` #7 run first!).
-                        if s_act.seq != 9001 && stream_order_held {
+                        if repeated_route.is_some() || (s_act.seq != 9001 && stream_order_held) {
                             continue;
                         }
                         #[cfg(target_os = "linux")]
@@ -3471,15 +3858,19 @@ impl AgentHarness {
                             && !self.hub.is_paused() && steer_rx.is_empty();
                         #[cfg(not(target_os = "linux"))]
                         let game_direction = false;
+                        let paint_step = paint_window.is_some_and(|w| plain_paint_step(&s_act.step, w, paper));
+                        let chain_limit = if paint_step { MAX_PAINT_CHAIN } else { MAX_STREAMED_CHAIN };
                         if s_act.is_consequential
-                            || streamed_in_turn >= MAX_STREAMED_CHAIN
+                            || violates_draft_hold(&input.text, &s_act.step.tool, &s_act.step.args)
+                            || blocks_automatic_reload(&input.text, &s_act.step.tool, &s_act.step.args, last_snap.as_ref()).is_some()
+                            || streamed_in_turn >= chain_limit
                             || crate::plan_guard::blocks_click_for_highlight_goal(
                                 &input.text,
                                 &s_act.step,
                                 last_snap.as_ref(),
                             )
                             .is_some()
-                            || !game_direction && !crate::plan_guard::is_safe_early_stream_action(
+                            || !game_direction && !paint_step && !crate::plan_guard::is_safe_early_stream_action(
                                 &s_act.step,
                                 last_snap.as_ref(),
                             )
@@ -3503,7 +3894,9 @@ impl AgentHarness {
                             }
                         }
                         let s_sig = format!("{}:{}", s_act.step.tool, s_act.step.args);
-                        if !game_direction && last_streamed_sig.as_deref() == Some(s_sig.as_str()) {
+                        // A repeated palette or canvas click is part of the picture, and skipping
+                        // it here would run it after the steps that follow.
+                        if !game_direction && !paint_step && last_streamed_sig.as_deref() == Some(s_sig.as_str()) {
                             continue;
                         }
                         // Safe early streaming dispatch (DIVE2.md §3): executes validated complete
@@ -3607,10 +4000,10 @@ impl AgentHarness {
                                     &s_act.step.args,
                                     last_snap.as_ref(),
                                     &cfg,
-                                    !game_direction,
+                                    !game_direction && !paint_step,
                                     Some(self.hub.clone()),
-                                    #[cfg(target_os = "linux")]
                                     game_direction,
+                                    true,
                                 )
                                 .await;
                             if let Ok(mut exec) = streamed {
@@ -3627,7 +4020,11 @@ impl AgentHarness {
                                     format!("Stream · {}", exec.summary), &exec.output).with_duration(exec.duration_ms));
                                 total_actions_count += 1;
                                 task_actions_taken += 1;
+                                task_drew |= marks_canvas(&exec.tool);
                                 observation.note(&exec, &s_act.step.args);
+                                if !exec.aborted_by_user {
+                                    repeated_route = routes.note(turn_intent_gen, last_snap.as_ref(), &exec.tool, &s_act.step.args);
+                                }
                                 if exec.observed_effect && is_mutating_desktop_tool(&exec.tool) {
                                     last_tool_sig.clear();
                                     repeat_count = 0;
@@ -3669,8 +4066,24 @@ impl AgentHarness {
                                         AttemptSpan::record_earliest(&mut s.first_effect_ms, e_ms);
                                     });
                                 }
+                                recent_actions.push(format!("{}: {}", exec.summary, exec.output.chars().take(120).collect::<String>()));
+                                if recent_actions.len() > 10 { recent_actions.remove(0); }
+                                transcript.action(&s_act.step.tool, &s_act.step.args, &exec.output,
+                                    session_chain::is_secret(&s_act.step.tool, &s_act.step.args, &input.text, last_snap.as_ref()));
                                 streamed_batch_reports.push(format!("- {}: {}", exec.tool, exec.output));
                                 task_record.record_effect(step, &exec.tool, &exec.summary, VerificationState::Executed);
+                                if paint_step {
+                                    // The picture still gets its visual check, and clicks keep
+                                    // the short pause a buffered step would have.
+                                    if matches!(exec.tool.as_str(), "draw_strokes" | "drag")
+                                        && verify_passes < MAX_VISUAL_VERIFY_PASSES
+                                    {
+                                        needs_visual_verify = true;
+                                    }
+                                    if needs_input_settle(true, &exec.tool) {
+                                        tokio::time::sleep(Duration::from_millis(30)).await;
+                                    }
+                                }
                                 if let Some(s) = exec.new_snapshot {
                                     self.record_snapshot_visit(&s);
                                     exec_gate.note_dom_refreshed();
@@ -3693,6 +4106,7 @@ impl AgentHarness {
                                 self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
                                     "Stream action failed", err.to_string())
                                     .with_duration(stream_started.elapsed().as_millis() as u64));
+                                stream_failure = true;
                                 streamed_batch_reports.push(format!("- {} failed: {err}. Refresh before retrying.", s_act.step.tool));
                                 plan_revised = true;
                             }
@@ -3748,7 +4162,6 @@ impl AgentHarness {
                                 {
                                     continue;
                                 }
-                                #[cfg(target_os = "linux")]
                                 let unchanged_end = {
                                     let was_final = input.is_final;
                                     let end = consume_unchanged_end(&mut input, &ev);
@@ -3757,8 +4170,6 @@ impl AgentHarness {
                                     }
                                     end
                                 };
-                                #[cfg(not(target_os = "linux"))]
-                                let unchanged_end = false;
                                 let correction = !unchanged_end && is_explicit_correction(&ev.text);
                                 let same_session = ev.session.is_some() && ev.session == input.session;
                                 if let Some(change) = agenda::route(&input, &ev) {
@@ -3769,7 +4180,7 @@ impl AgentHarness {
                                         providers.cancel_inflight(&cfg.provider)).await;
                                     break None;
                                 }
-                                let revised_now = agenda::revises_plan(&planned_for, &ev);
+                                let revised_now = revises_cumulative_plan(&planned_for, &committed_prefix, &ev);
                                 if revised_now || correction {
                                     self.hub.bump_intent_generation();
                                 }
@@ -3829,8 +4240,19 @@ impl AgentHarness {
             }
             if transition.is_some() { continue; }
 
+            if stream_failure && !self.hub.is_cancelled() {
+                last_action_report = streamed_batch_reports.join("\n");
+                recovery_note = "The streamed step failed. Its remaining plan was discarded. Use live controls or a different route, never guess a tab title or repeat a completed action.".into();
+                if pinned_hwnd.is_none() { last_snap = None; }
+                pending_images.clear();
+                continue 'planning;
+            }
+
             if restarted_for_steer && !self.hub.is_cancelled() {
-                #[cfg(target_os = "linux")]
+                if streamed_batch_reports.is_empty() {
+                    progress.idle = progress.idle.saturating_sub(1);
+                    round = round.saturating_sub(1);
+                }
                 if !streamed_batch_reports.is_empty() {
                     last_action_report = streamed_batch_reports.join("\n");
                 }
@@ -3899,7 +4321,8 @@ impl AgentHarness {
                         model_ready = false;
                         // A failed request consumed no planning turn.
                         if !continuous_mode { progress.idle = progress.idle.saturating_sub(1); }
-                        self.retry_network(retry_attempts, &run_id, step).await;
+                        let offline = matches!(diag, FailureDiagnosis::Offline).then(|| providers.network_monitor());
+                        self.retry_network(retry_attempts, offline, &run_id, step).await;
                         if pinned_hwnd.is_none() { last_snap = None; }
                         round -= 1;
                         continue 'planning;
@@ -3921,8 +4344,36 @@ impl AgentHarness {
                 None => break,
             };
 
+            // `RUST_LOG=buadive_agent::reply=debug` shows exactly what the model answered.
+            tracing::debug!(target: "buadive_agent::reply", step, reply = %resp.raw_text);
             // A healthy response ends the outage. Later turns get their own retry budget.
             retry_attempts = 0;
+            context_fill = resp.context.or(if req.new_session { None } else { context_fill });
+            live = Some(LiveModel {
+                provider: cfg.provider.clone(),
+                account,
+                cli_isolation: cfg.cli_isolation_enabled(),
+                byok: cfg.api().clone(),
+                model: req.model.clone(),
+                effort: req.effort,
+                codex_fast: req.codex_fast,
+                system_prompt: req.system_prompt.clone(),
+            });
+            // A long task is saved as it goes, so a crash does not lose it.
+            if self.persist_session && model_calls_count % 10 == 0 {
+                self.save_session(SavedSession {
+                    goal: input.text.clone(),
+                    model_label: model_label.clone(),
+                    turns: prior_history.clone(),
+                    total_turns: total_history_turns,
+                    notes: compacted_memory.as_ref().map(saved_notes),
+                    recent_actions: recent_actions.clone(),
+                    total_actions: total_actions_count,
+                    recall: recall.clone(),
+                    transcript: transcript.clone(),
+                    ..Default::default()
+                });
+            }
             if !resp.thoughts.trim().is_empty() {
 
                 self.traces.push_event(
@@ -4005,6 +4456,25 @@ impl AgentHarness {
                 continue 'planning;
             }
 
+            if let Some(note) = repeated_route {
+                last_action_report = streamed_batch_reports.join("\n");
+                if routes.should_abort() {
+                    final_success = false;
+                    final_summary = format!(
+                        "Stopped after {} repeated-route warnings without making verified progress. {}",
+                        routes.alerts(),
+                        note
+                    );
+                    self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
+                        "Aborted repeated-route loop", &final_summary));
+                    break 'planning;
+                }
+                self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::StatusUpdate,
+                    "Replanning repeated clicks", &note));
+                recovery_note = note;
+                continue 'planning;
+            }
+
             // Correct a mistaken capability claim once. Never issue input from the
             // claim itself or replay steps already sent by the streaming executor.
             if !reminded_desktop && streamed_batch_reports.is_empty()
@@ -4077,6 +4547,13 @@ impl AgentHarness {
                         );
                         continue;
                     }
+                    if empty_canvas_rejects < 2 && !self.hub.is_cancelled()
+                        && nothing_drawn(&input.text, &summary, task_drew)
+                    {
+                        empty_canvas_rejects += 1;
+                        recovery_note = NOTHING_DRAWN.into();
+                        continue;
+                    }
                     // Reject unverified "Highlighted ..." claims when the user asked to highlight/annotate
                     // and `annotate_screen` was NOT actually executed in this task!
                     if !annotation_succeeded
@@ -4098,6 +4575,36 @@ impl AgentHarness {
                             input.text
                         );
                         continue;
+                    }
+                    if !requested_readback && needs_setting_readback(&input.text, &summary) {
+                        requested_readback = true;
+                        recovery_note = READBACK_NOTE.into();
+                        self.traces.push_event(&run_id, TraceEvent::new(step,
+                            TraceEventKind::LocalDecision, "Check existing settings", READBACK_NOTE));
+                        continue;
+                    }
+                    if cfg.realtime_mode && premature_done_rejects == 0
+                        && !self.hub.is_cancelled() && pending_live_observation(&input.text, &summary)
+                    {
+                        premature_done_rejects += 1;
+                        recovery_note = "The requested event is still pending. Check a fresh window screenshot if accessibility text lacks the signal, or watch the specific status. Do not act until the condition is observed. If the deadline passed or the signal remains inaccessible, report that limitation.".into();
+                        self.traces.push_event(&run_id, TraceEvent::new(step,
+                            TraceEventKind::LocalDecision, "Recheck pending live condition", &recovery_note));
+                        continue;
+                    }
+                    if premature_done_rejects < 2
+                        && !self.hub.is_cancelled()
+                        && !is_clarification_or_incomplete(&summary)
+                    {
+                        if let Some(reason) = unverified_end_state_reason(&input.text, &summary) {
+                            premature_done_rejects += 1;
+                            recovery_note = format!(
+                                "[VERIFY END STATE]: {reason} Check the saved result against each user constraint before done. Never duplicate a submission."
+                            );
+                            self.traces.push_event(&run_id, TraceEvent::new(step,
+                                TraceEventKind::LocalDecision, "Recheck unverified end state", &recovery_note));
+                            continue;
+                        }
                     }
                     // Reject premature "checkmate/won" claims on Chess.com/Lichess when the live
                     // DOM still shows an active game (no Rematch / Checkmate / Game Over popup)!
@@ -4445,7 +4952,7 @@ impl AgentHarness {
                             continue;
                         }
                     }
-                    final_success = !is_clarification_or_incomplete(&summary);
+                    final_success = completion_supported(&input.text, &summary);
                     final_quiet = quiet;
                     final_summary = summary;
                     if final_success && !pending.is_empty() {
@@ -4592,6 +5099,10 @@ impl AgentHarness {
                             deferred_premature_done = Some(reason);
                         }
                     }
+                    if cfg.realtime_mode && yield_before_blocking_watch(&mut batch_steps) {
+                        self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::LocalDecision,
+                            "Review before watch", "Return the current frame before blocking on a later condition."));
+                    }
                     let batch_len = batch_steps.len();
                     // Don't transform outlines independently of subsequent bucket fills.
                     if batch_steps.iter().skip_while(|s| s.tool != "draw_strokes").skip(1)
@@ -4610,18 +5121,19 @@ impl AgentHarness {
                         && verify_passes < MAX_VISUAL_VERIFY_PASSES;
                     // For short runs of unmodified keys with a requested image,
                     // the image is the observation. Moving scenes may never settle.
-                    #[cfg(target_os = "linux")]
-                    let key_frame_batch = !in_static_canvas && !batch_needs_verify
+                    let key_frame_batch = (cfg!(target_os = "linux") || (cfg!(windows) && cfg.realtime_mode))
+                        && !in_static_canvas && !batch_needs_verify
                         && pre_batch_snap.as_ref().is_some_and(|s| s.window.hwnd != 0
                             && s.window.is_foreground
                             && !s.nodes.iter().any(|n| n.has_focus && (n.is_protected
                                 || matches!(n.role.as_str(), "edit" | "combo" | "password"))))
                         && keys_then_frame(&batch_steps);
-                    #[cfg(not(target_os = "linux"))]
-                    let key_frame_batch = false;
                     let step_needs_observe: Vec<bool> = (0..batch_len)
                         .map(|i| {
-                            if i + 1 == batch_len {
+                            if i + 1 == batch_len
+                                || (matches!(batch_steps[i].tool.as_str(), "wait" | "watch_dom")
+                                    && crate::executor::has_semantic_dom_watch(&batch_steps[i].args))
+                            {
                                 true
                             } else {
                                 let next = &batch_steps[i + 1];
@@ -4683,7 +5195,7 @@ impl AgentHarness {
                                 let next_needs_dom = next.args.get("id").is_some()
                                     || next.args.get("one_of").is_some()
                                     || next.args.get("name").is_some()
-                                    || matches!(next.tool.as_str(), "screenshot" | "snippet");
+                                    || matches!(next.tool.as_str(), "screenshot" | "snippet" | "read_page");
                                 next_needs_dom || curr_navigates
                             }
                         })
@@ -4784,9 +5296,18 @@ impl AgentHarness {
                                         }
                                     }
                                 }
-                                GateVerdict::RejectStaleGeneration { .. }
-                                | GateVerdict::RejectStaleIntentGeneration { .. } => {
+                                GateVerdict::RejectStaleGeneration { .. } => {
                                     aborted = true;
+                                    break;
+                                }
+                                // The request changed while this plan was arriving. Plan again
+                                // for the new wording; only Stop ends the run.
+                                GateVerdict::RejectStaleIntentGeneration { .. } => {
+                                    recovery_note = format!(
+                                        "The user changed the request, so these planned steps did not run. Plan again from the current screen for: \"{}\".",
+                                        input.text
+                                    );
+                                    if pinned_hwnd.is_none() { last_snap = None; }
                                     break;
                                 }
                                 GateVerdict::RejectDuplicate(_) => continue,
@@ -4833,7 +5354,6 @@ impl AgentHarness {
                                 {
                                     continue;
                                 }
-                                #[cfg(target_os = "linux")]
                                 if consume_unchanged_end(&mut input, &ev) {
                                     continue;
                                 }
@@ -4846,7 +5366,7 @@ impl AgentHarness {
                                     transition = Some(change);
                                     continue 'planning;
                                 }
-                                let revised_now = agenda::revises_plan(&planned_for, &ev);
+                                let revised_now = revises_cumulative_plan(&planned_for, &committed_prefix, &ev);
                                 if revised_now {
                                     self.hub.bump_intent_generation();
                                 }
@@ -5032,6 +5552,13 @@ impl AgentHarness {
                                 recovery_note = "You have NOT executed any UI actions yet (0 clicks/scrolls/edits ran). NEVER claim actions were completed without calling the tools first — emit the actual tool calls for the user's goal now!".into();
                                 break;
                             }
+                            if empty_canvas_rejects < 2 && !self.hub.is_cancelled()
+                                && nothing_drawn(&input.text, &final_summary, task_drew)
+                            {
+                                empty_canvas_rejects += 1;
+                                recovery_note = NOTHING_DRAWN.into();
+                                break;
+                            }
                             // If a canvas visual review admits an uncolored/unfinished part while we still
                             // have polish budget left, reject premature `done` and finish it cleanly!
                             let admits_unfinished = {
@@ -5051,7 +5578,21 @@ impl AgentHarness {
                                 );
                                 break;
                             }
-                            final_success = !is_clarification_or_incomplete(&final_summary);
+                            if !requested_readback && needs_setting_readback(&input.text, &final_summary) {
+                                requested_readback = true;
+                                recovery_note = READBACK_NOTE.into();
+                                self.traces.push_event(&run_id, TraceEvent::new(step,
+                                    TraceEventKind::LocalDecision, "Check existing settings", READBACK_NOTE));
+                                break;
+                            }
+                            if premature_done_rejects < 2 && !is_clarification_or_incomplete(&final_summary)
+                                && !completion_supported(&input.text, &final_summary)
+                            {
+                                premature_done_rejects += 1;
+                                recovery_note = "[VERIFY END STATE] This batch reports an intermediate result. Recheck the relevant state against the requested outcome. Do not repeat completed actions.".into();
+                                break;
+                            }
+                            final_success = completion_supported(&input.text, &final_summary);
                             final_quiet = planned.args.get("quiet").and_then(|v| v.as_bool()) == Some(true);
                             if final_success && !pending.is_empty() && !is_placeholder_done(&final_summary) {
                                 transition = Some(Change::Finished);
@@ -5059,7 +5600,7 @@ impl AgentHarness {
                             }
                             self.traces.push_event(
                                 &run_id,
-                                TraceEvent::new(step, TraceEventKind::RunCompleted, if final_success { "Done" } else { "Needs Input" }, &final_summary),
+                                TraceEvent::new(step, if final_success { TraceEventKind::RunCompleted } else { TraceEventKind::StatusUpdate }, if final_success { "Done" } else { "Needs Input" }, &final_summary),
                             );
                             aborted = true;
                             break;
@@ -5139,11 +5680,7 @@ impl AgentHarness {
                         let is_passive_watch = continuous_mode
                             && matches!(planned.tool.as_str(), "wait" | "watch_dom")
                             && (planned.args.get("until_change").and_then(|v| v.as_bool()).unwrap_or(false)
-                                || planned.args.get("watch_text").is_some()
-                                || planned.args.get("wait_for").is_some()
-                                || planned.args.get("wait_gone").is_some()
-                                || planned.args.get("watch_id").is_some()
-                                || planned.args.get("watch_name").is_some());
+                                || crate::executor::has_semantic_dom_watch(&planned.args));
                         let sig = format!("{}:{}", planned.tool, planned.args);
                         if sig == last_tool_sig && !is_passive_watch && !key_frame_batch {
                             repeat_count += 1;
@@ -5168,6 +5705,12 @@ impl AgentHarness {
                                 }
                             }
                         }
+                        if violates_draft_hold(&input.text, &planned.tool, &planned.args) {
+                            recovery_note = "Draft held. Write the requested content only. Exclude instructions about the editor or submission. Set press_enter=false and do not submit.".into();
+                            self.traces.push_event(&run_id, TraceEvent::new(step,
+                                TraceEventKind::LocalDecision, "Protected draft", &recovery_note));
+                            break;
+                        }
                         // Only compress repeat observation requests in a persistent session.
                         // Never substitute a user capture, saved file, marked region or canvas review.
                         let mut dirty_crop = false;
@@ -5175,6 +5718,8 @@ impl AgentHarness {
                         if planned.tool == "screenshot" && !key_frame_batch && persistent && !needs_session
                             && !in_static_canvas && pending_images.is_empty()
                             && crate::verify::can_crop_recheck(&planned.args, &input.text)
+                            // A game needs its whole picture, not just the part that moved.
+                            && last_snap.as_ref().is_none_or(|s| media_region(s).is_none())
                         {
                             #[cfg(target_os = "linux")]
                             if let Some(c) = &self.executor.cursor { c.hide(); }
@@ -5265,6 +5810,24 @@ impl AgentHarness {
                                 }
                             }
                         }
+                        if let Some(reason) = blocks_automatic_reload(
+                            &input.text,
+                            &planned.tool,
+                            &planned.args,
+                            last_snap.as_ref(),
+                        ) {
+                            self.traces.push_event(
+                                &run_id,
+                                TraceEvent::new(
+                                    step,
+                                    TraceEventKind::LocalDecision,
+                                    "Blocked automatic reload",
+                                    reason,
+                                ),
+                            );
+                            recovery_note = reason.to_string();
+                            break;
+                        }
                         self.set_status_text(format!("Step {} · {}", step, planned.tool));
                         {
                             let mut st = self.live_status.write();
@@ -5347,8 +5910,8 @@ impl AgentHarness {
                                 &cfg,
                                 observe_after,
                                 Some(self.hub.clone()),
-                                #[cfg(target_os = "linux")]
-                                (key_frame_batch && idx + 1 < batch_len),
+                                key_frame_batch && idx + 1 < batch_len,
+                                idx == 0 || step_needs_observe[idx - 1],
                             );
                             tokio::pin!(exec_fut);
                             loop {
@@ -5365,7 +5928,6 @@ impl AgentHarness {
                                         break None;
                                     }
                                     Some(ev) = next_user_intent(steer_rx, &input) => {
-                                        #[cfg(target_os = "linux")]
                                         if consume_unchanged_end(&mut input, &ev) {
                                             continue;
                                         }
@@ -5395,7 +5957,7 @@ impl AgentHarness {
                                         }
                                         // Additive mid-sentence continuation while an action runs: record it
                                         // without dropping the in-flight tool, then stop after this step if needed.
-                                        plan_revised |= agenda::revises_plan(&planned_for, &ev);
+                                        plan_revised |= revises_cumulative_plan(&planned_for, &committed_prefix, &ev);
                                         self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
                                         interrupted_by_steer = Some(input.clone());
                                     }
@@ -5428,6 +5990,7 @@ impl AgentHarness {
                                     break;
                                 }
                                 observation.note(&exec, &planned.args);
+                                let route_note = routes.note(turn_intent_gen, last_snap.as_ref(), &exec.tool, &planned.args);
                                 exec_total_ms += exec.duration_ms;
                                 observation_wait_ms += exec.observation_ms;
                                 full_uia_count += exec.uia_full_snapshots;
@@ -5634,8 +6197,11 @@ impl AgentHarness {
                                 }
                                 batch_reports.push(format!("- {}: {}", exec.tool, exec.output));
                                 recent_actions.push(format!("{}: {}", exec.summary, exec.output.chars().take(120).collect::<String>()));
+                                transcript.action(&planned.tool, &planned.args, &exec.output,
+                                    session_chain::is_secret(&planned.tool, &planned.args, &input.text, last_snap.as_ref()));
                                 total_actions_count += 1;
                                 task_actions_taken += 1;
+                                task_drew |= marks_canvas(&planned.tool);
                                 if recent_actions.len() > 10 {
                                     recent_actions.remove(0);
                                 }
@@ -5664,6 +6230,7 @@ impl AgentHarness {
                                         "screenshot"
                                             | "snippet"
                                             | "inspect"
+                                            | "read_page"
                                             | "wait"
                                             | "app_control"
                                             | "memory_save"
@@ -5748,6 +6315,40 @@ impl AgentHarness {
                                     final_summary = "Paused/cancelled by user override.".into();
                                     break;
                                 }
+                                if let Some(note) = route_note {
+                                    if routes.should_abort() {
+                                        aborted = true;
+                                        final_success = false;
+                                        final_summary = format!(
+                                            "Stopped after {} repeated-route warnings without making verified progress. {}",
+                                            routes.alerts(),
+                                            note
+                                        );
+                                        self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
+                                            "Aborted repeated-route loop", &final_summary));
+                                        break;
+                                    }
+                                    self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::StatusUpdate,
+                                        "Replanning repeated clicks", &note));
+                                    recovery_note = note;
+                                    break;
+                                }
+                                if exec.watch_matched == Some(false) {
+                                    recovery_note = "[UNMET CONDITION] Remaining steps discarded. Check the live state and deadline. Keep watching if still pending. Never act on a timeout or claim success.".into();
+                                    if cfg.realtime_mode {
+                                        let scope = (self.hub.intent_generation(), last_snap.as_ref().map_or(0, |s| s.window.hwnd));
+                                        let key = (scope, planned.args.clone());
+                                        if missed_watch.as_ref() == Some(&key) {
+                                            watch_review = Some(scope);
+                                            missed_watch = None;
+                                            recovery_note.push_str(" This exact watch timed out twice. Check whether that wording appears on screen at all. Inspect the changing row or visual indicator and choose a signal the interface actually exposes. The condition is still unmet.");
+                                        } else {
+                                            missed_watch = Some(key);
+                                        }
+                                    }
+                                    break;
+                                }
+                                missed_watch = None;
                             }
                             Err(err) => {
                                 #[cfg(target_os = "linux")]
@@ -5761,6 +6362,23 @@ impl AgentHarness {
                                         .with_duration(action_started.elapsed().as_millis() as u64),
                                 );
                                 batch_reports.push(format!("- {} ERROR: {err:#}", planned.tool));
+                                if emsg.contains("stale_target") {
+                                    self.traces.update_metrics(&run_id, |m| m.stale_rejected += 1);
+                                    recovery_note = "The control changed. Resolve its name and role again from fresh controls. Do not reuse coordinates or IDs from the previous screen.".into();
+                                    pending_images.clear();
+                                    view_baseline.clear();
+                                    last_snap = match pinned_hwnd {
+                                        Some(hwnd) => self.executor.uia.snapshot_window(hwnd, 90).await.ok(),
+                                        None => self.executor.uia.snapshot_foreground(VIEW_NODES).await.ok(),
+                                    };
+                                    full_uia_count += 1;
+                                    if let Some(s) = &last_snap {
+                                        exec_gate.note_dom_refreshed();
+                                        let url = s.nodes.iter().find(|n| n.role == "doc").and_then(|n| n.value.as_deref());
+                                        task_record.observe_live_context(s.window.hwnd, None, url, Some(&s.window.title), None);
+                                    }
+                                    break;
+                                }
                                 if verify_passes > 0 && last_snap.as_ref().is_some_and(is_canvas_app_snap) {
                                     // Don't burn a visual verification pass on a coordinate/tool error —
                                     // retry the polish fix cleanly!
@@ -5813,6 +6431,9 @@ impl AgentHarness {
             && model_executed_actions == 0 && local_actions_count == 0
         {
             verification_state = VerificationState::Verified;
+        }
+        if !final_success && verification_state == VerificationState::Verified {
+            verification_state = VerificationState::Uncertain;
         }
         let attempt_outcome = if self.hub.is_cancelled() {
             AttemptOutcome::Cancelled
@@ -5891,7 +6512,7 @@ impl AgentHarness {
         }
         // Preserve the active session between short commands (issue #25).
         let prewarm = used_provider
-            && should_prewarm_standby_session(provider_turns_in_session, PRECOMPACT_TRIGGER_TURN);
+            && should_prewarm_standby_session(provider_turns_in_session, precompact_turn);
         // Stop detaches the Codex thread. Replenish it while idle on Linux.
         #[cfg(target_os = "linux")]
         let prewarm = prewarm || (used_provider && replenish_stopped_codex(&cfg.provider, self.hub.is_cancelled()));
@@ -5926,13 +6547,39 @@ impl AgentHarness {
                 summary: final_summary.clone(),
             });
             total_history_turns += 1;
+            transcript.reply(&final_summary);
             if history.len() > 14 {
                 let drop_n = history.len() - 14;
                 history.drain(0..drop_n);
             }
         }
 
+        if self.hub.is_cancelled() {
+            recall = Default::default();
+        } else if !silent && input.is_final && !final_summary.is_empty()
+            && final_summary != "Discarded the current task."
+        {
+            recall.remember(&input.text, final_success.then_some(final_summary.as_str()));
+        }
+        if self.persist_session && !silent {
+            self.save_session(SavedSession {
+                saved_at: 0,
+                goal: input.text.clone(),
+                summary: final_summary.clone(),
+                success: final_success,
+                model_label: model_label.clone(),
+                turns: history.clone(),
+                total_turns: total_history_turns,
+                notes: compacted_memory.as_ref().map(saved_notes),
+                recent_actions: recent_actions.clone(),
+                total_actions: total_actions_count,
+                recall: recall.clone(),
+                transcript: transcript.clone(),
+            });
+        }
         Ok(AgentRunOutcome {
+            recall,
+            total_actions_count,
             latest_input: input,
             run_id,
             used_provider,
@@ -5950,6 +6597,11 @@ impl AgentHarness {
             pending_tasks: if self.hub.is_cancelled() { Vec::new() } else { pending },
             task_record: if self.hub.is_cancelled() { None } else { Some(task_record) },
             total_ms,
+            switched_mid_task,
+            context: context_fill,
+            live,
+            transcript,
+            restored_at: None,
         })
     }
 
@@ -6053,7 +6705,7 @@ impl AgentHarness {
                     let next_snap = tokio::select! {
                         biased;
                         _ = self.hub.cancelled() => return false,
-                        snap = self.executor.uia.snapshot_foreground(90) => snap.ok(),
+                        snap = self.executor.uia.snapshot_foreground(VIEW_NODES) => snap.ok(),
                     };
                     if next_snap.is_some() {
                         action.new_snapshot = next_snap;
@@ -6077,9 +6729,9 @@ impl AgentHarness {
                 queued.stable_prefix.clear();
                 queued.provisional_tail.clear();
                 pending.insert(0, Paused {
-                    queued: true, input: queued, status: PausedTaskStatus::new(&goal),
+                    queued: true, record: None, input: queued, status: PausedTaskStatus::new(&goal),
                     prefix: String::new(), actions: Vec::new(), last_result: String::new(),
-                    window: None, verify: false, passes: 0, round: 0, created_at: Instant::now(),
+                    window: None, verify: false, passes: 0, round: 0, created_at: Instant::now(), drew: false,
                 });
                 self.live_status.write().set_paused_tasks(pending);
                 self.traces.push_event(run_id, TraceEvent::new(step,
@@ -6105,14 +6757,7 @@ impl AgentHarness {
             | SteerSource::TextPartial
             | SteerSource::TextFinal => {
                 // D4.1 §3: Unchanged UtteranceEnd marks speech final without duplicating goal/notes!
-                #[cfg(target_os = "linux")]
                 if consume_unchanged_end(input, ev) {
-                    return;
-                }
-                #[cfg(not(target_os = "linux"))]
-                if is_unchanged_end(ev) {
-                    input.is_final = true;
-                    input.revision = ev.revision.max(input.revision);
                     return;
                 }
                 // D4.2: Never append standalone courtesy acknowledgments ("Thank you.", "Nice")
@@ -6145,6 +6790,7 @@ impl AgentHarness {
                         ),
                     ),
                 );
+                notes.retain(|note| !note.starts_with("[LIVE USER STEER]"));
                 notes.push(format!("[LIVE USER STEER]: Full cumulative goal is now: \"{}\"", input.text));
             }
             SteerSource::DomChange => {
@@ -6196,7 +6842,6 @@ fn confirms_partial(input: &SteerEvent, ev: &SteerEvent) -> bool {
 // ASR sends an explicit end even if the last partial was already exact. Keep
 // the accumulated goal (which may contain earlier clauses) and only seal it.
 // Ignore late confirmations for a different utterance.
-#[cfg(target_os = "linux")]
 fn consume_unchanged_end(input: &mut SteerEvent, ev: &SteerEvent) -> bool {
     if !is_unchanged_end(ev) {
         return false;
@@ -6215,7 +6860,7 @@ async fn next_user_intent(
     loop {
         match rx.recv().await {
             Ok(ev) if ev.is_user_intent() => {
-                if cfg!(target_os = "linux") && is_unchanged_end(&ev) && !confirms_partial(input, &ev) {
+                if is_unchanged_end(&ev) && !confirms_partial(input, &ev) {
                     continue;
                 }
                 return Some(ev);
@@ -6224,6 +6869,27 @@ async fn next_user_intent(
             _ => {}
         }
     }
+}
+
+// Compare the planned composite request with a composite update. Comparing
+// against only the newest ASR clause cancels every extension after a VAD split.
+fn revises_cumulative_plan(planned: &SteerEvent, prefix: &str, ev: &SteerEvent) -> bool {
+    if prefix.is_empty() || planned.session != ev.session || planned.utterance != ev.utterance {
+        return agenda::revises_plan(planned, ev);
+    }
+    let mut merged = ev.clone();
+    merged.text = merge_voice_clauses(prefix, &ev.text);
+    agenda::revises_plan(planned, &merged)
+}
+
+#[test]
+fn extending_the_second_clause_preserves_work_but_corrections_cancel() {
+    let goal = SteerEvent::voice_partial("Review logs. And draft a prompt", "", 6)
+        .in_session(4).in_utterance(2);
+    let update = |text: &str| SteerEvent::voice_partial(text, "", 5).in_session(4).in_utterance(2);
+    assert!(!revises_cumulative_plan(&goal, "Review logs.", &update("And draft a prompt for me")));
+    assert!(revises_cumulative_plan(&goal, "Review logs.", &update("And draft a report")));
+    assert!(revises_cumulative_plan(&goal, "Review logs.", &update("And draft a prompt, don't press enter")));
 }
 
 fn apply_cumulative_voice_update(
@@ -6243,7 +6909,7 @@ fn apply_cumulative_voice_update(
         return;
     }
     if same_utterance {
-        let effective_text = crate::agenda::strip_mid_sentence_reversal(&ev.text)
+        let effective_text = agenda::revised_clause(&ev.text)
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| ev.text.clone());
         let merged = merge_voice_clauses(committed_prefix, &effective_text);
@@ -6928,6 +7594,58 @@ pub(crate) fn is_canvas_app_snap(snap: &UiSnapshot) -> bool {
     .any(|k| title.contains(k) || proc.contains(k) || doc_url.contains(k))
 }
 
+/// The game, video or canvas that fills much of a page offering little else to act on.
+/// Reading its pixels alone keeps the detail that a full-window frame throws away.
+pub(crate) fn media_region(snap: &UiSnapshot) -> Option<buadive_uia::Rect> {
+    let page = snap.nodes.iter().find(|n| n.role == "doc").map_or(snap.window.rect, |n| n.rect);
+    let controls = snap.nodes.iter().filter(|n| {
+        let (x, y) = n.center();
+        n.is_interactive()
+            && !matches!(n.role.as_str(), "img" | "doc" | "win" | "pane")
+            && page.contains_point(x, y)
+    });
+    if controls.count() > 8 {
+        return None;
+    }
+    snap.nodes
+        .iter()
+        .filter(|n| n.role == "img")
+        .map(|n| buadive_uia::Rect {
+            left: n.rect.left.max(page.left),
+            top: n.rect.top.max(page.top),
+            right: n.rect.right.min(page.right),
+            bottom: n.rect.bottom.min(page.bottom),
+        })
+        .filter(|r| r.width() >= 320 && r.height() >= 240 && r.area() * 4 >= page.area())
+        .max_by_key(buadive_uia::Rect::area)
+}
+
+#[test]
+fn a_game_page_is_read_from_its_picture() {
+    use buadive_uia::{Rect, UiAction, UiNode, WindowInfo};
+    let node = |role: &str, left, top, right, bottom| UiNode {
+        role: role.into(),
+        rect: Rect { left, top, right, bottom },
+        actions: if role == "img" { vec![UiAction::Invoke] } else { Vec::new() },
+        ..Default::default()
+    };
+    let window = Rect { left: 0, top: 0, right: 3072, bottom: 1837 };
+    let mut snap = UiSnapshot {
+        window: WindowInfo { rect: window, ..Default::default() },
+        // Title-bar buttons sit outside the page.
+        nodes: vec![
+            node("btn", 2900, 0, 2980, 40),
+            node("doc", 0, 46, 3072, 1837),
+            node("img", 330, 90, 2740, 1900),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(media_region(&snap), Some(Rect { left: 330, top: 90, right: 2740, bottom: 1837 }));
+    // A page full of controls is read whole.
+    snap.nodes.extend((0..9).map(|i| node("btn", 10, 100 + i * 50, 60, 140 + i * 50)));
+    assert_eq!(media_region(&snap), None);
+}
+
 fn keyboard_game(snap: &UiSnapshot) -> bool {
     buadive_uia::is_browser_process(&snap.window.process_name)
         && snap.window.title.to_ascii_lowercase().split(|c: char| !c.is_alphanumeric())
@@ -7008,6 +7726,7 @@ struct Progress {
     recent: std::collections::VecDeque<u64>,
     framing_granted: bool,
     recovery_granted: bool,
+    replan_used: bool,
     #[cfg(target_os = "linux")]
     input_since_capture: bool,
     #[cfg(target_os = "linux")]
@@ -7015,6 +7734,15 @@ struct Progress {
 }
 
 impl Progress {
+    // Spend a single extra planning window per unchanged scene. A fresh read
+    // alone cannot earn more retries.
+    fn grant_replan(&mut self) -> bool {
+        if self.replan_used { return false; }
+        self.replan_used = true;
+        self.idle = 2;
+        true
+    }
+
     fn stalled(&mut self, goal: &str) -> bool {
         if self.goal != goal {
             *self = Self { goal: goal.into(), ..Self::default() };
@@ -7091,10 +7819,11 @@ impl Progress {
         action.tool.hash(&mut h);
         action.args.hash(&mut h);
         let key = h.finish();
-        let passive = matches!(action.tool.as_str(), "wait" | "watch_dom" | "inspect" | "screenshot" | "snippet");
+        let passive = matches!(action.tool.as_str(), "wait" | "watch_dom" | "inspect" | "read_page" | "screenshot" | "snippet");
         if changed {
             self.framing_granted = false;
             self.recovery_granted = false;
+            self.replan_used = false;
         } else if self.idle == 3 && !self.framing_granted && !self.recovery_granted
             && matches!(action.tool.as_str(), "screenshot" | "snippet") && !self.recent.contains(&key)
         {
@@ -7124,6 +7853,19 @@ fn fresh_visual_evidence_gets_one_turn_to_answer_at_the_idle_limit() {
     for _ in 0..2 { assert!(!p.stalled("read totals")); }
     p.observe(&shot, false);
     assert!(p.stalled("read totals"));
+}
+
+#[test]
+fn replan_after_three_idle_turns_is_bounded_until_real_progress() {
+    let mut p = Progress::default();
+    for _ in 0..3 { assert!(!p.stalled("add models")); }
+    assert!(p.stalled("add models") && p.grant_replan());
+    assert!(!p.stalled("add models"));
+    assert!(p.stalled("add models") && !p.grant_replan());
+    let click = PlannedStep { tool: "click".into(), args: serde_json::json!({"id":"e12"}) };
+    p.observe(&click, true);
+    assert!(!p.stalled("add models"));
+    assert!(!p.replan_used);
 }
 
 #[test]
@@ -7259,6 +8001,39 @@ fn partial_answer(raw: &str) -> Option<String> {
     None
 }
 
+/// Turns before a replacement for transports that report no context size, and the turn to
+/// warm the next session at.
+fn turn_limits(provider: &buadive_core::ProviderKind) -> (usize, usize) {
+    match provider {
+        buadive_core::ProviderKind::Codex => (80, 76),
+        buadive_core::ProviderKind::Claude => (60, 56),
+        _ => (10, 7),
+    }
+}
+
+fn signature(cfg: &AppConfig, account: Option<uuid::Uuid>) -> String {
+    format!("{}:{}:{}:{account:?}", cfg.provider.id(), cfg.model, cfg.reasoning_effort.as_str())
+}
+
+/// The model picks in settings that move a running task to another model.
+fn model_choice(cfg: &AppConfig) -> (buadive_core::ProviderKind, String, buadive_core::ReasoningEffort, Option<uuid::Uuid>) {
+    (cfg.provider.clone(), cfg.model.clone(), cfg.reasoning_effort, cfg.account_id(&cfg.provider))
+}
+
+/// Notes written on a conversation itself. They record what happened, so a later
+/// correction does not make them stale.
+fn checkpoint(summary: String, covered_turns: usize, covered_actions: usize) -> CompactedMemory {
+    CompactedMemory { summary, covered_turns, covered_actions, elapsed_ms: 0, watermark_intent_generation: u64::MAX }
+}
+
+fn saved_notes(memory: &CompactedMemory) -> SavedNotes {
+    SavedNotes {
+        summary: memory.summary.clone(),
+        covered_turns: memory.covered_turns,
+        covered_actions: memory.covered_actions,
+    }
+}
+
 fn ready_reply(raw: &str) -> bool {
     raw.trim().eq_ignore_ascii_case("READY") ||
         matches!(extract_decision(raw), Ok(AgentDecision::Done { summary, .. }) if summary.trim().eq_ignore_ascii_case("READY"))
@@ -7336,7 +8111,37 @@ fn is_placeholder_done(summary: &str) -> bool {
     )
 }
 
-fn drawing_request(goal: &str) -> bool {
+/// A drawing request can't end before anything was drawn, whatever the reply claims. Without this a
+/// model whose draw steps never ran could finish with "I can't verify the diagram was drawn".
+fn nothing_drawn(goal: &str, summary: &str, drew: bool) -> bool {
+    let low = summary.to_ascii_lowercase().replace('’', "'");
+    // A question back to the user is a reply, not a claim that the picture exists.
+    let asks = summary.trim_end().ends_with('?')
+        || ["please restate", "please specify", "haven't said what", "don't have enough of your original instruction",
+            "don't have the rest of the task", "don't have the original request"].iter().any(|p| low.contains(p));
+    !drew && !asks && drawing_request(goal) && !is_informational_question(goal)
+}
+
+const NOTHING_DRAWN: &str = "Nothing has been drawn for this request: no draw_strokes, drag or type_text has run, and any draw steps you planned earlier did not execute. Draw it now with draw_strokes on an open canvas (open one first if none is open), then finish. If drawing is impossible here, say why.";
+
+/// Tools that put marks or words on a canvas.
+fn marks_canvas(tool: &str) -> bool {
+    matches!(tool, "draw_strokes" | "drag" | "drag_drop" | "type_text" | "clipboard_write" | "clipboard_copy_files")
+}
+
+#[test]
+fn a_drawing_request_cannot_finish_with_an_empty_canvas() {
+    let goal = "Okay, now can you open Excalidraw and draw me a diagram of an AI harness.";
+    assert!(nothing_drawn(goal, "I can't verify that the diagram was drawn on the canvas.", false));
+    assert!(nothing_drawn(goal, "The diagram wasn't verified on the canvas.", false));
+    assert!(!nothing_drawn(goal, "Drew the harness diagram.", true));
+    assert!(!nothing_drawn(goal, "Which harness do you mean?", false));
+    assert!(!nothing_drawn("What can you draw?", "Diagrams and sketches.", false));
+    assert!(!nothing_drawn("Open Calculator", "Calculator is open.", false));
+    assert!(nothing_drawn(goal, "I couldn't confirm the diagram was drawn.", false));
+}
+
+pub(crate) fn drawing_request(goal: &str) -> bool {
     goal.split(|c: char| !c.is_alphanumeric()).any(|word|
         matches!(word.to_ascii_lowercase().as_str(), "draw" | "sketch" | "illustrate" | "drawing")
             || has_prefix(word, &["deseneaz", "desenez", "desena", "schiteaz", "schitez", "picteaz", "pictez"])
@@ -7414,16 +8219,348 @@ fn should_prewarm_standby_session(turns_in_session: usize, precompact_trigger_tu
     turns_in_session + 1 >= precompact_trigger_turn
 }
 
+fn normalized_draft(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+fn violates_draft_hold(goal: &str, tool: &str, args: &serde_json::Value) -> bool {
+    if !agenda::hold_enter(goal) { return false; }
+    match tool {
+        "hotkey" | "press" | "key" | "press_key" | "keypress" | "hold_key" =>
+            crate::executor::extract_hotkey_string(args).split('+')
+                .any(|key| matches!(key.trim().to_ascii_lowercase().as_str(), "enter" | "return")),
+        "type_text" | "set_value" => {
+            let body = args["text"].as_str().or_else(|| args["value"].as_str()).unwrap_or("");
+            args["press_enter"].as_bool() == Some(true)
+                || (agenda::is_draft_qualifier(body) && agenda::hold_enter(body)
+                    && normalized_draft(goal).contains(&normalized_draft(body)))
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn draft_hold_rejects_submit_and_echoed_editor_instructions() {
+    let goal = "Review the logs. In the prompt, don't press enter yet.";
+    for (tool, args) in [
+        ("hotkey", serde_json::json!({"keys":["ctrl","Enter"]})),
+        ("type_text", serde_json::json!({"text":"Review the logs","press_enter":true})),
+        ("type_text", serde_json::json!({"text":"in the prompt. Don't press enter."})),
+    ] {
+        assert!(violates_draft_hold(goal, tool, &args));
+        assert!(!violates_draft_hold("submit it", tool, &args));
+    }
+    assert!(!violates_draft_hold(goal, "type_text", &serde_json::json!({"text":"Review the logs."})));
+}
+
+fn missing_instruction(summary: &str) -> bool {
+    let lower = summary.to_ascii_lowercase().replace('’', "'");
+    ["please restate", "don't have enough of your original instruction",
+     "don't have the rest of the task", "don't have the original request",
+     "couldn't confirm the", "could not confirm the", "didn't take any action"]
+        .iter().any(|s| lower.contains(s))
+}
+
+/// A screenshot is a request for model input. Holding it through a long watch
+/// sends the planner pixels from before the event alongside the post-event DOM.
+/// Return control to the planner and drop the whole dependent suffix together.
+fn yield_before_blocking_watch(steps: &mut Vec<PlannedStep>) -> bool {
+    if let Some(i) = steps.windows(2).position(|w| {
+        w[0].tool == "screenshot" && matches!(w[1].tool.as_str(), "wait" | "watch_dom")
+            && (w[1].args["until_change"] == true || crate::executor::has_semantic_dom_watch(&w[1].args))
+            && w[1].args["ms"].as_u64().unwrap_or(12000) > 1500
+    }) {
+        steps.truncate(i + 1);
+        return true;
+    }
+    false
+}
+
+#[test]
+fn never_mix_pre_event_pixels_with_post_event_state() {
+    let step = |tool: &str, args| PlannedStep { tool: tool.into(), args };
+    let shot = step("screenshot", serde_json::json!({}));
+    let gate = step("wait", serde_json::json!({"wait_for_exact":"Ready"}));
+    let mut batch = vec![shot.clone(), gate.clone(), step("click", serde_json::json!({"id":"e3"}))];
+    assert!(yield_before_blocking_watch(&mut batch));
+    assert_eq!(batch.len(), 1);
+    assert!(!yield_before_blocking_watch(&mut vec![gate, shot]));
+}
+
+fn pending_live_observation(goal: &str, summary: &str) -> bool {
+    let goal = format!(" {} ", goal.to_lowercase());
+    let summary = summary.to_lowercase().replace('’', "'");
+    ["as soon as ", "the moment ", "once ", "when ", "until ", "if "]
+        .iter().any(|phrase| goal.contains(&format!(" {phrase}")))
+        && ["can't see", "cannot see", "not visible yet", "still waiting", "hasn't appeared",
+            "has not appeared", "on standby", "hasn't happened", "has not happened"]
+            .iter().any(|phrase| summary.contains(phrase))
+        && !["expired", "closed", "ended", "deadline passed", "too late", "permission",
+            "sign in", "access denied", "cancelled", "stopped", "?"]
+            .iter().any(|phrase| summary.contains(phrase))
+}
+
+fn user_requested_reload(goal: &str) -> bool {
+    let g = goal.to_ascii_lowercase();
+    ["reload", "refresh", "hard refresh", "hard reload", "restart the page", "reset the page", "press f5", "hit f5"]
+        .iter()
+        .any(|p| g.contains(p))
+}
+
+fn is_reload_hotkey_str(keys: &str) -> bool {
+    let norm = keys
+        .to_ascii_lowercase()
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("+");
+    matches!(
+        norm.as_str(),
+        "f5" | "shift+f5" | "ctrl+r" | "ctrl+f5" | "ctrl+shift+r" | "cmd+r" | "super+r" | "ctrl+alt+r"
+    )
+}
+
+/// Blocks browser reload/refresh as an automatic recovery action unless explicitly requested by
+/// the user. Keeps stateful forms and interactive canvases intact.
+fn blocks_automatic_reload(
+    goal: &str,
+    tool: &str,
+    args: &serde_json::Value,
+    snap: Option<&UiSnapshot>,
+) -> Option<&'static str> {
+    if user_requested_reload(goal) {
+        return None;
+    }
+    match tool {
+        "hotkey" | "press" | "press_key" | "keypress" | "key" => {
+            let keys = args
+                .get("keys")
+                .or_else(|| args.get("key"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if is_reload_hotkey_str(keys) {
+                return Some(
+                    "[RELOAD BLOCKED]: Browser reload/refresh was blocked because the user did not request it. Keep the current page/session state intact and inspect the live controls instead.",
+                );
+            }
+        }
+        "click" => {
+            let name = snap
+                .and_then(|s| s.find_node(args["id"].as_str(), args["name"].as_str()))
+                .map(|n| n.name.as_str())
+                .or_else(|| args.get("name").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(name.as_str(), "reload" | "reload this page" | "refresh" | "refresh page") {
+                return Some(
+                    "[RELOAD BLOCKED]: Clicking the browser reload/refresh control was blocked because the user did not request it. Keep the current page/session state intact.",
+                );
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+/// Rejects premature `done!` claims when the summary describes an intermediate, pending, or
+/// partial state rather than verified completion against the user's stated constraints.
+const READBACK_NOTE: &str = "[READBACK] Verify each requested item independently in its own settings. An enabled parent or different mode is not proof. Read the exact saved option for the item you assumed was set. Never toggle blindly. Repair only confirmed mismatches, and report any uncertainty.";
+
+fn needs_setting_readback(goal: &str, summary: &str) -> bool {
+    let g = goal.to_lowercase();
+    let s = summary.to_lowercase();
+    ["both ", "each ", "every ", "all "].iter().any(|x| g.contains(x))
+        && (s.contains("already") || s.contains("not verified") || s.contains("unverified")
+            || s.contains("still running") || s.contains("still counting"))
+        && ["enabled", "disabled", "checked", "selected", "configured", "turned on", "turned off"]
+            .iter().any(|x| s.contains(x))
+        && !is_clarification_or_incomplete(summary)
+}
+
+#[test]
+fn multi_target_settings_require_independent_evidence() {
+    assert!(needs_setting_readback("Enable alerts for each folder", "The second was already enabled."));
+    assert!(needs_setting_readback("Enable alerts for each folder", "Both enabled. Final activation was not verified."));
+    assert!(!needs_setting_readback("Enable alerts for each folder", "Verified both enabled after reopening."));
+    assert!(!needs_setting_readback("Enable alerts", "Already enabled."));
+    assert!(!needs_setting_readback("Order both products", "Both were already delivered."));
+}
+
+fn completion_supported(goal: &str, summary: &str) -> bool {
+    let normalized = summary.trim().to_ascii_lowercase().replace('’', "'");
+    // Honest uncertainty can end a run without retrying a consequential
+    // action. It cannot establish that the intended recipient was reached.
+    if requests_delivery(goal) && !agenda::hold_enter(goal)
+        && normalized.contains("delivery")
+        && ["could not be verified", "could not be independently verified", "couldn't verify delivery",
+            "unable to confirm delivery", "delivery unconfirmed", "delivery was not verified"]
+            .iter().any(|p| normalized.contains(p))
+    {
+        return false;
+    }
+    !is_clarification_or_incomplete(summary)
+        && !pending_live_observation(goal, summary)
+        && unverified_end_state_reason(goal, summary).is_none()
+        && !["so i could not verify", "so i couldn't verify", "so i was unable to verify",
+             "so i could not complete", "so i couldn't complete"].iter().any(|p| normalized.contains(p))
+        // A progress update can precede the actual outcome. Check the final
+        // sentence too, without treating an earlier recovered error as failure.
+        && !normalized.split(['.', '!', '?', '\n']).map(str::trim).filter(|s| !s.is_empty())
+            .any(|sentence| {
+                let failure = ["i failed to ", "i couldn't ", "i could not ", "i wasn't able to ",
+                    "i was unable to ", "i can't access ", "i cannot access ", "unable to ",
+                    "failed:", "deadline passed"].iter().any(|prefix| sentence.starts_with(prefix));
+                failure && (normalized.starts_with(sentence)
+                    || sentence.contains("so i did not ") || sentence.contains("so i didn't ")
+                    || normalized.trim_end_matches(['.', '!', '?']).ends_with(sentence))
+            })
+}
+
+fn requests_delivery(goal: &str) -> bool {
+    goal.to_ascii_lowercase().split_whitespace().any(|word| {
+        matches!(word.trim_matches(|c: char| !c.is_alphabetic()), "notify" | "send" | "page" | "contact" | "invite")
+    })
+}
+
+fn unverified_end_state_reason(goal: &str, summary: &str) -> Option<&'static str> {
+    let g = goal.to_ascii_lowercase();
+    let s = summary.to_ascii_lowercase().replace('’', "'");
+
+    // Do not block honest failure/blocker reports (do not include "cancelled" here because
+    // "cancelled two orders" is an action verb on cancellation tasks).
+    if ["could not", "couldn't", "failed", "unable to", "blocked", "timed out", "deadline passed", "stopped"]
+        .iter()
+        .any(|p| s.contains(p))
+    {
+        return None;
+    }
+
+    // 1. Edited / drafted / filled vs. actually confirmed / submitted.
+    let requires_commit = ["submit", "book", "reserve", "confirm", "register", "send", "pay", "place order", "purchase", "save", "schedule"]
+        .iter()
+        .any(|p| g.contains(p));
+    let sounds_only_edited = ["drafted", "edited", "filled out", "filled in", "entered", "selected", "typed", "ready to submit", "ready to send", "ready to confirm", "not yet submitted", "not submitted"]
+        .iter()
+        .any(|p| s.contains(p));
+    let sounds_confirmed = ["confirmed", "submitted", "booked", "reserved", "registered", "sent", "paid", "saved", "scheduled", "receipt", "confirmation"]
+        .iter()
+        .any(|p| s.contains(p));
+    let explicitly_uncommitted = ["not submitted", "not yet submitted", "not confirmed", "not sent",
+        "not paid", "not booked", "not yet confirmed", "not yet sent", "not yet saved"]
+        .iter().any(|p| s.contains(p));
+    if requires_commit && !agenda::hold_enter(goal) && (explicitly_uncommitted || (sounds_only_edited && !sounds_confirmed)) {
+        return Some("The goal requires a committed/confirmed result, but your summary only describes an edited or prepared state.");
+    }
+
+    // A pre-existing pending entry cannot establish a new delivery. Ask for
+    // independent evidence first, without encouraging duplicate sends.
+    if requests_delivery(&g) && !agenda::hold_enter(goal)
+        && ["already pending", "appears pending", "is pending", "are pending", "request pending", "remains pending"]
+            .iter().any(|p| s.contains(p))
+        && !["was sent", "i sent", "i paged", "delivered to", "notification sent", "invitation sent"]
+            .iter().any(|p| s.contains(p))
+    {
+        return Some("A pending entry does not establish delivery to the intended recipient. Check the recipient, timestamp and activity log before doing anything else. Do not send twice. If uncertain, report that the action could not be verified.");
+    }
+
+    // 2. Pending / queued / processing vs. delivered / completed.
+    let sounds_pending = ["still pending", "currently pending", "in progress", "processing", "queued", "awaiting confirmation", "not yet delivered", "not delivered"]
+        .iter()
+        .any(|p| s.contains(p));
+    if sounds_pending {
+        return Some("Your summary indicates the state is still pending or in progress rather than visibly completed or delivered.");
+    }
+
+    // 3. Partial vs. complete cleanup when user asked to clear/remove/cancel/delete all or multiple.
+    let requires_cleanup = ["remove all", "delete all", "cancel all", "clear all", "no remaining", "all remaining", "both ", "every "]
+        .iter()
+        .any(|p| g.contains(p));
+    let negated_remaining = ["zero remaining", "no remaining", "none remaining", "0 remaining", "nothing remaining"]
+        .iter()
+        .any(|p| s.contains(p));
+    let sounds_partial = (!negated_remaining && s.contains("remaining"))
+        || ["still left", "partially", "only one", "leftover", "some remain", "still open", "still active"]
+            .iter()
+            .any(|p| s.contains(p));
+    if requires_cleanup && sounds_partial {
+        return Some("The goal asks for complete cleanup/multi-item action, but your summary suggests items remain.");
+    }
+
+    None
+}
+
+#[test]
+fn pending_condition_is_distinct_from_a_finished_or_blocked_task() {
+    let goal = "Notify me as soon as the light changes";
+    assert!(pending_live_observation(goal, "I can’t see the signal yet."));
+    assert!(pending_live_observation("When ready, proceed", "Still waiting for readiness."));
+    for summary in ["Completed", "Still waiting but the session ended", "I can't see it. Sign in first.",
+        "The deadline passed while on standby.", "I can't see it. Which panel?"] {
+        assert!(!pending_live_observation(goal, summary));
+    }
+    assert!(!pending_live_observation("Describe the page", "I can't see the page"));
+}
+
+#[test]
+fn blocks_unrequested_reload_hotkeys_and_buttons() {
+    let mut snap = UiSnapshot::default();
+    snap.nodes = vec![buadive_uia::UiNode {
+        id: "e1".into(),
+        name: "Reload".into(),
+        ..Default::default()
+    }];
+    assert!(blocks_automatic_reload("Play the game", "hotkey", &serde_json::json!({"keys": "Ctrl+R"}), Some(&snap)).is_some());
+    assert!(blocks_automatic_reload("Submit the form", "hotkey", &serde_json::json!({"keys": "F5"}), Some(&snap)).is_some());
+    assert!(blocks_automatic_reload("Submit the form", "hotkey", &serde_json::json!({"keys": "ctrl+shift+r"}), Some(&snap)).is_some());
+    assert!(blocks_automatic_reload("Play the game", "click", &serde_json::json!({"id": "e1"}), Some(&snap)).is_some());
+    assert!(blocks_automatic_reload("Play the game", "hotkey", &serde_json::json!({"keys": "left"}), Some(&snap)).is_none());
+    // Explicit user request is allowed.
+    assert!(blocks_automatic_reload("Refresh the page", "hotkey", &serde_json::json!({"keys": "Ctrl+R"}), Some(&snap)).is_none());
+    assert!(blocks_automatic_reload("Please reload this page", "click", &serde_json::json!({"id": "e1"}), Some(&snap)).is_none());
+}
+
+#[test]
+fn unverified_end_state_distinguishes_edited_pending_and_partial() {
+    assert!(!completion_supported("Submit both requests", "Filled in but not submitted."));
+    assert!(!completion_supported("Notify the reviewer", "The reviewer is already pending."));
+    assert!(!completion_supported("Notify the reviewer", "Reminder logged. Delivery to the reviewer could not be independently verified."));
+    assert!(completion_supported("Check delivery status", "Delivery unconfirmed."));
+    assert!(completion_supported("Invite Pat", "Invitation sent. Acceptance is pending."));
+    assert!(completion_supported("Show pending requests", "One request is pending."));
+    assert!(!completion_supported("Open the form", "I couldn’t access the form. No changes made."));
+    assert!(!completion_supported("Open the form", "I wasn’t able to find the form."));
+    assert!(!completion_supported("Schedule a time", "I haven’t submitted it. I can’t verify the time."));
+    assert!(!completion_supported("Pay the bill", "Failed: deadline passed"));
+    assert!(!completion_supported("Start when ready", "Standing by. I could not see the signal, so I did not start. The panel was locked."));
+    assert!(!completion_supported("Submit both", "First submitted. I couldn't submit the second."));
+    assert!(!completion_supported("Register both", "Payment declined, so I could not verify both registrations. Please advise."));
+    assert!(completion_supported("Upload the file", "Retried. I could not use drag and drop. Upload confirmed via file picker."));
+    assert!(!completion_supported("When ready, send the report", "Still waiting for readiness."));
+    assert!(completion_supported("Prepare a draft", "Draft ready, not sent."));
+    assert!(completion_supported("Draft a message but don't send it", "Draft ready, not sent."));
+    assert!(unverified_end_state_reason("Book a pickup slot and confirm", "I filled in the form and selected a time.").is_some());
+    assert!(unverified_end_state_reason("Book a pickup slot and confirm", "Booking confirmed with receipt #123.").is_none());
+    assert!(unverified_end_state_reason("Send the message", "Message is still pending confirmation.").is_some());
+    assert!(unverified_end_state_reason("Cancel all pending orders", "Cancelled two orders; one order still remaining.").is_some());
+    assert!(unverified_end_state_reason("Cancel all pending orders", "All orders cancelled; zero remaining.").is_none());
+    assert!(unverified_end_state_reason("Book a slot", "Failed: deadline passed before confirming.").is_none());
+}
+
 fn is_clarification_or_incomplete(summary: &str) -> bool {
     let s = summary.trim();
-    let low = s.to_ascii_lowercase();
+    let low = s.to_ascii_lowercase().replace('’', "'");
     s.ends_with('?')
+        || missing_instruction(s)
         || missing_draw_tool(s)
         || low.starts_with("incomplete:")
         || low.contains("is incomplete")
         || low.contains("please specify")
         || low.contains("haven't said what")
         || low.contains("what would you like me to")
+        || low.contains("i can't verify")
+        || low.contains("i couldn't verify")
         || low.contains("unable to verify")
         || low.contains("cannot verify")
         || low.contains("canvas is blank")
@@ -7575,7 +8712,7 @@ mod tests {
                 assert!(live.tool_text.is_empty() && live.action_flash.is_none(), "{tool}");
             }
             for tool in [
-                "inspect", "screenshot", "snippet", "wait", "watch_dom", "list_windows",
+                "inspect", "read_page", "screenshot", "snippet", "wait", "watch_dom", "list_windows",
                 "list_apps", "list_files", "read_file", "memory_search", "memory_read", "clipboard_read",
             ] {
                 live.begin_tool("click", &serde_json::Value::Null);
@@ -7606,7 +8743,6 @@ mod tests {
         assert_eq!(super::merge_voice_clauses("Can you draw a", "car like a Lamborghini"), "Can you draw a car like a Lamborghini");
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn unchanged_speech_seals_only_its_own_partial_without_replacing_the_goal() {
         let mut input = SteerEvent::voice_partial("Draw a house. And add a window", "And add a window", 7)
@@ -7642,6 +8778,32 @@ mod tests {
         let end = SteerEvent::voice_final("Actually, make it red", 4).in_session(1).in_utterance(2);
         apply_cumulative_voice_update(&mut input, &mut prefix, &end);
         assert_eq!(input.text, "Draw a house. Actually, make it red");
+    }
+
+    #[test]
+    fn editor_location_and_hold_extend_the_dictation() {
+        let mut goal = SteerEvent::voice_final("Tell it to review my logs.", 6).in_session(4).in_utterance(1);
+        let first = SteerEvent::voice_partial("in the prompt.", "in the prompt.", 3).in_session(4).in_utterance(2);
+        let last = SteerEvent::voice_final("In the prompt, don't press enter yet.", 7).in_session(4).in_utterance(2);
+        let mut prefix = String::new();
+        assert!(agenda::revises_plan(&goal, &last));
+        for e in [first, last] {
+            assert!(agenda::route(&goal, &e).is_none());
+            apply_cumulative_voice_update(&mut goal, &mut prefix, &e);
+        }
+        assert_eq!(goal.text, "Tell it to review my logs. In the prompt, don't press enter yet.");
+    }
+
+    #[test]
+    fn revised_pivot_does_not_restart_every_partial() {
+        let mut goal = SteerEvent::voice_partial("uh, copy all of See more.", "", 6).in_session(1).in_utterance(9);
+        let mut prefix = String::new();
+        for tail in ["uh, copy all of model", "uh, copy all of the model names and go back"] {
+            let e = SteerEvent::voice_partial(format!("Or, you know what, {tail}"), "", 8).in_session(1).in_utterance(9);
+            assert!(agenda::route(&goal, &e).is_none());
+            apply_cumulative_voice_update(&mut goal, &mut prefix, &e);
+            assert_eq!(goal.text, tail);
+        }
     }
 
     #[test]
@@ -7685,6 +8847,8 @@ mod tests {
     fn flags_clarification_questions_as_not_completed() {
         assert!(is_clarification_or_incomplete("Your request ('Send') is incomplete — please specify who to send to."));
         assert!(is_clarification_or_incomplete("What would you like me to write?"));
+        assert!(is_clarification_or_incomplete("I don’t have the rest of the task you want me to continue."));
+        assert!(is_clarification_or_incomplete("Please restate just that action."));
         assert!(!is_clarification_or_incomplete("Typed and sent 'Who is this?' in WhatsApp."));
     }
 
@@ -8046,6 +9210,7 @@ fn is_mutating_desktop_tool(tool: &str) -> bool {
         tool,
         "done"
             | "inspect"
+            | "read_page"
             | "screenshot"
             | "snippet"
             | "watch_dom"
@@ -8641,7 +9806,6 @@ fn parse_cv_changed_tiles(output: &str) -> Option<usize> {
 /// Limit the optimization to an explicitly planned image after bare keys.
 /// A shortcut, target, expectation, explicit wait, or saved capture needs
 /// the normal barriers even if adjacent keys happen to be directional.
-#[cfg(target_os = "linux")]
 fn keys_then_frame(steps: &[PlannedStep]) -> bool {
     let Some((frame, keys)) = steps.split_last() else { return false; };
     if keys.is_empty() || frame.tool != "screenshot"
@@ -8658,12 +9822,12 @@ fn keys_then_frame(steps: &[PlannedStep]) -> bool {
             return false;
         }
         let key = crate::executor::extract_hotkey_string(&step.args).to_ascii_lowercase();
-        matches!(key.as_str(), "left" | "right" | "up" | "down" | "space")
+        matches!(key.as_str(), "left" | "right" | "up" | "down" | "space"
+            | "arrowleft" | "arrowright" | "arrowup" | "arrowdown")
             || (key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric())
     })
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn keyboard_observation_requires_plain_keys_and_a_fresh_frame() {
     let action = |tool: &str, args| PlannedStep { tool: tool.to_string(), args };
@@ -8671,6 +9835,7 @@ fn keyboard_observation_requires_plain_keys_and_a_fresh_frame() {
     let frame = || action("screenshot", serde_json::json!({"resolution":"360p"}));
     assert!(keys_then_frame(&[key("Left"), key("left"), key("z"), key("space"), frame()]));
     assert!(keys_then_frame(&[action("press", serde_json::json!({"key":"up"})), frame()]));
+    assert!(keys_then_frame(&[key("ArrowDown"), key("ArrowLeft"), frame()]));
     assert!(!keys_then_frame(&[frame()]));
     assert!(!keys_then_frame(&[key("down"), key("right")]));
     for k in ["ctrl+w", "alt+tab", "tab", "delete", "enter", "esc", ""] {
@@ -8685,6 +9850,50 @@ fn keyboard_observation_requires_plain_keys_and_a_fresh_frame() {
         assert!(!keys_then_frame(&[key("right"), step, frame()]));
     }
     assert!(!keys_then_frame(&[key("left"), action("screenshot", serde_json::json!({"copy_to_clipboard":true}))]));
+}
+
+/// The most drawing steps that may run while one reply is still arriving.
+const MAX_PAINT_CHAIN: usize = 64;
+
+/// A drawing step safe to run before the whole plan has arrived: strokes that stay on
+/// the paper (the rest are refitted with the full plan), or a plain click or drag inside
+/// the Paint window.
+fn plain_paint_step(step: &PlannedStep, window: buadive_uia::Rect, paper: Option<[i32; 4]>) -> bool {
+    let point = |x: &str, y: &str| {
+        let get = |k: &str| step.args.get(k).and_then(|v| v.as_i64()).and_then(|v| i32::try_from(v).ok());
+        get(x).zip(get(y))
+    };
+    let inside = |p: Option<(i32, i32)>| p.is_some_and(|(x, y)| window.contains_point(x, y));
+    let flag = |k: &str| step.args.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+    match step.tool.as_str() {
+        "draw_strokes" => paper.is_none_or(|bounds| {
+            let mut fitted = step.args.clone();
+            crate::executor::fit_paper(&mut fitted, bounds);
+            fitted == step.args
+        }),
+        "drag" => inside(point("from_x", "from_y")) && inside(point("to_x", "to_y")),
+        "click" => {
+            !flag("double") && !flag("right")
+                && (step.args.get("name").is_some() || inside(point("x", "y")))
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn paint_steps_that_may_run_while_streaming() {
+    let step = |tool: &str, args| PlannedStep { tool: tool.into(), args };
+    let window = buadive_uia::Rect { left: 0, top: 0, right: 1000, bottom: 800 };
+    let paper = Some([100, 200, 900, 700]);
+    let ok = |s: PlannedStep| plain_paint_step(&s, window, paper);
+    assert!(ok(step("click", serde_json::json!({"name":"Pencil"}))));
+    assert!(ok(step("click", serde_json::json!({"x":500,"y":400}))));
+    assert!(!ok(step("click", serde_json::json!({"x":500,"y":900}))));
+    assert!(!ok(step("click", serde_json::json!({"x":500,"y":400,"double":true}))));
+    assert!(ok(step("draw_strokes", serde_json::json!({"strokes":[[[200,300],[400,500]]]}))));
+    // Off the paper: the full plan refits it.
+    assert!(!ok(step("draw_strokes", serde_json::json!({"strokes":[[[0,0],[950,750]]]}))));
+    assert!(!ok(step("hotkey", serde_json::json!({"keys":"ctrl+a"}))));
 }
 
 fn needs_input_settle(static_canvas: bool, tool: &str) -> bool {

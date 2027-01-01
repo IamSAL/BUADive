@@ -1,17 +1,20 @@
 use crate::acp::WarmAcpClient;
-use crate::byok::WarmByokClient;
+use crate::byok::client::WarmByokClient;
 use crate::claude_stream::WarmClaudeClient;
 use crate::cli_runners::{run_cli_turn_with_opts, CliTurnOptions};
 use crate::codex_app::WarmCodexClient;
 use crate::readiness::{ReadinessCache, ReadinessKey};
 use crate::types::{ProviderCapabilities, TurnDelta, TurnRequest, TurnResponse};
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use buadive_core::{ByokConfig, NetworkMonitor, ProviderKind, ReasoningEffort};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex, Notify};
+
+/// How long a readiness check may take.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(18);
 
 /// Unified multi-subscription BYOS + BYOK provider engine with persistent warm sessions across
 /// Antigravity/Cursor/Kiro/OpenCode (ACP), Codex (`app-server`), Claude (`stream-json`),
@@ -34,6 +37,8 @@ pub struct ProviderEngine {
     /// warm-ups or provider switches can NEVER leave a stale `"Starting …"` banner stuck!
     active_startups: Arc<parking_lot::Mutex<Vec<(u64, ProviderKind, String)>>>,
     next_startup_id: Arc<AtomicU64>,
+    /// Turns sent so far, so a readiness check can tell whether a command started while it ran.
+    turns: Arc<AtomicU64>,
     startup_notify: Arc<parking_lot::RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
 }
 
@@ -54,6 +59,7 @@ impl Default for ProviderEngine {
             network: NetworkMonitor::new(),
             active_startups: Arc::new(parking_lot::Mutex::new(Vec::new())),
             next_startup_id: Arc::new(AtomicU64::new(1)),
+            turns: Arc::new(AtomicU64::new(0)),
             startup_notify: Arc::new(parking_lot::RwLock::new(None)),
         }
     }
@@ -96,6 +102,7 @@ impl ProviderEngine {
             network: self.network.clone(),
             active_startups: self.active_startups.clone(),
             next_startup_id: self.next_startup_id.clone(),
+            turns: self.turns.clone(),
             startup_notify: self.startup_notify.clone(),
         }
     }
@@ -165,6 +172,7 @@ impl ProviderEngine {
         if is_acp_provider(kind) {
             let guard = self.warm_acp.lock().await;
             return match guard.get(&(kind.clone(), self.account)) {
+                Some(c) if c.is_isolated() != self.cli_isolated(kind) => false,
                 Some(c) => c.is_alive().await,
                 None => false,
             };
@@ -218,6 +226,10 @@ impl ProviderEngine {
         *entry
     }
 
+    fn cli_isolated(&self, kind: &ProviderKind) -> bool {
+        self.isolated && kind.supports_cli_isolation()
+    }
+
     pub fn readiness_key(
         &self,
         kind: &ProviderKind,
@@ -236,7 +248,7 @@ impl ProviderEngine {
         );
         let key = ReadinessKey {
             codex_fast: codex_fast && matches!(kind, ProviderKind::Codex),
-            isolated: self.isolated && kind.supports_cli_isolation(),
+            isolated: self.cli_isolated(kind),
             ..key
         };
         key
@@ -299,6 +311,11 @@ impl ProviderEngine {
         let model_owned = model.to_string();
         self.readiness
             .check_coalesced(key, ttl, || async move {
+                // An open conversation proves the model on its next turn. Checking it would only add
+                // a session beside it, or take its place.
+                if engine.has_conversation(&kind_owned).await {
+                    return Ok(0);
+                }
                 let started = Instant::now();
                 let probe = TurnRequest {
                     model: model_owned.clone(),
@@ -310,24 +327,103 @@ impl ProviderEngine {
                         .into(),
                     images: vec![],
                 };
-                match tokio::time::timeout(
-                    Duration::from_secs(18),
-                    engine.send_turn(&kind_owned, &byok_owned, &probe, None),
-                )
-                .await
-                {
-                    Ok(Ok(resp)) if validate_reply(&resp.raw_text) => {
-                        Ok(started.elapsed().as_millis() as u64)
-                    }
-                    Ok(Ok(resp)) => Err(resp.raw_text),
-                    Ok(Err(e)) => Err(format!("{e:#}")),
-                    Err(_) => {
-                        engine.cancel_inflight(&kind_owned).await;
-                        Err("Model check timed out.".into())
-                    }
+                match engine.probe_turn(&kind_owned, &byok_owned, &probe).await {
+                    Ok(reply) if validate_reply(&reply) => Ok(started.elapsed().as_millis() as u64),
+                    Ok(reply) => Err(reply),
+                    Err(e) => Err(format!("{e:#}")),
                 }
             })
             .await
+    }
+
+    /// Asks the model a one-off question without disturbing the conversation the next command
+    /// continues: on a side session where the provider has them, otherwise closing the one it opened.
+    async fn probe_turn(&self, kind: &ProviderKind, byok: &ByokConfig, req: &TurnRequest) -> Result<String> {
+        let timed_out = || anyhow!("Model check timed out.");
+        if kind.is_byok() {
+            let reply = self.warm_byok.run_sidecar_prompt(
+                kind, byok, &req.model, req.effort, &req.system_prompt, &req.prompt,
+            );
+            return tokio::time::timeout(PROBE_TIMEOUT, reply).await.map_err(|_| timed_out())?;
+        }
+        if is_acp_provider(kind) {
+            match self.get_or_connect_acp(kind.clone()).await {
+                // The side session has its own time limit.
+                Ok(client) => {
+                    return client
+                        .run_sidecar_prompt(&req.model, req.effort, &req.system_prompt, &req.prompt)
+                        .await;
+                }
+                // OpenCode falls back to `opencode run` below.
+                Err(e) if *kind != ProviderKind::OpenCode => return Err(e),
+                Err(_) => {}
+            }
+        }
+        let before = self.turns.load(Ordering::SeqCst);
+        let reply = tokio::time::timeout(PROBE_TIMEOUT, self.send_turn(kind, byok, req, None)).await;
+        // Unless a command started meanwhile, the session left open is the check's own.
+        if self.turns.load(Ordering::SeqCst) == before + 1 {
+            if reply.is_err() {
+                self.cancel_inflight(kind).await;
+            }
+            self.forget_conversation(kind).await;
+        }
+        Ok(reply.map_err(|_| timed_out())??.raw_text)
+    }
+
+    /// Whether the provider already holds a conversation the next command will continue.
+    async fn has_conversation(&self, kind: &ProviderKind) -> bool {
+        match kind {
+            ProviderKind::Grok => self.grok_sessions.lock().await.contains_key(&self.account),
+            ProviderKind::OpenCode if self.opencode_sessions.lock().await.contains_key(&self.account) => true,
+            _ if !self.is_cli_warm(kind).await => false,
+            ProviderKind::Codex => {
+                let client = self.warm_codex.lock().await.get(&self.account).cloned();
+                match client {
+                    Some(client) => client.has_conversation().await,
+                    None => false,
+                }
+            }
+            ProviderKind::Claude => {
+                let client = self.warm_claude.lock().await.get(&self.account).cloned();
+                match client {
+                    Some(client) => client.has_conversation().await,
+                    None => false,
+                }
+            }
+            _ => {
+                let client = self.warm_acp.lock().await.get(&(kind.clone(), self.account)).cloned();
+                match client {
+                    Some(client) => client.has_conversation().await,
+                    None => false,
+                }
+            }
+        }
+    }
+
+    /// Makes the next turn start a conversation of its own.
+    async fn forget_conversation(&self, kind: &ProviderKind) {
+        match kind {
+            ProviderKind::Codex => {
+                let client = self.warm_codex.lock().await.get(&self.account).cloned();
+                if let Some(client) = client {
+                    client.forget_conversation().await;
+                }
+            }
+            ProviderKind::Claude => {
+                let client = self.warm_claude.lock().await.get(&self.account).cloned();
+                if let Some(client) = client {
+                    client.forget_conversation().await;
+                }
+            }
+            ProviderKind::Grok => {
+                self.grok_sessions.lock().await.remove(&self.account);
+            }
+            ProviderKind::OpenCode => {
+                self.opencode_sessions.lock().await.remove(&self.account);
+            }
+            _ => {}
+        }
     }
 
     pub async fn disconnect(&self, kind: &ProviderKind) {
@@ -454,6 +550,7 @@ impl ProviderEngine {
         req: &TurnRequest,
         delta_tx: Option<mpsc::UnboundedSender<TurnDelta>>,
     ) -> Result<TurnResponse> {
+        self.turns.fetch_add(1, Ordering::SeqCst);
         if kind.is_byok() {
             return self.warm_byok.send_turn(kind, byok, req, delta_tx).await;
         }
@@ -791,10 +888,13 @@ impl ProviderEngine {
     }
 
     async fn get_or_connect_acp(&self, kind: ProviderKind) -> Result<Arc<WarmAcpClient>> {
+        let isolated = self.cli_isolated(&kind);
         {
             let guard = self.warm_acp.lock().await;
             if let Some(existing) = guard.get(&(kind.clone(), self.account)) {
-                if existing.is_alive().await {
+                if existing.is_isolated() != isolated {
+                    existing.shutdown().await;
+                } else if existing.is_alive().await {
                     return Ok(Arc::clone(existing));
                 }
             }
@@ -804,7 +904,9 @@ impl ProviderEngine {
             kind.clone(),
             Self::cli_startup_label(&kind).unwrap_or("Starting CLI…"),
         );
-        let connected = Arc::new(WarmAcpClient::connect(kind.clone(), self.account).await?);
+        let connected = Arc::new(
+            WarmAcpClient::connect_with_isolation(kind.clone(), self.account, isolated).await?,
+        );
         self.warm_acp
             .lock()
             .await
@@ -867,6 +969,74 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_readiness_check_never_takes_over_the_conversation() -> Result<()> {
+        // A fake `codex app-server` that answers each turn with the thread it ran on.
+        let server = r#"
+# not Bend: stdio fixture follows the existing Python CLI mock pattern.
+import json, sys
+threads = 0
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, params = msg['method'], msg.get('params', {})
+    reply = {'id': msg['id'], 'result': {}}
+    events = []
+    if method == 'thread/start':
+        threads += 1
+        reply['result'] = {'thread': {'id': 't%d' % threads}}
+    elif method == 'turn/start':
+        turn = {'id': str(msg['id']), 'status': 'completed'}
+        reply['result'] = {'turn': turn}
+        thread = params['threadId']
+        item = {'type': 'agentMessage', 'text': json.dumps({'done': 'READY', 'thread': thread})}
+        events = [
+            {'method': 'turn/started', 'params': {'threadId': thread, 'turn': turn}},
+            {'method': 'item/completed', 'params': {'threadId': thread, 'turnId': turn['id'], 'item': item}},
+            {'method': 'turn/completed', 'params': {'threadId': thread, 'turn': turn}},
+        ]
+    # One write, so the events arrive before the caller has seen the reply.
+    print('\n'.join(map(json.dumps, [reply] + events)), flush=True)
+"#;
+        let child = tokio::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
+            .args(["-I", "-c", server])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let client = Arc::new(WarmCodexClient::connect_child(child, std::env::temp_dir()).await?);
+        let engine = ProviderEngine::new().for_account(Some(uuid::Uuid::new_v4()));
+        engine.warm_codex.lock().await.insert(engine.account, Arc::clone(&client));
+        let kind = ProviderKind::Codex;
+        let byok = ByokConfig::default();
+        let turn = |new_session| TurnRequest {
+            system_prompt: "You can use the computer.".into(),
+            prompt: "open the calculator".into(),
+            images: vec![],
+            model: "demo".into(),
+            effort: ReasoningEffort::Low,
+            codex_fast: false,
+            new_session,
+        };
+        let check = || {
+            engine.ensure_ready(&kind, &byok, "demo", ReasoningEffort::Low, false, Duration::ZERO, |reply| {
+                reply.contains("READY")
+            })
+        };
+
+        // With nothing open, the check runs on a thread of its own and leaves none behind.
+        check().await.map_err(|e| anyhow!(e))?;
+        assert!(!client.has_conversation().await);
+        let first = engine.send_turn(&kind, &byok, &turn(false), None).await?;
+        assert!(first.raw_text.contains("t2"), "{}", first.raw_text);
+
+        // Later checks leave the conversation alone, so the next command continues it.
+        check().await.map_err(|e| anyhow!(e))?;
+        let second = engine.send_turn(&kind, &byok, &turn(false), None).await?;
+        assert!(second.raw_text.contains("t2"), "{}", second.raw_text);
+        client.shutdown().await;
+        Ok(())
+    }
+
     #[test]
     fn exposes_cli_startup_labels_and_raii_notifications() {
         assert_eq!(
@@ -922,12 +1092,16 @@ mod tests {
 #[test]
 fn isolation_separates_readiness_across_account_scopes() {
     let engine = ProviderEngine::new();
-    let isolated = engine.clone().with_cli_isolation(true).for_account(None);
+    let isolated = engine.clone().with_cli_isolation(true);
     let key = |e: &ProviderEngine, kind| {
         e.readiness_key(&kind, &ByokConfig::default(), "demo", ReasoningEffort::Low, false)
     };
-    for kind in [ProviderKind::Codex, ProviderKind::Claude] {
+    for kind in [ProviderKind::Antigravity, ProviderKind::Codex, ProviderKind::Claude] {
         assert_ne!(key(&engine, kind.clone()), key(&isolated, kind));
     }
+    let named = Some(uuid::Uuid::new_v4());
+    let agy = |e: &ProviderEngine| key(e, ProviderKind::Antigravity);
+    assert_ne!(agy(&engine.for_account(named)), agy(&isolated.for_account(named)));
+    assert_ne!(agy(&isolated), agy(&isolated.for_account(named)));
     assert_eq!(key(&engine, ProviderKind::Pi), key(&isolated, ProviderKind::Pi));
 }

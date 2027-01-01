@@ -73,11 +73,20 @@ pub enum TurnDelta {
     Text(String),
 }
 
+/// How full a model's conversation is after a call, where the transport reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextFill {
+    /// Tokens the next call starts from: the last call's input and output.
+    pub used: u64,
+    pub window: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TurnResponse {
     pub raw_text: String,
     pub thoughts: String,
     pub elapsed_ms: u64,
+    pub context: Option<ContextFill>,
 }
 
 /// Capabilities advertised by a provider transport (DIVE2.md §3).

@@ -405,6 +405,11 @@ impl NetworkMonitor {
         *self.inner.write() = snap;
     }
 
+    /// Whether there is anything to probe; without it, "offline" means only "unknown".
+    pub fn can_probe(&self) -> bool {
+        !self.endpoints.is_empty() || !self.fallback_hosts.is_empty()
+    }
+
     /// Checks whether a cached probe is still fresh, or runs a fast concurrent TCP probe.
     pub async fn probe(&self, force: bool) -> NetworkSnapshot {
         if !force {

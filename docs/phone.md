@@ -111,7 +111,7 @@ From the phone, JSON:
 - Everything held is let go when the socket closes, rests, or is silent for five seconds. A phone that connects again presses the keys it still holds once more.
 - While an approval is open on the Mac, Return and text with a line break do nothing, because Return would answer it. Neither does a mouse button in its first one and a half seconds. The phone answers with `POST /api/approval`.
 
-- `/api/live`: a phone's hands-free talk while it goes on, described below. Closes with 4004 while the Mac is locked, 4002 when a newer session of the same phone took over, and 1008 for anything but this format or for more sound than two minutes plus the time since it opened.
+- `/api/live`: a phone's talk while it goes on, described below. Closes with 4004 while the Mac is locked, 4002 when a newer session of the same phone took over, and 1008 for anything but this format or for more sound than two minutes plus the time since it opened.
 
 ### `/api/live`
 
@@ -121,6 +121,14 @@ Live talk is cut into sentences, and each one becomes an ordinary voice message 
 - From the phone, JSON: `{"t":"take","id","from","to"}` makes the samples from `from` up to `to` a voice message. It is answered with `{"t":"taken","id"}`, or `{"t":"refused","id","status","error"}` as `POST /api/voice` would, or with status 410 when the Mac no longer has all of that sound, so the phone sends its own. Quiet before the first word is left out. `id` works across both ways of sending, so a retry is safe. Messages the phone still had to send from before go first.
 - From the Mac, JSON: `{"t":"pause","at":sample}` when a sentence seems finished, `{"t":"words","from":sample,"text"}` with what was understood since `from`, replacing earlier words for it. Words are a preview: they give way to real messages and to the Mac's own microphone, may come late or not at all, and are never run.
 - The Mac keeps at most the last two minutes of sound, forgets what was taken, and stores nothing.
+
+`/api/live?held` is for a recording that is sent as one, when the talk button is let go or tapped again. The sound arrives in the same way while it is said, so that nothing is left to upload at the end: the phone asks with one `take` for all of it. The Mac sends no `pause` and no `words`, gives the speech model nothing before that `take`, and leaves no quiet out. A recording that is cancelled is never taken: the phone closes the socket and the Mac forgets the sound. Without this socket, or when it opened too late or answers with 410, the phone sends the recording with `POST /api/voice` as before.
+
+### Where speech becomes words
+
+A phone sends sound, never words it recognized itself: over `/api/live` while it is said, or as a finished recording with `POST /api/voice` when that socket is of no use. The Mac writes both down with the speech model chosen in Settings, so a phone downloads no model and its own speed doesn't matter.
+
+Recognizing on the phone with Tiny ASR's WebAssembly build and sending only the words was measured and not kept. The same 7.5 s recording takes 56 ms on an M4 Pro with Tiny ASR (220 ms with Cohere Transcribe 2 Nano), and 166 to 218 ms in WebAssembly on one core of that same Mac, before a phone's slower processor is counted. All it would save is sending the sound, which `/api/live` has already done by the time a sentence ends or the button is let go. It would also cost each phone a 31 MiB download and about 145 MiB of memory.
 
 ## Bridge offered by the Android app
 

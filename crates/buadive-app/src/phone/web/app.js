@@ -313,18 +313,18 @@ async function press(how) {
   if (mine !== s.press || document.hidden) { if (mine === s.press) { s.rec = null; paint(); } if (!s.rec) rec.rest(); return; }
   // The finger may be up again after the permission question.
   if (s.late) { rec.rest(); s.rec = null; paint(); awake(); return toast('The microphone is ready. Hold or tap to talk.'); }
-  rec.start(); s.ready = true; buzz(20); if (s.rec === 'live') goLive(); paint();
+  rec.start(); s.ready = true; buzz(20); if (s.rec === 'live') goLive(); else talking.hold(); paint();
 }
 function release(send) {
   if (!s.rec) return; const was = s.rec;
   from = null; level(); s.rec = null; s.spoke = Date.now();
-  if (!s.ready) s.press = null; else if (was === 'live') talking.finish(); else if (send) { const { r, whole } = rec.finish(); sent(); out.add(r, whole); announce('Sending'); } else rec.cancel();
+  if (!s.ready) s.press = null; else if (was === 'live') talking.finish(); else if (send) { const { r, whole } = talking.send(); sent(); out.add(r, whole); announce('Sending'); } else talking.cancel();
   update(); aloud();
 }
 /** Half a command is never sent by itself: it waits for Send or Discard. */
 function cut(why) {
   if (!s.rec) return; const was = s.rec; from = null; s.rec = null; level(); s.spoke = Date.now(); if (!s.ready) { s.press = null; return paint(); }
-  const r = was === 'live' ? talking.broken(why) : rec.cut(why); if (was === 'live') tell(ends()[why]); if (r) out.keep(r); update(); aloud();
+  if (was !== 'live') talking.leave(); const r = was === 'live' ? talking.broken(why) : rec.cut(why); if (was === 'live') tell(ends()[why]); if (r) out.keep(r); update(); aloud();
 }
 function sent() { s.mine++; s.away = null; s.edit = false; }
 function run(text) { quiet(); sent(); out.write(text); if (s.screen !== 'main') go('main'); else update(); }

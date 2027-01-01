@@ -1,4 +1,5 @@
-//! Simplified Chinese command phrases, mapped onto the English ones the local matchers already
+// not Bend: upstream Rust local command matcher, without transcript conversion.
+//! Chinese command phrases, mapped onto the English ones the local matchers already
 //! know, plus Chinese control labels that send, publish, buy, transfer money, or delete.
 //!
 //! Every function ignores text without Han characters (or containing Japanese kana), so English
@@ -363,6 +364,15 @@ pub fn command(raw: &str) -> Option<String> {
     if !has_chinese(raw) || raw.contains("://") {
         return None;
     }
+    // Only accept intact Traditional Chinese commands here. Normalization below
+    // removes question marks and quotation marks needed to distinguish asides.
+    let line = raw.trim();
+    let body = line.strip_suffix(['。', '！', '.', '!']).unwrap_or(line);
+    match body.to_ascii_lowercase().as_str() {
+        "打開計算機" | "開啟計算機" | "打開計算器" | "開啟計算器" => return Some("open calculator".into()),
+        "打開github" | "開啟github" => return Some("open github".into()),
+        _ => {}
+    }
     if let Some(s) = search(raw) {
         return Some(s);
     }
@@ -700,6 +710,8 @@ mod tests {
             ("等一下", "wait"),
             ("算了", "scratch that"),
             ("帮我打开计算器。", "open calculator"),
+            ("打開計算機。", "open calculator"),
+            ("開啟GitHub！", "open github"),
             ("请打开 YouTube", "open youtube"),
             ("打开 VS Code", "open vs code"),
             ("打开下载文件夹", "open downloads"),
@@ -726,6 +738,7 @@ mod tests {
             "open calculator",
             "携帯にはそうそうあるある",
             "不要停止",
+            "開啟GitHub？", "開啟GitHub?", "“打開計算機”", "「打開計算機」", "打開，計算機。",
             "画一个红屋顶的房子",
             "打开浏览器的隐私设置",
             "打开 https://example.com/path",

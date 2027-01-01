@@ -1,4 +1,4 @@
-use crate::decision::PlannedStep;
+use crate::parsing::plan::PlannedStep;
 use serde_json::{Map, Value};
 
 pub const MAX_STREAM_RECORD_BYTES: usize = 64 * 1024;
@@ -593,6 +593,7 @@ pub fn is_allowed_tool(tool: &str) -> bool {
             | "wait"
             | "watch_dom"
             | "inspect"
+            | "read_page"
             | "memory_save"
             | "memory_search"
             | "memory_read"
@@ -680,7 +681,7 @@ pub fn is_reversible_early_stream_tool(tool: &str, args: &Value) -> bool {
         return false;
     }
     match tool {
-        "list_apps" | "list_files" | "read_file" | "list_windows" | "memory_search"
+        "list_apps" | "list_files" | "read_file" | "read_page" | "list_windows" | "memory_search"
         | "memory_read" => true,
         "open_url" | "open_app" | "switch_tab" | "open_path" | "focus_window" => true,
         "window_control" => {

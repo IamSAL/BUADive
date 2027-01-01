@@ -1,3 +1,4 @@
+// not Bend: upstream BUADive voice capture and its tests are written in Rust.
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 mod replay;
 
@@ -39,6 +40,8 @@ pub struct VoiceUiState {
     pub rms_level: f32,
     pub waveform: [f32; 16],
     pub last_error: Option<String>,
+    /// Counts finished model loads, so a UI that polls sees a reload even when it ended as before.
+    pub revision: u64,
 }
 
 enum VoiceCmd {
@@ -344,7 +347,7 @@ fn run_with_config(
     if cfg.enabled {
         match TranscribeEngine::load_for_voice(cfg) {
             Ok(eng) => {
-                let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
+                let label = format!("{} ({})", eng.model_label(), eng.engine());
                 tracing::info!("Local STT ready: {}", label);
                 active_backend_label = label.clone();
                 let mut st = ui.write();
@@ -367,10 +370,14 @@ fn run_with_config(
         }
     } else {
         let mut st = ui.write();
+        // No model is loaded now, so the Voice button must lead to Settings, not do nothing.
+        st.ready = false;
+        st.last_error = None;
         st.unloaded_idle = false;
         st.reloading = false;
         st.backend_label = "Voice disabled in settings".into();
     }
+    ui.write().revision += 1;
 
     #[cfg(target_os = "macos")]
     let mut claude = (cfg.enabled && cfg.claude_dictation).then(crate::claude_voice::ClaudeVoice::start)
@@ -418,7 +425,7 @@ fn run_with_config(
                 }
                 match TranscribeEngine::load_for_voice(cfg) {
                     Ok(eng) => {
-                        let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
+                        let label = format!("{} ({})", eng.model_label(), eng.engine());
                         tracing::info!("Reloaded local STT on shortcut wake: {}", label);
                         active_backend_label = label.clone();
                         engine = Some(eng);
@@ -1207,7 +1214,8 @@ fn run_continuous_listening(
                                         ev = ev.with_last_voiced_ms(lv);
                                     }
                                     #[cfg(target_os = "linux")]
-                                    { ev.queued_epoch = Some(speech_epoch); }
+                                    partials.send_partial(ev, speech_epoch);
+                                    #[cfg(not(target_os = "linux"))]
                                     hub.send(ev);
                                 }
                                 SteerDecision::None | SteerDecision::Finalize { .. } => break,
@@ -1504,6 +1512,22 @@ impl PartialCapture<'_> {
         false
     }
 
+    fn send_partial(&mut self, mut ev: SteerEvent, speech_epoch: u64) {
+        ev.queued_epoch = Some(speech_epoch);
+        // Seal a single-command partial even if its final transcript is filtered
+        // out. An accepted final replaces this end, and Stop invalidates its epoch.
+        if ev.signal == SteerSignal::DirectLocal && ev.word_count == 1
+            && crate::steerer::unspaced_chinese_form(&ev.text, false)
+        {
+            let mut end = SteerEvent::utterance_end(&ev.text, 1, ev.revision + 1);
+            end.session = ev.session;
+            end.utterance = ev.utterance;
+            end.queued_epoch = ev.queued_epoch;
+            self.event = Some(end);
+        }
+        self.hub.send(ev);
+    }
+
     fn send_final(&mut self, mut ev: SteerEvent, speech_epoch: u64) {
         self.event = None;
         if speech_epoch == self.hub.cancel_epoch() {
@@ -1569,6 +1593,73 @@ fn idle_microphone_shows_the_request_then_dispatches_one_navigation() {
     assert!(end.extends(&nav) && end.is_final && end.revision > nav.revision);
     assert_eq!(end.signal, SteerSignal::Speech);
     assert!(rx.try_recv().is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unspaced_chinese_seals_only_the_accepted_clause_once() {
+    for action in ["filter", "final", "cancel"] {
+        let hub = SteeringHub::new();
+        let mut rx = hub.subscribe();
+        let mut partials = PartialCapture { hub: &hub, event: None, prepared: false };
+        let text = "打開計算機。";
+        let partial = SteerEvent::voice_partial(text, text, 1)
+            .in_session(3).in_utterance(8).with_signal(SteerSignal::DirectLocal);
+        partials.send_partial(partial, hub.cancel_epoch());
+        let start = rx.try_recv().unwrap();
+        assert_eq!(start.signal, SteerSignal::DirectLocal);
+        match action {
+            "filter" => assert!(!crate::audience::accept_final("打開計算機的說明。", true)),
+            "final" => partials.send_final(
+                SteerEvent::utterance_end(text, 1, 2).in_session(3).in_utterance(8), hub.cancel_epoch()),
+            _ => { hub.request_cancel(); }
+        }
+        partials.finish();
+        drop(partials);
+        let end = rx.try_recv().unwrap();
+        if action == "cancel" {
+            assert_eq!(end.signal, SteerSignal::Stop);
+        } else {
+            assert_eq!(end.signal, SteerSignal::UtteranceEnd);
+            assert_eq!((end.session, end.utterance, end.revision), (Some(3), Some(8), 2));
+            assert_eq!(end.text, text);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unspaced_chinese_actions_require_an_active_unblocked_mic_path() {
+    let hub = SteeringHub::new();
+    let ui = RwLock::new(VoiceUiState::default());
+    let mut steerer = IncrementalWordSteerer::new(3);
+    let mut partials = PartialCapture { hub: &hub, event: None, prepared: false };
+    let frame = PartialFrame {
+        blocked: false, user_activated: true, active_at_onset: false,
+        speech_epoch: hub.cancel_epoch(), session: 31, utterance: 32, session_samples_16k: 8000,
+        utterance_onset_ms: None, last_voiced_ms: None,
+    };
+    let text = "打开计算器。";
+    assert!(!partials.on_partial(&ui, &mut steerer, "", text, frame));
+    hub.set_task_active(true);
+    assert!(!partials.on_partial(&ui, &mut steerer, "", text, PartialFrame { blocked: true, ..frame }));
+    assert!(!partials.on_partial(&ui, &mut steerer, "", "他说打开计算器。", frame));
+    assert!(ui.read().partial_transcript.is_empty());
+    assert!(!partials.on_partial(&ui, &mut steerer, "", "打开计算器", frame));
+    assert!(partials.on_partial(&ui, &mut steerer, "打开计算器", text, frame));
+    assert_eq!(ui.read().partial_transcript, text);
+    let (SteerDecision::EmitPartial { full, .. }, _) = steerer.on_partial_adaptive(text, true) else {
+        panic!("expected a complete command");
+    };
+    assert!(crate::audience::can_steer_early(&full, true));
+    assert!(crate::audience::accept_final(text, true));
+    for aside in ["開啟GitHub？", "“打開計算機”", "打開GitHub桌面版。"] {
+        assert!(!crate::audience::accept_final(aside, true), "{aside}");
+    }
+    let end = final_event(steerer.finalize_utterance(text).unwrap());
+    assert_eq!(end.signal, SteerSignal::UtteranceEnd);
+    assert!(!end.text_changed);
 }
 
 #[cfg(target_os = "linux")]
@@ -1700,6 +1791,46 @@ fn standby_allows_only_scoped_controls() {
     assert_eq!(monitor_action(request, true, || false), Ignore, "speaker rejected");
     assert_eq!(monitor_action("Hey Dive.", true, || true), Wake(String::new()));
     assert_eq!(monitor_action(request, true, || true), Wake("what does this mean?".into()));
+
+    // Multilingual standby wakes respect playback suppression and speaker verification.
+    for (heard, want) in [
+        ("Эй, Дайв.", ""),
+        ("Эй, Дайв, открой калькулятор", "открой калькулятор"),
+        ("Привет, Дайв, покажи погоду", "покажи погоду"),
+        ("Окей, Дайв, открой браузер", "открой браузер"),
+        ("嗨 Dive，打开计算器", "打开计算器"),
+        ("嗨Dive，打开计算器", "打开计算器"),
+        ("你好 BUA Dive，帮我搜索天气", "帮我搜索天气"),
+        ("Salut Dive, ouvre YouTube", "ouvre YouTube"),
+        ("Hei Dive, deschide calculatorul", "deschide calculatorul"),
+        ("Hai Dive, buka kalkulator", "buka kalkulator"),
+        ("مرحبا دايف، افتح الحاسبة", "افتح الحاسبة"),
+        ("Merhaba Dive, hesap makinesini aç", "hesap makinesini aç"),
+    ] {
+        assert_eq!(monitor_action(heard, false, || true), Ignore, "playback cannot wake: {heard}");
+        assert_eq!(monitor_action(heard, true, || false), Ignore, "speaker rejected: {heard}");
+        assert_eq!(monitor_action(heard, true, || true), Wake(want.into()), "{heard}");
+    }
+    // Side talk and bare names never wake standby.
+    for aside in [
+        "Дайв",
+        "Дайв, открой калькулятор",
+        "Мы говорили про дайв вчера",
+        "我在看 Dive 的代码",
+        "潜水很好玩",
+        "Dive branch has twenty commits",
+    ] {
+        assert_eq!(monitor_action(aside, true, || true), Ignore, "{aside}");
+    }
+    // Russian local standby controls: Silence bypasses speaker check, Hide requires speaker verification.
+    for text in ["Тихо.", "Замолчи!", "Перестань говорить", "Не говори."] {
+        assert_eq!(monitor_action(text, false, || false), Silence, "{text}");
+    }
+    assert_eq!(monitor_action("Скрой ответ.", false, || true), Hide);
+    assert_eq!(monitor_action("Убери ответ", true, || false), Ignore);
+    for text in ["Перестань слушать", "Скрой вырез", "Не скрывай вырез", "Скрой ответ и перестань слушать"] {
+        assert_eq!(monitor_action(text, true, || true), Ignore, "{text}");
+    }
 }
 
 /// Words that only mean Stop.
@@ -1717,10 +1848,11 @@ pub fn is_cancel_command(text: &str) -> bool {
     }
     let clean = buadive_core::russian::command(&clean)
         .or_else(|| buadive_core::arabic::command(&clean))
+        .or_else(|| buadive_core::bengali::command(text))
         .or_else(|| buadive_core::indonesian::command(text).map(Into::into))
         .or_else(|| buadive_core::romanian::command(text))
         .or_else(|| buadive_core::french::command(text))
-        .or_else(|| buadive_core::turkish_command(text))
+        .or_else(|| buadive_core::turkish::command(text))
         .or_else(|| buadive_core::chinese::command(text))
         .unwrap_or(clean);
     let mut command = clean.as_str();
@@ -1772,6 +1904,17 @@ fn french_stop_words_cancel_but_requests_that_contain_them_do_not() {
         assert!(is_cancel_command(text), "{text}");
     }
     for text in ["Arrête la musique", "N'arrête pas", "Annule la commande", "D'accord", "Oui"] {
+        assert!(!is_cancel_command(text), "{text}");
+    }
+}
+
+#[test]
+fn bengali_stop_words_cancel_but_requests_that_contain_them_do_not() {
+    for text in ["থামো।", "থামো, থামো!", "ঠিক আছে, থামো", "বাতিল করো"] {
+        assert!(is_cancel_command(text), "{text}");
+    }
+    assert_eq!(is_cancel_command("সব থামাও"), cfg!(target_os = "linux"));
+    for text in ["ট্যাব বন্ধ করো", "সংগীত থামাও", "থামো না", "ঠিক আছে", "খোলো ইউটিউব"] {
         assert!(!is_cancel_command(text), "{text}");
     }
 }
@@ -1884,4 +2027,34 @@ pub fn probe_microphone(duration_ms: u64) -> Result<String> {
         voiced_frames,
         total_frames
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn every_finished_load_bumps_the_revision() {
+    let broken = VoiceConfig {
+        stt_model_path: "missing.gguf".into(),
+        vad_model_path: "missing".into(),
+        ..VoiceConfig::default()
+    };
+    let voice = VoiceEngine::start(broken.clone(), SteeringHub::new());
+    let after = |loads| {
+        for _ in 0..500 {
+            let state = voice.ui_state();
+            if state.revision >= loads {
+                return state;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("load {loads} never finished");
+    };
+    assert!(after(1).last_error.is_some());
+    // A reload that fails the same way again must still be visible (#97).
+    voice.reload(broken.clone());
+    assert!(after(2).last_error.is_some());
+    voice.reload(VoiceConfig { enabled: false, ..broken });
+    let disabled = after(3);
+    assert!(!disabled.ready && disabled.last_error.is_none());
+    assert_eq!(disabled.backend_label, "Voice disabled in settings");
+    voice.shutdown();
 }

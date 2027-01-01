@@ -8,6 +8,7 @@
 //! - Verifies full SHA-256 digest before atomic replace and skips already-verified files on disk.
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod piper;
+pub mod storage;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use buadive_core::{SpeechModel, VoiceConfig, paths::{ONNX_LIB, TRANSCRIBE_LIB}};
@@ -82,6 +83,12 @@ fn model_file(model: SpeechModel) -> PinnedFile {
             831538144,
             "09e6a65e7de377aa5b10bae24608bc6f8ca2ed04b3993ef10d4a02bcd9a82adf",
         ),
+        SpeechModel::WhisperSindhi => (
+            model.file_name(),
+            "https://huggingface.co/sahillatif0/whisper-small-sindhi-gguf/resolve/cd51dde7b1be10d2f082e0e7dd5b5257242649c1/whisper-small-sindhi-transcribe-Q5_K_M.gguf",
+            193748736,
+            "afd59314c1dd134aecf764b2ee3e34e5c24755522aa94b4400893738e214c4d5",
+        ),
         SpeechModel::WhisperBengali => (
             model.file_name(),
             "https://huggingface.co/omnixima/bengaliai-whisper-medium-gguf/resolve/a14de0c3232eafdbea1180b49aff0de7e63c1d0c/bengali-whisper-medium-Q5_K_M.gguf",
@@ -91,6 +98,10 @@ fn model_file(model: SpeechModel) -> PinnedFile {
         SpeechModel::Qwen3Asr => (model.file_name(), "https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/7e7c69a577fa2725dfedbe34b5e999336e30a19b/Qwen3-ASR-0.6B-Q4_K_M.gguf", 589560480, "5b58f32a58ffa2c8783e0b0963485623e286e6272d953dfc9e28bc3447dee0c0"),
         SpeechModel::ParakeetUltra => (model.file_name(), "https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/a1539be1b849ea7463b88343e5277b373d0c4ea9/parakeet-ultra-Q4_K_M.gguf", 486280096, "c69b7a5f9071a7afd8a1818ef7ae542c386c4b01ed0cac380c19a99947646bf9"),
         SpeechModel::WhisperV3 => (model.file_name(), "https://huggingface.co/handy-computer/whisper-large-v3-turbo-gguf/resolve/18ada752005f5fddef499256f9a458d0b37a203a/whisper-large-v3-turbo-Q8_0.gguf", 886381728, "257aa7ec9121c22c167d5e2c49e3e76b4ba0e6e27ebc13074eba0a80f8190220"),
+        // TinyASR ships gzipped, one file per language pack.
+        SpeechModel::TinyAsrEnglish => ("tinyasr-en.tzf.gz", "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/en-es-it-pt.tzf.gz", 32201841, "7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20"),
+        SpeechModel::TinyAsrBengali => ("tinyasr-bn.tzf.gz", "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/bn.tzf.gz", 35834382, "acf676cdf33b97072f83224a5af7af105f1a4d86d7e448b6a4afc5d387cba791"),
+        SpeechModel::TinyAsrTurkish => ("tinyasr-tr.tzf.gz", "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/tr-az.tzf.gz", 31313496, "8c24de3262e4615cb0734a32be7ebf9e48eaddf60d9a9bfd4f95d16bb0691a78"),
     }
 }
 
@@ -484,6 +495,32 @@ async fn atomic_replace(stage: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Moves a verified download into place. A `.gz` one is unpacked to the name without `.gz`, with a
+/// final rename so a half-written model never counts as installed.
+async fn install_verified(stage: &Path, dest: &Path) -> Result<()> {
+    if dest.extension().is_none_or(|e| e != "gz") {
+        return atomic_replace(stage, dest).await;
+    }
+    let (source, partial) = (stage.to_path_buf(), dest.with_extension("unpack"));
+    let unpacked = partial.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut packed = flate2::read::GzDecoder::new(std::io::BufReader::new(std::fs::File::open(source)?));
+        let mut out = std::fs::File::create(&unpacked)?;
+        std::io::copy(&mut packed, &mut out).context("unpack the downloaded model")?;
+        out.sync_data()?;
+        Ok(())
+    })
+    .await??;
+    atomic_replace(&partial, &dest.with_extension("")).await?;
+    tokio::fs::remove_file(stage).await?;
+    Ok(())
+}
+
+/// Whether a `.gz` download has already been unpacked next to where it would be.
+fn unpacked(dest: &Path) -> bool {
+    dest.extension().is_some_and(|e| e == "gz") && dest.with_extension("").is_file()
+}
+
 async fn download_pinned_set(
     dir: &Path,
     files: &[PinnedFile],
@@ -506,7 +543,7 @@ async fn download_pinned_set_with_client(
 
     for &(name, url, size, hash) in files {
         let dest = dir.join(name);
-        if verify_file_sha256(dest.clone(), size, hash).await.unwrap_or(false) {
+        if unpacked(&dest) || verify_file_sha256(dest.clone(), size, hash).await.unwrap_or(false) {
             received += size;
             let pct = ((received * 100) / total).min(100) as u8;
             progress(pct);
@@ -526,7 +563,7 @@ async fn download_pinned_set_with_client(
             &mut progress,
         )
         .await?;
-        atomic_replace(&stage.0, &dest).await?;
+            install_verified(&stage.0, &dest).await?;
         received += size;
         let pct = ((received * 100) / total).min(100) as u8;
         progress(pct);
@@ -674,10 +711,8 @@ pub async fn download_model(
 ) -> Result<PathBuf> {
     let _one = one_at_a_time().await?;
     let dir = models_folder()?;
-    let pinned = model_file(model);
-    let dest = dir.join(pinned.0);
-    download_pinned_set(&dir, &[pinned], progress).await?;
-    Ok(dest)
+    download_pinned_set(&dir, &[model_file(model)], progress).await?;
+    Ok(dir.join(model.file_name()))
 }
 
 #[cfg(windows)]
@@ -726,7 +761,7 @@ pub async fn download(
         let stage = Stage(dir.join(format!("{name}.part")));
         let dest = dir.join(name);
         if !name.ends_with(".whl")
-            && verify_file_sha256(dest.clone(), size, hash).await.unwrap_or(false)
+            && (unpacked(&dest) || verify_file_sha256(dest.clone(), size, hash).await.unwrap_or(false))
         {
             received += size;
             let pct = ((received * 100) / total).min(100) as u8;
@@ -750,7 +785,7 @@ pub async fn download(
             let (source, root) = (stage.0.clone(), dir.to_owned());
             tokio::task::spawn_blocking(move || unpack(&source, &root)).await??;
         } else {
-            atomic_replace(&stage.0, &dest).await?;
+            install_verified(&stage.0, &dest).await?;
         }
         received += size;
         let pct = ((received * 100) / total).min(100) as u8;
@@ -778,7 +813,7 @@ fn check_pack(path: &Path, model: SpeechModel) -> Result<()> {
     configure(&mut cfg, path, model);
     let engine = buadive_voice::TranscribeEngine::load(Path::new(&cfg.transcribe_dll_path),
         Path::new(&cfg.stt_model_path), 2, false)?;
-    println!("Loaded transcribe {}", engine.version());
+    println!("Loaded {}", engine.engine());
     drop(engine);
     let vad = buadive_voice::VadEngine::load_or_fallback(Path::new(&cfg.vad_model_path), 512, 32);
     assert_eq!(vad.label(), "Silero Neural VAD");
@@ -799,13 +834,23 @@ fn verify_existing_pack() -> Result<()> {
 fn every_speech_model_has_a_pinned_download() {
     for model in SpeechModel::ALL {
         let (name, url, size, hash) = model_file(model);
-        assert!(url.starts_with("https://huggingface.co/") && url.ends_with(name) && !url.contains("/main/"));
-        assert!(size > 100 << 20 && hash.len() == 64);
-        assert_eq!(SpeechModel::from_path(name), model);
+        assert!(url.starts_with("https://huggingface.co/") && !url.contains("/main/"));
+        assert!(hash.len() == 64);
+        // TinyASR's small packs arrive gzipped under their own language names.
+        if name.ends_with(".gz") {
+            assert!(url.ends_with(".tzf.gz") && name == format!("{}.gz", model.file_name()));
+            assert!(size > 20 << 20);
+        } else {
+            assert!(url.ends_with(name) && name == model.file_name());
+            assert!(size > 100 << 20);
+        }
+        assert_eq!(SpeechModel::from_path(model.file_name()), model);
     }
+    assert_eq!(download_mb(SpeechModel::TinyAsrBengali, true), 34);
     assert_eq!(download_mb(SpeechModel::Moonshine, true), 282);
     assert_eq!(download_mb(SpeechModel::GigaAm, true), 243);
     assert_eq!(download_mb(SpeechModel::Qwen3Asr, true), 562);
+    assert_eq!(download_mb(SpeechModel::WhisperSindhi, true), 184);
     assert_eq!(download_mb(SpeechModel::WhisperBengali, true), 555);
     assert_eq!(download_mb(SpeechModel::ParakeetUltra, true), 463);
     assert_eq!(onejev_download_mb(), 751);

@@ -26,9 +26,10 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IUIAutomation,
     IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationScrollPattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTextPattern, IUIAutomationTogglePattern,
+    IUIAutomationValuePattern,
     ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_NoAmount,
-    ToggleState_On, TreeScope_Children, TreeScope_Element, TreeScope_Subtree,
+    ToggleState_Off, ToggleState_On, TreeScope_Children, TreeScope_Element, TreeScope_Subtree,
     UIA_AutomationIdPropertyId,
     UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
     UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DataItemControlTypeId,
@@ -45,7 +46,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PaneControlTypeId,
     UIA_RadioButtonControlTypeId, UIA_ScrollPatternId, UIA_SelectionItemIsSelectedPropertyId,
     UIA_SelectionItemPatternId, UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId,
-    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
+    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TextPatternId,
+    UIA_TogglePatternId,
     UIA_ToggleToggleStatePropertyId, UIA_ToolBarControlTypeId, UIA_TreeControlTypeId,
     UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
     UIA_WindowControlTypeId,
@@ -118,6 +120,58 @@ impl Backend {
                 }
             }
             Ok(names)
+        }
+    }
+
+    /// The whole text of a window's page or document, including what is scrolled out of view,
+    /// which snapshots leave out. Uses the document's text range, or the names of the window's
+    /// text controls when it has none.
+    pub fn read_page(&mut self, hwnd: isize, max_chars: usize) -> Result<String> {
+        let h = or_foreground(hwnd);
+        if h.0.is_null() {
+            return Err(anyhow!("No foreground window to read"));
+        }
+        let info = window_info_from_hwnd(h, true);
+        if is_self_window(&info) || is_zero_uia_gpu_process(&info.process_name) {
+            return Err(anyhow!("This window has no readable page text"));
+        }
+        if self.woken_hwnds.insert(h.0 as isize) {
+            wake_chromium_accessibility(h, &info.class_name, &info.process_name);
+        }
+        let limit = max_chars.min(i32::MAX as usize) as i32;
+        unsafe {
+            let root = self.automation.ElementFromHandle(h).context("ElementFromHandle failed")?;
+            let is_document = self.automation.CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &windows::core::VARIANT::from(UIA_DocumentControlTypeId.0),
+            )?;
+            let document = root
+                .FindFirst(TreeScope_Subtree, &is_document)
+                .and_then(|doc| doc.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId))
+                .and_then(|pattern| pattern.DocumentRange())
+                .and_then(|range| range.GetText(limit))
+                .map(|text| text.to_string())
+                .unwrap_or_default();
+            if !document.trim().is_empty() {
+                return Ok(document);
+            }
+            let is_text = self.automation.CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &windows::core::VARIANT::from(UIA_TextControlTypeId.0),
+            )?;
+            let rows = root.FindAllBuildCache(TreeScope_Subtree, &is_text, &self.cache_req)?;
+            let mut text = String::new();
+            for i in 0..rows.Length()? {
+                if text.len() >= max_chars {
+                    break;
+                }
+                let name = rows.GetElement(i)?.CachedName()?.to_string();
+                if !name.is_empty() {
+                    text.push_str(&name);
+                    text.push('\n');
+                }
+            }
+            Ok(text)
         }
     }
 
@@ -403,6 +457,16 @@ fn capture_window_snapshot(
         }
     }
 
+    // A dialog's lower fields are pruned as off-screen, so the planner would not know
+    // they exist. Name them; it can scroll to them.
+    let below_fold = nodes
+        .iter()
+        .rev()
+        .find(|n| n.role == "win" && n.rect.width() < win_info.rect.width())
+        .and_then(|dialog| element_cache.get(&dialog.id))
+        .map(|(dialog, _)| hidden_control_names(automation, cache_req, dialog))
+        .unwrap_or_default();
+
     let browser_tabs = if is_browser_process(&win_info.process_name) {
         collect_browser_tab_elements_from_root(
             automation,
@@ -425,8 +489,45 @@ fn capture_window_snapshot(
         nodes,
         captured_ms: start.elapsed().as_millis() as u64,
         is_sparse: interactive_count < 3,
+        below_fold,
         ..Default::default()
     })
+}
+
+/// Names of up to eight buttons and fields that `dialog` keeps out of view.
+fn hidden_control_names(
+    automation: &IUIAutomation,
+    cache_req: &IUIAutomationCacheRequest,
+    dialog: &IUIAutomationElement,
+) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    unsafe {
+        let Ok(offscreen) = automation.CreatePropertyCondition(
+            UIA_IsOffscreenPropertyId,
+            &windows::core::VARIANT::from(true),
+        ) else {
+            return names;
+        };
+        let Ok(found) = dialog.FindAllBuildCache(TreeScope_Subtree, &offscreen, cache_req) else {
+            return names;
+        };
+        for i in 0..found.Length().unwrap_or(0).min(160) {
+            let Ok(elem) = found.GetElement(i) else { continue };
+            let role = elem.CachedControlType().map_or("custom", |t| control_type_to_short_role(t.0));
+            if !matches!(role, "btn" | "combo" | "edit" | "chk" | "rad") {
+                continue;
+            }
+            let name = elem.CachedName().map(|n| n.to_string()).unwrap_or_default();
+            let name: String = name.trim().chars().take(40).collect();
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+                if names.len() == 8 {
+                    break;
+                }
+            }
+        }
+    }
+    names
 }
 
 fn extract_node(elem: &IUIAutomationElement, idx: usize, win_rect: &Rect) -> Option<(UiNode, Rect)> {
@@ -521,7 +622,7 @@ fn extract_node(elem: &IUIAutomationElement, idx: usize, win_rect: &Rect) -> Opt
         }
         if actions.contains(&UiAction::Toggle) {
             if let Some(t) = get_cached_i32(elem, UIA_ToggleToggleStatePropertyId) {
-                states.push(if t == ToggleState_On.0 { "checked" } else { "unchecked" });
+                states.push(toggle_label(t));
             }
         }
         if actions.contains(&UiAction::Select)
@@ -807,6 +908,23 @@ fn exec_set_value(
     })
 }
 
+fn toggle_label(state: i32) -> &'static str {
+    if state == ToggleState_On.0 {
+        "checked"
+    } else if state == ToggleState_Off.0 {
+        "unchecked"
+    } else {
+        "indeterminate"
+    }
+}
+
+#[test]
+fn mixed_state_is_not_an_unchecked_box() {
+    assert_eq!(toggle_label(ToggleState_Off.0), "unchecked");
+    assert_eq!(toggle_label(ToggleState_On.0), "checked");
+    assert_eq!(toggle_label(2), "indeterminate");
+}
+
 fn exec_toggle(
     cache: &HashMap<String, (IUIAutomationElement, Rect)>,
     id: &str,
@@ -817,10 +935,35 @@ fn exec_toggle(
     unsafe {
         if let Ok(unk) = elem.GetCurrentPattern(UIA_TogglePatternId) {
             if let Ok(pat) = unk.cast::<IUIAutomationTogglePattern>() {
+                let before = pat.CurrentToggleState().context("Read checkbox before toggle")?;
                 pat.Toggle()?;
+                // Chromium can acknowledge Toggle before the updated accessibility
+                // state arrives. Poll the same element without dispatching again.
+                let mut after = pat.CurrentToggleState().ok();
+                for delay in [16, 32, 64, 96] {
+                    if after.is_some_and(|state| state != before) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                    after = pat.CurrentToggleState().ok();
+                }
+                let message = match after {
+                    Some(state) if state != before => {
+                        format!("Toggled {id}: {} -> {}", toggle_label(before.0), toggle_label(state.0))
+                    }
+                    Some(_) => return Err(anyhow!(
+                        "Toggle {id} sent but no state change verified (was {}). Inspect the exact option before saving or retrying.",
+                        toggle_label(before.0)
+                    )),
+                    // Pages often rebuild a control when it changes, which drops the old element.
+                    None => format!(
+                        "Toggle {id} sent (was {}). The control was rebuilt, so confirm its state in the current DOM.",
+                        toggle_label(before.0)
+                    ),
+                };
                 return Ok(UiaActionResult {
                     used_pattern: true,
-                    message: format!("Toggled {}", id),
+                    message,
                     center: Some(rect.center()),
                 });
             }

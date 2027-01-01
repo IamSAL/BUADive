@@ -19,7 +19,7 @@ pub use platform::{independent_score_tap, independent_tap};
 pub use platform::{
     draw_paced, foreground_window_rect, hold_key, hover_point, manage_window_hwnd, mouse_click,
     mouse_drag_cancellable, mouse_drag_drop_tracked, mouse_multi_drag_drop_tracked, mouse_scroll,
-    relative_move, send_hotkey, type_unicode_text, window_tap,
+    relative_move, send_hotkey, shell_covering, type_unicode_text, window_tap,
 };
 
 pub(crate) use platform::key_code;

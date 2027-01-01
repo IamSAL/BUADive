@@ -291,10 +291,11 @@ pub fn can_quick_click_next(
         // Never quick-click inside a modal/sheet transition or when a destructive label is targeted.
         let next_id = next.args.get("id").and_then(|v| v.as_str());
         let next_name = next.args.get("name").and_then(|v| v.as_str());
-        if let Some(node) = snap.find_node(next_id, next_name) {
-            if node.is_protected {
-                return false;
-            }
+        // The next target may only exist after the current dialog closes.
+        // Refresh before resolving it instead of grounding against stale controls.
+        let Some(node) = snap.find_node(next_id, next_name) else { return false };
+        if node.is_protected || !node.is_enabled || !node.is_interactive() {
+            return false;
         }
     }
     true
@@ -805,6 +806,12 @@ mod tests {
             tool: "click".into(),
             args: json!({"id": "e1", "expect_text": "7"}),
         };
+        let mut snap = mk_snap(vec![btn("e1", "7", None)], "Calculator");
+        assert!(!can_quick_click_next(&s1, &s2, Some(&snap)));
+        snap.nodes.push(btn("e2", "Plus", None));
+        assert!(can_quick_click_next(&s1, &s2, Some(&snap)));
+        snap.nodes[1].is_enabled = false;
+        assert!(!can_quick_click_next(&s1, &s2, Some(&snap)));
         assert!(can_quick_click_next(&s1, &s2, None));
         assert!(!can_quick_click_next(&s1, &s_send, None));
         assert!(!can_quick_click_next(&s_checked, &s2, None));

@@ -21,17 +21,29 @@ struct ByokSession {
     turns: Vec<(String, String)>,
 }
 
-/// Accept a gateway root or a pasted chat endpoint consistently across probes and turns.
+/// Accept a gateway root or a pasted `/chat/completions` or `/models` endpoint consistently
+/// across probes and turns, so neither ever becomes a doubled path.
 pub(crate) fn openai_base(raw: &str) -> &str {
     if raw.trim().is_empty() {
         return "https://api.openai.com/v1";
     }
     let base = raw.trim().trim_end_matches('/');
-    let base = base.strip_suffix("/chat/completions").unwrap_or(base);
+    let base = ["/chat/completions", "/models"]
+        .iter()
+        .find_map(|suffix| strip_suffix_ignoring_case(base, suffix))
+        .map_or(base, |root| root.trim_end_matches('/'));
     match base {
         "https://1endpoint.dev" | "https://1endpoint.dev/v1" => "https://1endpoint.dev/api/v1",
         _ => base,
     }
+}
+
+/// `text` without an ASCII `suffix` in any case. Compares bytes, because slicing the text
+/// at that length panics when the cut falls inside a multi-byte character.
+fn strip_suffix_ignoring_case<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
+    let cut = text.len().checked_sub(suffix.len())?;
+    // A match starts the tail with the ASCII byte, so `cut` is a character boundary.
+    text.as_bytes()[cut..].eq_ignore_ascii_case(suffix.as_bytes()).then(|| &text[..cut])
 }
 
 #[test]
@@ -42,6 +54,13 @@ fn normalize_custom_chat_endpoints() {
         assert_eq!(openai_base(raw), "https://1endpoint.dev/api/v1");
     }
     assert_eq!(openai_base("https://example.com/proxy/v1/"), "https://example.com/proxy/v1");
+    assert_eq!(openai_base("https://openrouter.ai/api/v1/Chat/Completions/"), "https://openrouter.ai/api/v1");
+    assert_eq!(openai_base("https://api.groq.com/openai/v1/models"), "https://api.groq.com/openai/v1");
+    // A suffix-sized cut inside "é" must not panic.
+    assert_eq!(openai_base("https://example.com/é/12345"), "https://example.com/é/12345");
+    assert_eq!(normalize_gemini_base("https://example.com/é/1"), "https://example.com/é/1");
+    assert_eq!(normalize_gemini_model("gemini-é"), "gemini-é");
+    assert_eq!(normalize_gemini_model("abcdefé"), "abcdefé");
 }
 
 /// OpenCode's gateway (zen/go) routes by a stable per-conversation session header.
@@ -55,6 +74,72 @@ pub(crate) fn is_opencode_gateway(base: &str) -> bool {
 /// Identifies BUA Dive to gateways that ask clients to send their own user agent.
 pub(crate) fn buadive_user_agent() -> String {
     format!("buadive/{}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Trims whitespace and accidental surrounding quotes when users paste an API key.
+pub(crate) fn clean_api_key(raw: &str) -> &str {
+    raw.trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim()
+}
+
+/// Cleans a Bearer API key, also stripping an accidental leading "Bearer " prefix.
+pub(crate) fn clean_bearer_key(raw: &str) -> &str {
+    let s = clean_api_key(raw);
+    if let Some(rest) = s.get(..7).filter(|p| p.eq_ignore_ascii_case("bearer ")) {
+        let _ = rest;
+        s[7..].trim()
+    } else {
+        s
+    }
+}
+
+/// True when a custom base URL points to this machine (e.g. Ollama, LM Studio),
+/// where no API key is required.
+pub(crate) fn is_local_loopback_url(base: &str) -> bool {
+    reqwest::Url::parse(base)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|h| matches!(h.as_str(), "localhost" | "127.0.0.1" | "0.0.0.0" | "::1" | "[::1]"))
+}
+
+/// True for the official OpenAI API host.
+fn is_official_openai_base(base: &str) -> bool {
+    reqwest::Url::parse(base)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|h| h == "api.openai.com")
+}
+
+/// Third-party OpenAI-compatible gateways often reject `reasoning_effort: "none"`; omit it
+/// on remote non-OpenAI hosts when effort is `None` while keeping it on official OpenAI.
+fn should_send_openai_reasoning_effort(base: &str, effort: ReasoningEffort) -> bool {
+    effort != ReasoningEffort::None || is_official_openai_base(base) || is_local_loopback_url(base)
+}
+
+/// Normalizes a Gemini base URL so pasting `.../v1beta` or `.../v1beta/models` never
+/// produces double `/v1beta/v1beta/models/...` paths.
+pub(crate) fn normalize_gemini_base(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "https://generativelanguage.googleapis.com".to_string();
+    }
+    ["/v1beta/models", "/v1beta", "/v1/models", "/v1"]
+        .iter()
+        .find_map(|suffix| strip_suffix_ignoring_case(trimmed, suffix))
+        .map_or(trimmed, |root| root.trim_end_matches('/'))
+        .to_string()
+}
+
+/// Strips an accidental leading `models/` prefix copied from Gemini's model list.
+pub(crate) fn normalize_gemini_model(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match trimmed.get(..7) {
+        Some(prefix) if trimmed.len() > 7 && prefix.eq_ignore_ascii_case("models/") => {
+            trimmed[7..].trim().to_string()
+        }
+        _ => trimmed.to_string(),
+    }
 }
 
 /// Persistent HTTP/2 keep-alive BYOK client with multi-turn session history, Anthropic prompt
@@ -193,7 +278,7 @@ impl WarmByokClient {
                 self.send_openai(byok, &req, &empty, &session, None).await?
             }
             ProviderKind::AnthropicByok => self.send_anthropic(byok, &req, &empty, None).await?,
-            ProviderKind::FreebuffByok => crate::freebuff::send(byok, &req, &empty).await?,
+            ProviderKind::FreebuffByok => crate::byok::freebuff::send(byok, &req, &empty).await?,
             ProviderKind::GeminiByok => self.send_gemini(byok, &req, &empty, None).await?,
             _ => return Err(anyhow!("not a BYOK provider")),
         };
@@ -234,7 +319,7 @@ impl WarmByokClient {
                 ProviderKind::AnthropicByok => {
                     self.send_anthropic(byok, req, &history, delta_tx.as_ref()).await
                 }
-                ProviderKind::FreebuffByok => crate::freebuff::send(byok, req, &history).await,
+                ProviderKind::FreebuffByok => crate::byok::freebuff::send(byok, req, &history).await,
                 ProviderKind::GeminiByok => {
                     self.send_gemini(byok, req, &history, delta_tx.as_ref()).await
                 }
@@ -269,6 +354,7 @@ impl WarmByokClient {
             raw_text,
             thoughts,
             elapsed_ms: started.elapsed().as_millis() as u64,
+            context: None,
         })
     }
 
@@ -280,11 +366,11 @@ impl WarmByokClient {
         session_id: &str,
         delta_tx: Option<&mpsc::UnboundedSender<TurnDelta>>,
     ) -> Result<(String, String)> {
-        let key = byok.openai_api_key.trim();
-        if key.is_empty() {
+        let base = openai_base(&byok.openai_base_url);
+        let key = clean_bearer_key(&byok.openai_api_key);
+        if key.is_empty() && !is_local_loopback_url(base) {
             return Err(anyhow!("OpenAI API key is empty — set it in Settings"));
         }
-        let base = crate::byok::openai_base(&byok.openai_base_url);
 
         let mut messages: Vec<Value> = Vec::with_capacity(history.len() * 2 + 2);
         if !req.system_prompt.is_empty() {
@@ -312,12 +398,14 @@ impl WarmByokClient {
         }
 
         let mut body = json!({
-            "model": req.model,
+            "model": req.model.trim(),
             "messages": messages,
             "stream": true
         });
         if is_openai_reasoning_model(&req.model) {
-            body["reasoning_effort"] = json!(openai_reasoning_effort(&req.model, req.effort));
+            if should_send_openai_reasoning_effort(&base, req.effort) {
+                body["reasoning_effort"] = json!(openai_reasoning_effort(&req.model, req.effort));
+            }
             if req.effort == ReasoningEffort::None {
                 body["max_completion_tokens"] = json!(byok_max_output_tokens(&req.prompt));
             }
@@ -331,16 +419,18 @@ impl WarmByokClient {
         let mut request = self
             .http
             .post(format!("{}/chat/completions", base))
-            .bearer_auth(key)
             .header("User-Agent", buadive_user_agent())
             .json(&body);
-        if is_opencode_gateway(base) {
+        if !key.is_empty() {
+            request = request.bearer_auth(key);
+        }
+        if is_opencode_gateway(&base) {
             request = request.header("x-opencode-session", session_id);
         }
         let resp = request.send().await?;
         let resp = ensure_success(resp, key).await?;
 
-        read_sse_or_json(resp, SseVendor::OpenAi, delta_tx).await
+        read_sse_or_json(resp, SseVendor::OpenAi, delta_tx, key).await
     }
 
     async fn send_anthropic(
@@ -417,7 +507,7 @@ impl WarmByokClient {
             .await?;
         let resp = ensure_success(resp, key).await?;
 
-        read_sse_or_json(resp, SseVendor::Anthropic, delta_tx).await
+        read_sse_or_json(resp, SseVendor::Anthropic, delta_tx, key).await
     }
 
     async fn send_gemini(
@@ -427,15 +517,11 @@ impl WarmByokClient {
         history: &[(String, String)],
         delta_tx: Option<&mpsc::UnboundedSender<TurnDelta>>,
     ) -> Result<(String, String)> {
-        let key = byok.gemini_api_key.trim();
+        let key = clean_api_key(&byok.gemini_api_key);
         if key.is_empty() {
             return Err(anyhow!("Gemini API key is empty — set it in Settings"));
         }
-        let base = if byok.gemini_base_url.trim().is_empty() {
-            "https://generativelanguage.googleapis.com"
-        } else {
-            byok.gemini_base_url.trim_end_matches('/')
-        };
+        let base = normalize_gemini_base(&byok.gemini_base_url);
 
         let mut contents: Vec<Value> = Vec::with_capacity(history.len() * 2 + 1);
         for (u, a) in history {
@@ -459,11 +545,12 @@ impl WarmByokClient {
             body["system_instruction"] = json!({ "parts": [{ "text": req.system_prompt }] });
         }
 
-        let mut models = self.gemini_models(&req.model, byok.gemini_free_key).into_iter().peekable();
+        let chosen = normalize_gemini_model(&req.model);
+        let mut models = self.gemini_models(&chosen, byok.gemini_free_key).into_iter().peekable();
         let mut refusals: Vec<String> = Vec::new();
         *self.handover.lock().unwrap() = None;
         loop {
-            let model = models.next().unwrap_or_else(|| req.model.clone());
+            let model = models.next().unwrap_or_else(|| chosen.clone());
             let last = models.peek().is_none();
             body["generationConfig"] = gemini_generation_config(&model, req.effort);
             if req.effort == ReasoningEffort::None {
@@ -492,7 +579,7 @@ impl WarmByokClient {
                 refusals.push(format!("{model}: {refusal}"));
                 continue;
             }
-            if model != req.model {
+            if model != chosen {
                 refusals.push(format!("{model} took the turn."));
                 let note = refusals.join("\n");
                 tracing::info!("{note}");
@@ -515,7 +602,7 @@ impl WarmByokClient {
         let answer = async {
             // reqwest errors include the URL, so the key must not be part of it.
             let resp = self.http.post(url).header("x-goog-api-key", key).json(body).send().await?;
-            read_sse_or_json(ensure_success(resp, key).await?, SseVendor::Gemini, Some(&tx)).await
+            read_sse_or_json(ensure_success(resp, key).await?, SseVendor::Gemini, Some(&tx), key).await
         };
         let silence = tokio::time::sleep(patience.unwrap_or_default());
         tokio::pin!(answer, silence);
@@ -657,6 +744,7 @@ async fn read_sse_or_json(
     mut resp: reqwest::Response,
     vendor: SseVendor,
     delta_tx: Option<&mpsc::UnboundedSender<TurnDelta>>,
+    secret: &str,
 ) -> Result<(String, String)> {
     let is_sse = resp
         .headers()
@@ -666,12 +754,16 @@ async fn read_sse_or_json(
 
     if !is_sse {
         let body: Value = resp.json().await?;
+        if let Some(err) = inline_json_error(&body, secret) {
+            return Err(anyhow!("Provider error: {err}"));
+        }
         let text = extract_non_stream_text(&body, vendor);
         return Ok((text, String::new()));
     }
 
     let mut text = String::new();
     let mut thoughts = String::new();
+    let mut stream_error: Option<String> = None;
     // Keep raw bytes until a line is complete: a chunk can end inside a multi-byte character.
     let mut buf: Vec<u8> = Vec::new();
 
@@ -689,6 +781,11 @@ async fn read_sse_or_json(
             let Ok(evt) = serde_json::from_str::<Value>(data) else {
                 continue;
             };
+            if stream_error.is_none() {
+                if let Some(err) = inline_json_error(&evt, secret) {
+                    stream_error = Some(err);
+                }
+            }
             consume_sse_event(&evt, vendor, &mut text, &mut thoughts, delta_tx);
         }
     }
@@ -698,12 +795,77 @@ async fn read_sse_or_json(
     if let Some(data) = tail.trim().strip_prefix("data:").map(str::trim) {
         if !data.is_empty() && data != "[DONE]" {
             if let Ok(evt) = serde_json::from_str::<Value>(data) {
+                if stream_error.is_none() {
+                    if let Some(err) = inline_json_error(&evt, secret) {
+                        stream_error = Some(err);
+                    }
+                }
                 consume_sse_event(&evt, vendor, &mut text, &mut thoughts, delta_tx);
             }
         }
     }
 
+    if text.trim().is_empty() {
+        if let Some(err) = stream_error {
+            return Err(anyhow!("Provider error: {err}"));
+        }
+    }
+
     Ok((text, thoughts))
+}
+
+/// Detects error payloads delivered inside an HTTP 200 JSON or SSE event (common on
+/// OpenRouter, Fireworks, Groq, and Gemini streaming gateways).
+fn inline_json_error(val: &Value, secret: &str) -> Option<String> {
+    let err_val = val.get("error")?;
+    if err_val.is_null() {
+        return None;
+    }
+    let mut detail = extract_error_detail(&val.to_string());
+    if detail.is_empty() {
+        return None;
+    }
+    if !secret.is_empty() && detail.contains(secret) {
+        detail = detail.replace(secret, "[REDACTED]");
+    }
+    Some(detail)
+}
+
+fn extract_openai_content_value(val: &Value) -> String {
+    if let Some(s) = val.as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = val.as_array() {
+        let mut out = String::new();
+        for item in arr {
+            if let Some(s) = item.get("text").and_then(|v| v.as_str()) {
+                out.push_str(s);
+            }
+        }
+        return out;
+    }
+    String::new()
+}
+
+/// Extracts all non-thought text parts from a non-streaming Gemini response so thinking
+/// models never return their internal thought trace as the final JSON answer.
+pub(crate) fn extract_gemini_non_stream_text(resp: &Value) -> String {
+    let Some(parts) = resp
+        .pointer("/candidates/0/content/parts")
+        .and_then(|v| v.as_array())
+    else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for part in parts {
+        if part.get("thought").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        if let Some(txt) = part.get("text").and_then(|v| v.as_str()) {
+            out.push_str(txt);
+        }
+    }
+    out
 }
 
 fn consume_sse_event(
@@ -728,11 +890,12 @@ fn consume_sse_event(
                         }
                     }
                 }
-                if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
+                if let Some(content_val) = delta.get("content") {
+                    let c = extract_openai_content_value(content_val);
                     if !c.is_empty() {
-                        text.push_str(c);
+                        text.push_str(&c);
                         if let Some(tx) = delta_tx {
-                            let _ = tx.send(TurnDelta::Text(c.to_string()));
+                            let _ = tx.send(TurnDelta::Text(c));
                         }
                     }
                 }
@@ -797,29 +960,25 @@ fn extract_non_stream_text(resp: &Value, vendor: SseVendor) -> String {
     match vendor {
         SseVendor::OpenAi => resp
             .pointer("/choices/0/message/content")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
+            .map(extract_openai_content_value)
+            .unwrap_or_default(),
         SseVendor::Anthropic => resp
             .pointer("/content/0/text")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
-        SseVendor::Gemini => resp
-            .pointer("/candidates/0/content/parts/0/text")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
+        SseVendor::Gemini => extract_gemini_non_stream_text(resp),
     }
 }
 
-fn is_openai_reasoning_model(model: &str) -> bool {
+pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
-    m.starts_with("o1")
-        || m.starts_with("o3")
-        || m.starts_with("o4")
-        || m.starts_with("gpt-5")
-        || m.starts_with("gpt-6")
+    let leaf = m.rsplit('/').next().unwrap_or(&m);
+    leaf.starts_with("o1")
+        || leaf.starts_with("o3")
+        || leaf.starts_with("o4")
+        || leaf.starts_with("gpt-5")
+        || leaf.starts_with("gpt-6")
 }
 
 fn byok_max_output_tokens(prompt: &str) -> u32 {
@@ -837,10 +996,13 @@ fn byok_max_output_tokens(prompt: &str) -> u32 {
     }
 }
 
-fn openai_reasoning_effort(model: &str, effort: ReasoningEffort) -> &'static str {
+pub(crate) fn openai_reasoning_effort(model: &str, effort: ReasoningEffort) -> &'static str {
     if effort == ReasoningEffort::None {
+        // These have no "none" level and refuse the request instead of using their lowest.
         let m = model.trim().to_ascii_lowercase();
-        if m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") {
+        if ["o1", "o3", "o4"].iter().any(|p| m.starts_with(p))
+            || ["astra", "gpt-6.1-sol", "gpt-6.2-sol"].iter().any(|p| m.contains(p))
+        {
             return "low";
         }
     }
@@ -907,6 +1069,9 @@ mod tests {
         assert_eq!(openai_reasoning_effort("gpt-5.4-mini", ReasoningEffort::None), "none");
         assert_eq!(openai_reasoning_effort("gpt-6-luna", ReasoningEffort::None), "none");
         assert_eq!(openai_reasoning_effort("o3-mini", ReasoningEffort::None), "low");
+        assert_eq!(openai_reasoning_effort("gpt-6.2-sol", ReasoningEffort::None), "low");
+        assert_eq!(openai_reasoning_effort("gpt-6.3-astra", ReasoningEffort::None), "low");
+        assert_eq!(openai_reasoning_effort("gpt-6-sol", ReasoningEffort::None), "none");
         assert_eq!(gemini_thinking_budget("gemini-2.5-flash", ReasoningEffort::None), Some(0));
         assert_eq!(gemini_thinking_budget("gemini-2.5-pro", ReasoningEffort::None), Some(128));
     }
@@ -1659,5 +1824,48 @@ mod tests {
             assert_eq!(diag, expected_diag, "wrong diagnosis for {provider_name} raw={shown} msg={msg}");
             assert!(msg.contains(expected_hint), "unexpected msg for {provider_name}: {msg} (raw={shown})");
         }
+    }
+
+    #[test]
+    fn normalizes_openai_and_gemini_urls_keys_and_models() {
+        assert_eq!(normalize_gemini_base(""), "https://generativelanguage.googleapis.com");
+        assert_eq!(
+            normalize_gemini_base("https://generativelanguage.googleapis.com/v1beta/"),
+            "https://generativelanguage.googleapis.com"
+        );
+        assert_eq!(
+            normalize_gemini_base("https://proxy.example/v1beta/models"),
+            "https://proxy.example"
+        );
+        assert_eq!(normalize_gemini_model("models/gemini-2.5-flash"), "gemini-2.5-flash");
+        assert_eq!(normalize_gemini_model(" gemini-helium "), "gemini-helium");
+        assert_eq!(clean_api_key(" \"AIza-123\" "), "AIza-123");
+        assert_eq!(clean_bearer_key("Bearer sk-abc123"), "sk-abc123");
+        assert_eq!(clean_bearer_key("'bearer sk-abc123'"), "sk-abc123");
+        assert!(is_local_loopback_url("http://127.0.0.1:11434/v1"));
+        assert!(is_local_loopback_url("http://localhost:1234/v1"));
+        assert!(is_local_loopback_url("http://0.0.0.0:8080/v1"));
+        assert!(!is_local_loopback_url("https://api.openai.com/v1"));
+        assert!(is_openai_reasoning_model("openai/gpt-5.4-mini"));
+        assert!(is_openai_reasoning_model("o3-mini"));
+        assert!(!is_openai_reasoning_model("llama-3.3-70b"));
+        assert!(should_send_openai_reasoning_effort("https://api.openai.com/v1", ReasoningEffort::None));
+        assert!(!should_send_openai_reasoning_effort("https://openrouter.ai/api/v1", ReasoningEffort::None));
+        assert!(should_send_openai_reasoning_effort("https://openrouter.ai/api/v1", ReasoningEffort::Low));
+    }
+
+    #[test]
+    fn gemini_non_stream_text_skips_thought_parts() {
+        let resp = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "thought": true, "text": "thinking..." },
+                        { "text": "{\"action\":\"done\"}" }
+                    ]
+                }
+            }]
+        });
+        assert_eq!(extract_gemini_non_stream_text(&resp), "{\"action\":\"done\"}");
     }
 }

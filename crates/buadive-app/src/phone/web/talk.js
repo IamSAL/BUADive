@@ -39,9 +39,9 @@ export class Voice {
 
 /** One connection to `/api/live`. Its samples are numbered from 0, whatever the microphone's own rate is. */
 export class Line {
-  constructor(rec, { onopen, onpause, onwords, onclose }) {
+  constructor(rec, { held, onopen, onpause, onwords, onclose }) {
     this.rate = rec.rate; this.step = rec.rate / RATE; this.half = Math.ceil(16 * Math.max(1, this.step)); this.filters = new Map(); this.next = 0; this.asked = new Map();
-    const ws = this.ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/live`); ws.binaryType = 'arraybuffer';
+    const ws = this.ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/live${held ? '?held' : ''}`); ws.binaryType = 'arraybuffer';
     ws.onopen = () => { if (this.gone) return; const r = rec.now; if (!r) return this.close(); this.open = true; this.base = this.begin = r.from; this.kept = new Int16Array(0); r.parts.forEach(p => this.feed(p)); onopen(); };
     ws.onmessage = e => {
       if (this.gone) return; const got = JSON.parse(e.data);
@@ -91,16 +91,21 @@ export class Line {
 /** Runs on top of a recording that goes on: `begin` while the recorder has one. */
 export class Live {
   /** `onsentence(message, whole)` gets each one as it ends, `onwords()` hears of a change, `onend(why)` says that it can't go on, `waiting()` lists what was not sent yet. */
-  constructor(rec, { onsentence, onwords, onend, waiting }) { Object.assign(this, { rec, onsentence, onwords, onend, waiting, words: '', on: false, old: new Set() }); rec.onpart = part => this.part(part); }
+  constructor(rec, { onsentence, onwords, onend, waiting }) { Object.assign(this, { rec, onsentence, onwords, onend, waiting, words: '', on: false, held: false, old: new Set() }); rec.onpart = part => this.part(part); }
   get quiet() { return this.on ? (Date.now() - Math.max(this.began, this.rec.voice.heard ?? 0)) / 1000 : 0; }
   begin() {
-    const { rec } = this; this.on = true; this.began = Date.now(); this.words = ''; this.tries = 0; this.since = rec.now.from;
+    const { rec } = this; this.on = true; this.held = false; this.began = Date.now(); this.words = ''; this.tries = 0; this.since = rec.now.from;
     // What was said before the last pause is a message, and what came after it is still being said.
-    const at = rec.voice.last(rec.at, .6 * rec.rate, AFTER * rec.rate); if (at) this.cut(at); this.connect();
+    const at = rec.voice.last(rec.at, .6 * rec.rate, AFTER * rec.rate); if (at) this.cut(at);
+    // A connection from while the button was held knows no sentences.
+    this.unhook(); this.connect();
   }
+  /** Lets the Mac hear a recording that is sent as one while it is made, so that nothing is left to send when it ends. */
+  hold() { this.held = true; this.tries = 0; this.connect(); }
   connect() {
-    clearTimeout(this.again); if (!this.on || this.line) return;
+    clearTimeout(this.again); if (!this.on && !this.held || this.line) return;
     const line = this.line = new Line(this.rec, {
+      held: this.held,
       onopen: () => { this.tries = 0; this.trusted = true; },
       onpause: at => { if (line !== this.line || !this.on) return; this.trusted = true; if (at <= this.rec.at && at - this.rec.now.from >= .4 * this.rec.rate) this.cut(at); },
       onwords: (from, text) => { if (line !== this.line || !this.on || from < this.since - 2) return; if (text) this.rec.voice.heard = Date.now(); this.words = text; this.onwords(); },
@@ -138,11 +143,20 @@ export class Live {
     const { rec } = this, sure = !!(rec.voice.at.length || this.words); rec.trim(this.first()); this.on = false; const { r, whole } = rec.finish();
     const all = whole.then(() => { this.line?.flush(); this.mark(r, r.from, r.from + r.length); this.leave(); }); if (sure) this.onsentence(r, all); else all.then(() => rec.voice.at.length > 2 ? this.onsentence(r) : rec.drop(r));
   }
+  /** Ends a held recording. Once `whole` settles the Mac is asked for it, if it heard all of it. */
+  send() {
+    const { r, whole } = this.rec.finish();
+    return { r, whole: whole.then(() => { const { line } = this; line?.flush(); if (line?.open) r.take = abort => line.take(r.id, r.from, r.from + r.length, abort); this.leave(); }) };
+  }
+  /** Nothing of a held recording is wanted. The Mac lets go of what it heard at once. */
+  cancel() { this.line?.close(); this.line = null; this.leave(); this.rec.cancel(); }
   /** What is left of it when it breaks off, if anything. */
   broken(why) { const { rec } = this; this.on = false; const some = rec.voice.at.length > 2 || this.words; if (some) rec.trim(this.first()); this.leave(); return some ? rec.cut(why) : void rec.cancel(); }
   /** The recording goes on without being sent. */
-  keep() { const { rec } = this; if (!this.on) return; rec.trim(this.words ? this.first() : Math.max(rec.now.from, (rec.voice.at[0] ?? rec.at) - BEFORE * rec.rate)); this.leave(); }
-  leave() { this.on = false; this.words = ''; clearTimeout(this.again); if (this.line) this.old.add(this.line); this.line = null; this.tidy(); }
+  keep() { const { rec } = this; if (!this.on) return; rec.trim(this.words ? this.first() : Math.max(rec.now.from, (rec.voice.at[0] ?? rec.at) - BEFORE * rec.rate)); this.leave(); this.hold(); }
+  leave() { this.on = this.held = false; this.words = ''; this.unhook(); }
+  /** A connection that a message may still need stays open for it. */
+  unhook() { clearTimeout(this.again); if (this.line) this.old.add(this.line); this.line = null; this.tidy(); }
   /** Lets go of a connection once no message needs it. */
   tidy() { if (!this.waiting().some(m => m.take || m.taking)) for (const line of this.old) { line.close(); this.old.delete(line); } }
 }

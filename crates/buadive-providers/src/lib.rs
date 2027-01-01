@@ -1,32 +1,44 @@
-pub mod acp;
+//! Provider layer for BUA Dive.
+//!
+//! Organized by provider class:
+//!   byos/       BYOS — subscription-CLI providers (ACP, Codex app-server, Claude stream, CLI runs)
+//!   byok/       BYOK — API-key providers (OpenAI/Anthropic/Gemini-compatible, Freebuff, Trace Engine)
+//!   decision/   decision models (TypeSafe Jev today; more decision models can be added here)
+//!   local/      offline llama-server packs (Dive-Reflex-0.6B, OneJev-0.8B / Dive-Vision v2.5)
+//!   parsing/    model output / streamed records / RIL -> typed steps and decisions
+//!   discovery/  find CLIs, version checks, live probes, readiness cache
+//!
+//! The flat module names below (`buadive_providers::jev`, `::discovery`, `::onejev`, ...) are the
+//! stable public API for other crates; keep the aliases when moving files between categories.
+
 pub mod byok;
-pub mod claude_stream;
-pub mod cli_runners;
-pub mod cli_version;
-pub mod codex_app;
+pub mod byos;
 pub mod decision;
 pub mod discovery;
 pub mod engine;
-mod freebuff;
-pub mod jev;
-pub mod local_reflex;
-pub mod onejev;
-pub mod readiness;
-pub mod ril;
-pub mod stream_parser;
-pub mod trace_engine;
+pub mod local;
+pub mod parsing;
 pub mod types;
+mod usage;
+
+pub use byos::{acp, claude_stream, cli_runners, codex_app};
+pub use byok::trace_engine;
+pub use decision::jev;
+pub use discovery::{cli_version, readiness};
+pub use local::{local_reflex, onejev};
+pub use parsing::{plan, ril, stream_parser};
 
 pub use cli_runners::test_byok_connection;
 pub use cli_version::{CliVersion, OutdatedCli, check_version};
-pub use decision::{AgentDecision, PlannedStep, extract_decision};
+pub use plan::{AgentDecision, PlannedStep, extract_decision};
 pub use discovery::{clean_provider_env, discover_provider, probe_all_providers, resolve_executable};
 pub use engine::ProviderEngine;
 pub use local_reflex::{
     discover_local_reflex, reflex_pack_dir, LocalReflexClient, LocalReflexReply, LocalReflexStatus,
 };
 pub use onejev::{
-    discover_dive_vision, discover_onejev, onejev_pack_dir, shared_onejev, vision_max_tokens_for,
+    discover_dive_vision, discover_onejev, onejev_pack_dir, parse_backend_log, shared_onejev,
+    vision_max_tokens_for, ServerBackend,
     vision_pack_dir, LiveVisualEyeSummary, OneJevClient, OneJevStatus, VisualCheckResult,
     DIVE_VISION_DISPLAY_NAME, DIVE_VISION_VERSION,
 };
@@ -41,5 +53,5 @@ pub use stream_parser::{
     validate_tool_schema, StreamParseEvent, StreamedAction, StreamingActionParser,
 };
 pub use types::{
-    ChatImage, ModelInfo, ProviderCapabilities, ProviderStatus, TurnDelta, TurnRequest, TurnResponse,
+    ChatImage, ContextFill, ModelInfo, ProviderCapabilities, ProviderStatus, TurnDelta, TurnRequest, TurnResponse,
 };
