@@ -11,10 +11,19 @@ const UP = 86, LEFT = 100, SLACK = 8;
 
 function remembered(key, fallback) { try { return JSON.parse(localStorage.getItem('dive.' + key)) ?? fallback; } catch { return fallback; } }
 function remember(key, value) { try { localStorage.setItem('dive.' + key, JSON.stringify(value)); } catch { /* a private window keeps nothing */ } }
-const prefs = { text: true, aloud: false, awake: true, swap: false, hide: false, pad: true, hinted: false, setup: false, mode: 'tailscale', ...remembered('prefs', {}) };
+const prefs = { text: true, aloud: false, awake: true, swap: false, hide: false, pad: true, land: true, hinted: false, setup: false, mode: 'tailscale', ...remembered('prefs', {}) };
 const setPref = (k, v) => { prefs[k] = v; remember('prefs', prefs); };
 
 const s = { screen: 'loading', state: null, off: false, why: null, rec: null, ready: false, aim: null, n: 0, dx: 0, dy: 0, mine: 0, starting: [], gone: new Set(), all: false, edit: false, away: null, say: null, sayNote: '', unread: null, seen: new Map(), saved: null, tidy: false, pair: null, models: null, live: null, draft: { text: '', fix: '' }, shot: null, shotWhy: null };
+
+/* Control in landscape. An iPhone lets no page turn it, so on an upright phone Control is drawn sideways instead. */
+const sideways = () => prefs.land && (ios || android);
+/** Upright again for the keyboard and for sheets, which the phone draws its own way up. The narrow column beside the picture has no room for larger text. */
+function turn() { app.classList.toggle('turned', sideways() && s.screen === 'live' && innerWidth < innerHeight && measure.probe?.offsetHeight <= 17 && s.live?.kind !== 'signin' && !s.live?.keys && !app.querySelector('dialog[open]')); }
+async function grip(on) { try { on ? await screen.orientation.lock('landscape') : screen.orientation.unlock(); } catch { /* refused: turn() draws it sideways */ } }
+/** Where a finger is as the screen shows it. Only how far it goes matters. */
+const spot = e => app.classList.contains('turned') ? { x: e.clientY, y: -e.clientX } : { x: e.clientX, y: e.clientY };
+
 const thread = () => s.state?.thread ?? { id: null, turns: [] }, last = () => thread().turns.at(-1), busy = () => !!(s.state?.running || inLine().length);
 
 /* Drawing. A part changes only where its markup did, so typing, taps, focus and scrolling survive updates. */
@@ -196,7 +205,7 @@ const views = {
   },
   settings() {
     const alerts = native && notifying();
-    part('list', `<div class="list">${appCard()}${toggle('text', 'Text box', 'Type commands as well as speaking', prefs.text)}${toggle('aloud', 'Read answers aloud', 'On this phone, never on your Mac', prefs.aloud)}${toggle('awake', 'Keep screen on while Dive works', 'So you see when it finishes', prefs.awake)}${s.state?.control && 'VideoDecoder' in window ? '' : toggle('swap', 'Swap ⌘ and ⌥', 'If they are the wrong way round on the live screen', prefs.swap)}${row('model', 'Speech model', esc(s.state?.speech?.label ?? 'Not connected'))}${native ? row('notif', 'Notifications', native.notifications() !== 'on' ? 'Blocked by Android' : alerts.approvals && alerts.finished ? 'Approvals and finished tasks' : alerts.approvals ? 'Approvals only' : alerts.finished ? 'Finished tasks only' : 'Off') : ''}${!native && !installed() && (ios || android) ? row(ios ? 'install' : 'webapp', 'Add to home screen', 'Opens Dive full screen, like an app') : ''}
+    part('list', `<div class="list">${appCard()}${toggle('text', 'Text box', 'Type commands as well as speaking', prefs.text)}${toggle('aloud', 'Read answers aloud', 'On this phone, never on your Mac', prefs.aloud)}${toggle('awake', 'Keep screen on while Dive works', 'So you see when it finishes', prefs.awake)}${ios || android ? toggle('land', 'Control in landscape', 'Turn the phone sideways for a bigger screen', prefs.land) : ''}${s.state?.control && 'VideoDecoder' in window ? '' : toggle('swap', 'Swap ⌘ and ⌥', 'If they are the wrong way round on the live screen', prefs.swap)}${row('model', 'Speech model', esc(s.state?.speech?.label ?? 'Not connected'))}${native ? row('notif', 'Notifications', native.notifications() !== 'on' ? 'Blocked by Android' : alerts.approvals && alerts.finished ? 'Approvals and finished tasks' : alerts.approvals ? 'Approvals only' : alerts.finished ? 'Finished tasks only' : 'Off') : ''}${!native && !installed() && (ios || android) ? row(ios ? 'install' : 'webapp', 'Add to home screen', 'Opens Dive full screen, like an app') : ''}
       <h2 class="grp">Version</h2>${versions()}
       <h2 class="grp">Connected to</h2><div class="li"><span>${esc(s.phone?.mac || 'Your Mac')}<small>${prefs.mode === 'wifi' ? 'On this Wi-Fi only' : 'Over Tailscale, from any network'}</small></span></div><button type="button" class="li" data-act="bye"><span class="danger">Disconnect this phone</span></button></div>`);
   },
@@ -258,7 +267,7 @@ function sides() {
   part('halt', s.rec === 'live' && busy() && !s.off ? '<button type="button" class="tool" data-act="stop"><i class="stopsq"></i>Stop task</button>' : '');
   paint();
 }
-function update() { views[s.screen]?.(); if (sheet?.open && sheet.about) fillMessage(); awake(); }
+function update() { turn(); views[s.screen]?.(); if (sheet?.open && sheet.about) fillMessage(); awake(); }
 
 /* The talk button */
 const rec = new Recorder(why => cut(why));
@@ -368,11 +377,11 @@ function remove(x) { const tried = out.find(x.id)?.tried; s.gone.add(x.id); out.
 app.addEventListener('pointerdown', e => {
   const b = e.target.closest('.talk'); if (!b || b.disabled || e.button) return;
   if (s.rec && s.rec !== 'hold') { from = { send: true }; return; }
-  if (s.rec) return; b.setPointerCapture(e.pointerId); from = { x: e.clientX, y: e.clientY, at: e.timeStamp, id: e.pointerId }; press('hold');
+  if (s.rec) return; b.setPointerCapture(e.pointerId); from = { ...spot(e), at: e.timeStamp, id: e.pointerId }; press('hold');
 });
 app.addEventListener('pointermove', e => {
   if (!from || from.send || e.pointerId !== from.id || s.rec !== 'hold') return;
-  const up = from.y - e.clientY, side = e.clientX - from.x; level();
+  const to = spot(e), up = from.y - to.y, side = to.x - from.x; level();
   if (-side > SLACK && up < -side / 2) { s.aim = 'cancel'; s.n = Math.min(1, -side / LEFT); s.dx = -s.n * 34; }
   // Straight up is Record, also from a thumb that leans a little.
   else if (up >= SLACK) { s.aim = side > up * .2 ? 'live' : 'lock'; s.n = Math.min(1, (up - SLACK) / (UP - SLACK)); s.dx = (s.aim === 'live' ? 24 : -24) * s.n; s.dy = -24 * s.n; }
@@ -473,8 +482,9 @@ async function look() {
 function show(screen) {
   // Live goes on in the other place that has the button.
   if (s.rec && s.screen !== screen && !(s.rec === 'live' && ['main', 'live'].includes(screen))) cut('left');
-  if (s.screen === 'live' && screen !== 'live') { s.live?.screen?.close(); s.live = null; } if (s.screen === 'install' && ios && location.hash) history.replaceState(history.state, '', '/');
+  if (s.screen === 'live' && screen !== 'live') { s.live?.screen?.close(); s.live = null; if (sideways()) grip(false); } if (s.screen === 'install' && ios && location.hash) history.replaceState(history.state, '', '/');
   app.querySelector('dialog')?.close(); zoom.reset(); const moved = s.screen !== screen, first = s.screen === 'loading'; s.screen = screen; s.edit = s.tidy = false; if (screen !== 'main') quiet();
+  if (moved && screen === 'live' && sideways()) grip(true);
   build(screens[screen](), CLASS[screen]); screen === 'live' ? openLive() : update(); load[screen]?.();
   if (moved && !first) ($('h2[tabindex]') ?? $('.scr h1[tabindex]') ?? $('.talk'))?.focus({ preventScroll: true });
 }
@@ -572,7 +582,7 @@ function openSheet(kind, note = '', text = null) {
     : `<h2 id="sheet-t" tabindex="-1" autofocus>Clipboard</h2>${note ? `<p class="bad" role="alert">${esc(note)}</p>` : ''}${kind === 'byhand' ? `<form data-form="paste"><textarea name="text" aria-label="Text to paste on your Mac" placeholder="Paste the text here"></textarea><div class="two"><button class="wb">Paste to Mac</button>${btn('shut', 'gb', 'Cancel')}</div></form>`
       : kind === 'take' ? `<div class="two">${btn('copynow', 'wb', 'Copy')}${btn('shut', 'gb', 'Cancel')}</div>`
         : `<button type="button" class="li" data-act="paste"><span>Paste to Mac<small>Puts the text you copied on this phone where the cursor is</small></span>${I.up}</button><button type="button" class="li" data-act="copy"><span>Copy from Mac<small>Gets the text you last copied on your Mac</small></span>${I.down}</button>`}`;
-  sheet.text = text; sheet.onclose = e => e.target.remove(); sheet.onclick = e => { const b = sheet.getBoundingClientRect(); if (e.target === sheet && (e.clientY < b.top || e.clientX < b.left || e.clientX > b.right)) sheet.close(); }; app.append(sheet); sheet.showModal();
+  sheet.text = text; sheet.onclose = e => { e.target.remove(); turn(); }; sheet.onclick = e => { const b = sheet.getBoundingClientRect(); if (e.target === sheet && (e.clientY < b.top || e.clientX < b.left || e.clientX > b.right)) sheet.close(); }; app.append(sheet); sheet.showModal(); turn();
 }
 let pasting = false;
 async function toMac(text) {
@@ -721,7 +731,7 @@ app.addEventListener('change', e => {
 
 /* The phone around the page */
 function measure() {
-  const v = visualViewport, wide = innerWidth > innerHeight, field = document.activeElement?.matches?.('input:not([type=checkbox]),textarea');
+  turn(); const v = visualViewport, wide = innerWidth > innerHeight, field = document.activeElement?.matches?.('input:not([type=checkbox]),textarea');
   measure.full = measure.wide === wide ? Math.max(measure.full, v.height) : v.height; measure.wide = wide;
   const keyboard = field && v.scale < 1.05 && measure.full - v.height > 120, under = Math.max(0, innerHeight - v.height), set = (k, x) => x == null ? app.style.removeProperty(k) : app.style.setProperty(k, x + 'px');
   set('--h', keyboard ? v.height : null); set('--top', keyboard ? v.offsetTop : null); set('--kb', keyboard ? under : null);

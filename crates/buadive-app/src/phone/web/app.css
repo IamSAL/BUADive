@@ -11,6 +11,9 @@ body { margin:0; overflow:hidden; overscroll-behavior:none; } ::selection { back
 .phone { container:phone / size; position:fixed; left:0; right:0; top:var(--top,0px); height:var(--h,100dvh); overflow:hidden; background:#000; display:flex; flex-direction:column; font-size:1rem; line-height:1.45; caret-color:var(--blue);
   padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
 .phone.kb { padding-bottom:0; }
+/* Control on an upright phone, drawn for a phone turned with its top to the left. */
+.phone.turned { right:auto; top:0; width:100dvh; height:100vw; transform-origin:0 0; transform:translateX(100vw) rotate(90deg); padding:env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left) env(safe-area-inset-top); }
+.turned .toast { top:calc(env(safe-area-inset-right) + 8px); }
 .phone :where(button,.btn) { font:inherit; color:inherit; background:none; border:0; padding:0; cursor:pointer; text-decoration:none; touch-action:manipulation; } .phone button:disabled { cursor:default; }
 .phone :is(button,input,textarea,a):focus-visible { outline:2px solid var(--blue); outline-offset:3px; }
 .phone svg.i { width:24px; height:24px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round; display:block; flex:none; }

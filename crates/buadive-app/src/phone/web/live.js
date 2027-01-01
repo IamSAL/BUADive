@@ -571,6 +571,8 @@ export class LiveScreen {
 
   point(e) {
     const r = this.host.getBoundingClientRect();
+    // Drawn sideways by the page, the view's left edge is the top of its box.
+    if (this.host.closest('.turned')) return { x: e.clientY - r.top, y: r.right - e.clientX };
     return { x: e.clientX - r.left, y: e.clientY - r.top };
   }
 
