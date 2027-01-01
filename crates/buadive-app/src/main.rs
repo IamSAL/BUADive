@@ -215,6 +215,13 @@ enum Commands {
         #[arg(long)]
         out: Option<String>,
     },
+    /// Lets phones use this PC while it is locked. Dive runs this itself, as administrator or as a service
+    #[cfg(windows)]
+    #[command(hide = true)]
+    LockScreen {
+        #[arg(value_parser = ["install", "uninstall", "service", "show"])]
+        what: String,
+    },
     /// Render the Rune UI headlessly to a PNG screenshot for visual inspection
     Snap {
         #[arg(long, default_value = "buadive-ui.png")]
@@ -365,6 +372,8 @@ fn main() -> Result<()> {
             if !quiet && let Err(e) = &result { package::report_error(e); }
             result
         }
+        #[cfg(windows)]
+        Commands::LockScreen { what } => phone::lockscreen::run(&rt, &what),
         Commands::NetCheck => rt.block_on(async {
             let mon = NetworkMonitor::new();
             let snap = mon.probe(true).await;

@@ -4,7 +4,7 @@ use super::net::{Network, Way, hardware_name, real_way};
 use anyhow::{Context, Result, ensure};
 use std::fs::File;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::os::windows::io::{AsRawSocket, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, AsRawSocket, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use tokio::net::TcpSocket;
 use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree};
@@ -45,10 +45,17 @@ pub(super) fn create_private(file: &Path) -> Result<File> {
 
 /// Not the file's owner: for an administrator that may be the whole group.
 fn this_user() -> Result<String> {
+    let mut token = HANDLE::default();
     unsafe {
-        let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
-        let _close = OwnedHandle::from_raw_handle(token.0);
+        user_of(&OwnedHandle::from_raw_handle(token.0))
+    }
+}
+
+/// As Windows writes it in permissions.
+pub(super) fn user_of(token: &OwnedHandle) -> Result<String> {
+    unsafe {
+        let token = HANDLE(token.as_raw_handle());
         let mut size = 0;
         // Only tells the size.
         let _ = GetTokenInformation(token, TokenUser, None, 0, &mut size);

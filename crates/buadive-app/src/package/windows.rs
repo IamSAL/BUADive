@@ -181,6 +181,7 @@ pub fn uninstall(rt: &tokio::runtime::Runtime, quiet: bool) -> Result<()> {
     // A running Dive would share itself with phones again.
     let _alone = crate::instance::claim(&AppConfig::config_path())
         .context("BUA Dive is still running. Quit it from its icon next to the clock, then remove it again.")?;
+    if crate::phone::lockscreen::installed() { crate::phone::lockscreen::change(false)?; }
     stop_copies(folder);
     rt.block_on(crate::phone::forget());
     crate::startup::set_launch_at_startup(false)?;

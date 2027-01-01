@@ -27,6 +27,8 @@ mod control;
 #[cfg(any(windows, test))]
 mod firewall;
 mod live;
+#[cfg(any(windows, test))]
+pub mod lockscreen;
 mod net;
 mod pair;
 #[cfg(windows)]

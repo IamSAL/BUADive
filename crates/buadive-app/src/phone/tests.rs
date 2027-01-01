@@ -158,7 +158,7 @@ impl Mac {
         self._task.spawn(supervise(self.app.clone(), Arc::clone(&self.config), Arc::clone(&self.access), Machine {
             dir: self.dir.clone(), tailscale: vec![self.dir.join(TAILSCALE.0)], tailscale_port: self.port, wifi_port: self.wifi,
             screen_sharing, network: Arc::new(move || network.lock().clone()), published: Mutex::new(None),
-            hello: Arc::new(move |base| {
+            hello: Arc::new(move |base, _| {
                 let known = hellos.lock().get(&base).cloned();
                 Box::pin(async move {
                     let (wait, about) = known?;
@@ -1334,7 +1334,7 @@ async fn computers_of_the_same_user_are_found() {
     assert!(hello.status == 200 && hello.open_to(HOME));
     let about = hello.json();
     assert!(about["dive"] == true && about["name"].as_str().is_some_and(|n| !n.is_empty()) && about["app"]["version"].is_string());
-    assert_eq!(about["os"], if cfg!(target_os = "macos") { "mac" } else { "linux" });
+    assert_eq!(about["os"], if cfg!(target_os = "macos") { "mac" } else if cfg!(windows) { "windows" } else { "linux" });
     assert_eq!(mac.from("https://evil.example", "GET", "/api/hello", "", Value::Null).await.status, 403);
     assert_eq!(mac.call("GET", "/api/computers", "", b"").await.status, 401);
     assert_eq!(mac.call("GET", "/api/computers", &cookie, b"").await.json(), json!({ "computers": [] }));
@@ -1397,9 +1397,24 @@ async fn only_a_short_direct_answer_is_a_hello() {
             let _ = stream.write_all(answer.as_bytes()).await;
             assert!(timeout(Duration::from_millis(200), server.accept()).await.is_err(), "one request only");
         });
-        assert_eq!(net::hello(base).await.is_some(), right, "{status} {}", body.len());
+        assert_eq!(net::hello(base, Vec::new()).await.is_some(), right, "{status} {}", body.len());
         serve.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_computer_is_found_without_tailscales_names() {
+    let server = TcpListener::bind(("127.0.0.1", port())).await.unwrap();
+    // Nobody knows this name.
+    let base = format!("http://office.example.invalid:{}", server.local_addr().unwrap().port());
+    let serve = tokio::spawn(async move {
+        let (mut stream, _) = server.accept().await.unwrap();
+        let _ = stream.read(&mut [0; 1024]).await;
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await;
+    });
+    assert_eq!(net::hello(base.clone(), Vec::new()).await, None);
+    assert_eq!(net::hello(base, vec![[127, 0, 0, 1].into()]).await, Some(json!({})));
+    serve.await.unwrap();
 }
 
 #[tokio::test]
@@ -1427,6 +1442,8 @@ mod fast {
     pub struct Facts {
         pub(super) abandoned: AtomicBool,
         pub(super) locked: AtomicBool,
+        /// Who shows the screen while this one is locked.
+        successor: Mutex<Option<FakeMac>>,
         no_recording: AtomicBool,
         no_access: AtomicBool,
         asking: Mutex<Option<Duration>>,
@@ -1462,7 +1479,7 @@ mod fast {
     impl Default for FakeMac {
         fn default() -> Self {
             Self(Arc::new(Facts {
-                locked: false.into(), abandoned: false.into(), no_recording: false.into(), no_access: false.into(), asking: Mutex::default(), lock_when_typed: false.into(), refused: false.into(), slow: false.into(),
+                locked: false.into(), successor: Mutex::default(), abandoned: false.into(), no_recording: false.into(), no_access: false.into(), asking: Mutex::default(), lock_when_typed: false.into(), refused: false.into(), slow: false.into(),
                 displays: Mutex::new(vec![display(1, 0., 1000.), display(2, -500., 500.)]),
                 cursor: Mutex::new((10., 10.)), said: Mutex::default(), tell: Mutex::default(), running: 0.into(), starts: 0.into(),
                 broken: false.into(), fresh: false.into(), asks: Mutex::default(), size: 100.into(),
@@ -1519,6 +1536,13 @@ mod fast {
             *self.tell.lock() = Some(Arc::clone(&tell));
             self.change();
             Ok(Box::new(FakeCamera(self.clone(), tell, 0)))
+        }
+        fn successor(&self) -> futures_util::future::BoxFuture<'static, Option<Arc<dyn control::Mac>>> {
+            let next = self.successor.lock().clone().map(|next| Arc::new(next) as Arc<dyn control::Mac>);
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                next
+            })
         }
     }
 
@@ -1647,6 +1671,43 @@ mod fast {
             assert!(matches!(fake.said()[1], Event::Key { code: key, down: false, .. } if key == key_code("⌘")));
             set(what, false);
         }
+    }
+
+    #[tokio::test]
+    async fn the_lock_screen_takes_over_on_the_same_line_and_gives_back() {
+        let (mac, cookie) = ready("OnePlus").await;
+        let (pc, lock) = (mac.app.mac.clone(), FakeMac::default());
+        *pc.successor.lock() = Some(lock.clone());
+        *lock.successor.lock() = Some(pc.clone());
+        *lock.displays.lock() = vec![display(1, 0., 800.)];
+        let mut line = showing(&mac, &cookie).await;
+        line.say(json!({ "t": "key", "k": "⇧", "down": true })).await;
+        pc.until("a key is held", |f| !f.said.lock().is_empty()).await;
+
+        set(&pc.locked, true);
+        let (view, key, _) = line.new_view().await;
+        assert!(view["pw"] == 800. && key, "{view}");
+        assert_eq!((pc.running(), lock.running()), (0, 1));
+        assert!(matches!(pc.said()[..], [Event::Key { down: true, .. }, Event::Key { down: false, .. }]), "what was held is let go where it was pressed");
+        line.say(json!({ "t": "text", "s": "secret" })).await;
+        lock.until("it is typed there", |f| !f.said.lock().is_empty()).await;
+        assert!(pc.said().is_empty());
+
+        set(&pc.locked, false);
+        set(&lock.locked, true);
+        assert_eq!(line.new_view().await.0["pw"], 1000.);
+        line.say(json!({ "t": "text", "s": "hello" })).await;
+        pc.until("it is typed here again", |f| !f.said.lock().is_empty()).await;
+        assert_eq!(lock.running(), 0);
+
+        // A phone that comes while it is locked starts there.
+        set(&lock.locked, false);
+        set(&pc.locked, true);
+        showing(&mac, &cookie).await;
+        assert_eq!(lock.starts(), 2);
+        // Nobody may look on when the helper is gone.
+        *pc.successor.lock() = None;
+        assert_eq!(self::line(&mac, &cookie).await.end().await, 4004);
     }
 
     /// The code and reason a phone hears right after opening `path`.

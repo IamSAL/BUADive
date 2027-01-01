@@ -246,6 +246,7 @@ pub(super) fn state(phone: &Phone) -> Value {
         "activity": activity,
         "detail": detail,
         "locked": mac::locked(),
+        "unlockable": cfg!(windows) && unlockable(),
         "thread": current_run(phone, status.running).and_then(|id| threads::one(&phone.harness.traces, &id)).unwrap_or_else(threads::empty),
         "queue": queue,
         "approval": approval.map(|(id, asked)| json!({ "id": id, "action": asked.action, "target": asked.target, "detail": asked.detail })),
@@ -257,6 +258,14 @@ pub(super) fn state(phone: &Phone) -> Value {
         "app": app(),
         "android_version": *ANDROID_VERSION,
     })
+}
+
+/// Whether a phone with Control can use the PC although it is locked.
+fn unlockable() -> bool {
+    #[cfg(windows)]
+    return super::lockscreen::ready();
+    #[cfg(not(windows))]
+    return false;
 }
 
 fn activity(status: &LiveStatus, asking: bool) -> (&'static str, Option<String>) {

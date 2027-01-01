@@ -25,6 +25,8 @@ async function grip(on) { try { on ? await screen.orientation.lock('landscape') 
 /** Where a finger is as the screen shows it. Only how far it goes matters. */
 const spot = e => app.classList.contains('turned') ? { x: e.clientY, y: -e.clientX } : { x: e.clientX, y: e.clientY };
 
+/** Locked, with no lock screen to show here either. A PC needs a helper for that. */
+const shut = state => !!state?.locked && !state.unlockable;
 const thread = () => s.state?.thread ?? { id: null, turns: [] }, last = () => thread().turns.at(-1), busy = () => !!(s.state?.running || inLine().length);
 
 /* The computers this phone may use, in the user's order. `news` is what is known of each: the one on show keeps its own in `s`. */
@@ -205,7 +207,7 @@ const views = {
     const list = thread().turns; if (s.edit && !list.some(t => t.id === s.edit)) s.edit = false;
     const old = $('.log'), before = parts.log?.html, short = e => e ? e.scrollHeight - e.scrollTop - e.clientHeight : 0, gap = short(old), low = s.rec === 'live' && short($('.scr')) < 40;
     part('head', homeHead());
-    const locked = s.state?.locked, pcLocked = locked && windows;
+    const locked = s.state?.locked, pcLocked = shut(s.state) && windows;
     if (!zoomable()) zoom.reset();
     const n = news.get(at()), control = locked ? I.lock + 'Unlock' : I.open + 'Control', named = `aria-label="${locked ? 'Unlock' : 'Control'} ${esc(mac())}"`, corner = (act, name, inner, cls = '') => `<button type="button" class="ctl ${cls}" data-act="${act}" ${name}><span>${inner}</span></button>`;
     const pic = part('pic', s.off ? `<div class="${prefs.hide ? 'putaway' : 'pic'} nopic">${n?.gone && several() ? `<b>This phone was removed</b><span class="why">Someone removed it on ${esc(mac())}. Your other computers still work.</span>` : `<b>Can't reach ${esc(mac())}</b><span class="why">${esc(s.why ?? (several() ? asleep() : reach()))}</span>`}</div>`
@@ -314,7 +316,7 @@ function notice() {
 }
 function lastLine() {
   if (notice()) return notice();
-  if (s.state?.locked && !windows) return (several() ? mac() : 'Mac') + ' locked. Tap Keys to type your password.';
+  if (s.state?.locked && !(windows && shut(s.state))) return (several() ? mac() : device) + ' locked. Tap Keys to type your password.';
   const t = last(), line = inLine(); if (line.length && !s.state?.running) return `${STATUS[line.at(-1).state]}${line.at(-1).you ? ': ' + line.at(-1).you : ''}`;
   return (line.length ? line.length + ' waiting. ' : '') + (t?.dive ?? ((s.state?.running && s.state.detail) || t?.you || ''));
 }
@@ -503,7 +505,7 @@ function take(state) {
   if (state.approval && state.approval.id !== old?.approval?.id) { s.asked = Date.now(); buzz([40, 60, 40]); }
   if (s.screen === 'recent' && old && JSON.stringify([old.running, old.thread.id, old.thread.turns.length]) !== JSON.stringify([state.running, state.thread.id, state.thread.turns.length])) load.recent();
   if (s.live?.screen && JSON.stringify(state.monitors) !== JSON.stringify(old?.monitors)) { if (!monitors().some(m => m.id === s.live.mon) && s.live.mon !== 'all') s.live.mon = monitors()[0]?.id ?? 'all'; s.live.screen.setMonitors(state.monitors, s.live.mon); }
-  s.live?.screen?.setControl(!!state.control, state.locked);
+  s.live?.screen?.setControl(!!state.control, shut(state));
   if (s.screen === 'model' && here() === at() && old && JSON.stringify([old.speech.id, old.speech.download?.id]) !== JSON.stringify([state.speech.id, state.speech.download?.id])) load.model();
   if (back && s.live?.screen && ['live', 'lost'].includes(s.live.kind) && !s.live.screen.retry()) handlers.again();
   if (s.screen === 'loading') enter(); else update();
@@ -726,7 +728,7 @@ async function openLive() {
       onrefused: () => toast("Windows doesn't let Dive click or type in the program in front, because it runs as administrator."),
       name: several() ? mac() : undefined,
     });
-    l.screen.setSwap(prefs.swap); l.screen.setTrackpad(prefs.pad); l.screen.setControl(!!s.state?.control, !!s.state?.locked); l.screen.setMonitors(s.state?.monitors ?? [], l.mon); l.screen.connect();
+    l.screen.setSwap(prefs.swap); l.screen.setTrackpad(prefs.pad); l.screen.setControl(!!s.state?.control, shut(s.state)); l.screen.setMonitors(s.state?.monitors ?? [], l.mon); l.screen.connect();
   } catch (e) { console.warn(e); if (s.live === l) { l.kind = 'broken'; update(); } }
 }
 /** With the fast picture nothing depends on Screen Sharing. */

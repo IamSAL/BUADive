@@ -15,7 +15,7 @@ use std::net::UdpSocket;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
@@ -41,7 +41,7 @@ pub(super) struct Machine {
     pub screen_sharing: Option<SocketAddr>,
     pub network: Arc<dyn Fn() -> Option<Network> + Send + Sync>,
     /// What `/api/hello` says at a base address.
-    pub hello: Arc<dyn Fn(String) -> BoxFuture<'static, Option<Value>> + Send + Sync>,
+    pub hello: Arc<dyn Fn(String, Vec<IpAddr>) -> BoxFuture<'static, Option<Value>> + Send + Sync>,
     pub published: Mutex<Option<(Instant, Problem)>>,
 }
 
@@ -58,7 +58,7 @@ impl Machine {
             wifi_port: 8789,
             screen_sharing: cfg!(target_os = "macos").then(|| SocketAddr::from(([127, 0, 0, 1], 5900))),
             network: Arc::new(network),
-            hello: Arc::new(|base| Box::pin(hello(base))),
+            hello: Arc::new(|base, at| Box::pin(hello(base, at))),
             published: Mutex::new(None),
         }
     }
@@ -162,9 +162,16 @@ async fn tailscale(machine: &Machine) -> Result<Route, Problem> {
     Ok(Route { bind, host, via: Via::Tailscale(login.to_owned()) })
 }
 
+struct Peer {
+    base: String,
+    name: String,
+    at: Vec<IpAddr>,
+    online: bool,
+}
+
 /// The user's other computers in this tailnet: address, name and whether each is online. Those of other
 /// people, also ones they share, are left out.
-async fn peers(machine: &Machine, route: &Route) -> Result<Vec<(String, String, bool)>> {
+async fn peers(machine: &Machine, route: &Route) -> Result<Vec<Peer>> {
     let program = machine.tailscale.iter().find(|p| p.is_file()).context("Tailscale is gone")?;
     let status: Value = serde_json::from_slice(&run(program, &["status", "--json"], HELLO_TIME).await?)?;
     let me = &status["Self"]["UserID"];
@@ -174,14 +181,15 @@ async fn peers(machine: &Machine, route: &Route) -> Result<Vec<(String, String, 
         .filter_map(|peer| {
             let host = peer["DNSName"].as_str()?.trim_end_matches('.').to_ascii_lowercase();
             let name = peer["HostName"].as_str().filter(|name| !name.is_empty()).unwrap_or(host.split('.').next()?);
-            Some((format!("https://{host}:{PUBLIC_PORT}"), name.to_owned(), peer["Online"] == true))
+            let at = peer["TailscaleIPs"].as_array().into_iter().flatten().filter_map(|ip| ip.as_str()?.parse().ok()).collect();
+            Some(Peer { base: format!("https://{host}:{PUBLIC_PORT}"), name: name.to_owned(), at, online: peer["Online"] == true })
         })
-        .filter(|(base, ..)| route.sibling(base)).collect())
+        .filter(|peer| route.sibling(&peer.base)).collect())
 }
 
 /// Whether `page` comes from another computer of the same user.
 pub(super) async fn own(machine: &Machine, route: &Route, page: &str) -> Result<bool> {
-    Ok(peers(machine, route).await?.iter().any(|(base, ..)| base == page))
+    Ok(peers(machine, route).await?.iter().any(|peer| peer.base == page))
 }
 
 /// The user's other computers that run Dive, by name. `old` are those whose Dive can't be added yet.
@@ -192,8 +200,8 @@ pub(super) async fn computers(machine: &Machine, route: &Route) -> Vec<Value> {
         Vec::new()
     });
     let mut asked = JoinSet::new();
-    for (base, host, _) in peers.into_iter().filter(|(.., online)| *online) {
-        let hello = (machine.hello)(base.clone());
+    for Peer { base, name: host, at, .. } in peers.into_iter().filter(|peer| peer.online) {
+        let hello = (machine.hello)(base.clone(), at);
         asked.spawn(async move {
             let about = tokio::time::timeout(HELLO_TIME, hello).await.ok()??;
             if about["old"] == true { return Some(json!({ "base": base, "name": host, "os": null, "old": true })); }
@@ -208,11 +216,16 @@ pub(super) async fn computers(machine: &Machine, route: &Route) -> Vec<Value> {
 }
 
 /// A Dive from before there could be several refuses this as it does everything else, which says it is one.
-pub(super) async fn hello(base: String) -> Option<Value> {
-    static CLIENT: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
-        reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy().build().ok()
-    });
-    let mut answer = CLIENT.as_ref()?.get(format!("{base}/api/hello")).send().await.ok()?;
+///
+/// `at` is where Tailscale says it is: a computer can have Tailscale's names switched off, and then finds none of them.
+pub(super) async fn hello(base: String, at: Vec<IpAddr>) -> Option<Value> {
+    let mut client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy();
+    if !at.is_empty() {
+        let host = reqwest::Url::parse(&base).ok()?.host_str()?.to_owned();
+        // Port 0 stands for the one in the address.
+        client = client.resolve_to_addrs(&host, &at.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect::<Vec<_>>());
+    }
+    let mut answer = client.build().ok()?.get(format!("{base}/api/hello")).send().await.ok()?;
     let status = answer.status().as_u16();
     if ![200, 401].contains(&status) { return None; }
     let mut body = Vec::new();

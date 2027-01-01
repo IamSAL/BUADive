@@ -1,4 +1,5 @@
 //! What a phone needs to control this computer: its picture as H.264, and its mouse and keyboard.
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 #[cfg(any(windows, test))]
@@ -31,7 +32,7 @@ pub use platform::{RealDesk, clock, displays, locked, unused, watch};
 pub use platform::{session_locked, wake_display};
 
 /// What to do with the next picture.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Ask {
     pub key: bool,
     /// Also when nothing changed, for a sharper one.
@@ -75,7 +76,7 @@ pub trait Camera: Send {
 }
 
 /// In global points, which are pixels on Windows. The main display starts at 0, 0.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Display {
     pub id: u32,
     pub main: bool,
@@ -94,7 +95,7 @@ pub fn corner(displays: &[Display]) -> Point {
 }
 
 /// What the phone sees: which displays, and where each of them goes in the picture.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct View {
     /// `None` for all of them.
     pub monitor: Option<u32>,
@@ -109,7 +110,7 @@ pub struct View {
     pub parts: Vec<Part>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Part { pub display: u32, pub x: usize, pub y: usize, pub w: usize, pub h: usize }
 
 impl View {

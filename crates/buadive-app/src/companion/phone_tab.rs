@@ -45,8 +45,10 @@ pub(super) struct PhoneTab {
     wake_picker: SelectState,
     /// The administrator password dialog is open.
     waking: bool,
-    /// The same dialog, for the closed lid.
+    /// The same dialog, for the closed lid, or on a PC for its lock screen.
     allowing: bool,
+    /// Phones can use the PC while it is locked.
+    lock_screen: bool,
     error: Option<String>,
     code: RefCell<Option<(String, u32, Pixels)>>,
 }
@@ -61,6 +63,7 @@ impl Default for PhoneTab {
             wake_picker: SelectState::default(),
             waking: false,
             allowing: false,
+            lock_screen: false,
             error: None,
             code: RefCell::default(),
         }
@@ -132,8 +135,11 @@ impl Watch {
             self.checked = Some(Instant::now());
             let (handle, checking, config) = (self.handle.clone(), Arc::clone(&self.checking), config.clone());
             self.deps.runtime.spawn_blocking(move || {
-                let checks = reachable::checks(&config);
-                handle.update(move |s, _| s.phone.checks = checks);
+                let (checks, lock_screen) = (reachable::checks(&config), lock_screen_helper());
+                handle.update(move |s, _| {
+                    s.phone.checks = checks;
+                    if !s.phone.allowing { s.phone.lock_screen = lock_screen; }
+                });
                 checking.store(false, Ordering::Relaxed);
             });
         }
@@ -280,6 +286,20 @@ impl CompanionState {
         }
     }
 
+    fn toggle_lock_screen(&mut self) {
+        if self.phone.allowing { return; }
+        let on = !self.phone.lock_screen;
+        self.phone.error = None;
+        self.phone.allowing = self.deps.is_some();
+        self.off_thread(move || change_lock_screen_helper(on), move |s, result| {
+            s.phone.allowing = false;
+            match result {
+                Ok(()) => s.phone.lock_screen = on,
+                Err(e) => s.phone.error = Some(format!("Couldn't change control of the locked PC. {e:#}")),
+            }
+        });
+    }
+
     fn wake_time(&self) -> &str {
         self.cfg_snapshot.daily_wake.as_deref().unwrap_or(&self.phone.wake_time)
     }
@@ -318,6 +338,20 @@ impl CompanionState {
             self.settings_page = PAGE_PHONE;
         }
     }
+}
+
+fn lock_screen_helper() -> bool {
+    #[cfg(windows)]
+    return crate::phone::lockscreen::installed();
+    #[cfg(not(windows))]
+    return false;
+}
+
+fn change_lock_screen_helper(_on: bool) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    return crate::phone::lockscreen::change(_on);
+    #[cfg(not(windows))]
+    anyhow::bail!("This works on a PC only.")
 }
 
 fn start_tailscale() -> bool {
@@ -725,6 +759,16 @@ fn away(s: &CompanionState, k: &Kit, overlays: &mut Vec<El>) -> El {
             k,
         )))
         .children(lid)
+        .children(s.phone.control_switches.then(|| toggle_row(
+            "Control this PC while it's locked",
+            if s.phone.allowing { "Answer Windows' question to go on" }
+                else if s.phone.lock_screen { "Phones with Control can see the lock screen and type your password." }
+                else { "Phones with Control can then unlock it with your password. Windows asks for permission once." },
+            s.phone.lock_screen,
+            "sw-lock-screen",
+            |s: &mut CompanionState| s.toggle_lock_screen(),
+            k,
+        )))
         .child(toggle_row(
             login,
             about,

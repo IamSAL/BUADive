@@ -77,6 +77,7 @@ State {
   running: bool, activity: "Ready"|"Starting"|"Reading"|"Thinking"|"Acting"|"Watching"|"Verifying"|"Waiting",
   detail: string|null, thread: Thread,
   locked: bool,                            // on Windows also while a question for permission (UAC) covers the screen
+  unlockable: bool,                        // a locked PC whose lock screen `/api/control` can show, see below
   queue: [{id, you: string|null, state: "hearing"|"waiting"|"failed", reason: "silence"|"stopped"|string|null}],  // oldest first
   control: bool,                           // this phone may use the mouse and keyboard
   approval: {id, action, target, detail}|null,
@@ -208,9 +209,20 @@ Dive's question is a card of its own on the PC, and the phone answers it with `P
 
 ### What a phone can't do
 
-- Unlock the PC. While it is locked, `/api/control` closes with 4004 and messages wait as they do on the Mac, but someone has to sign in at the PC. This is also so after a restart, because Dive only starts once its user has signed in.
+- Unlock the PC without the [lock screen helper](#the-lock-screen-of-a-pc). While it is locked, `/api/control` then closes with 4004, and messages wait as they do on the Mac.
+- Sign in after a restart, because Dive only starts once its user has signed in.
 - Answer Windows' own question for an administrator's permission (UAC). Windows shows it where no ordinary program can see or click. Until someone answers it at the PC, the PC counts as locked.
 - Click or type in windows of programs that run as administrator, such as Task Manager. They are in the picture, but Windows drops the input. Dive notices such a program in front and sends `refused`. Dive itself doesn't run as administrator.
 - Send Ctrl+Alt+Delete or Windows+L, which Windows takes from a real keyboard only. `POST /api/lock` locks the PC.
 
 Claude Code's dictation and Voice Isolation exist on the Mac only.
+
+### The lock screen of a PC
+
+Windows shows its lock screen on a desktop of its own, where only programs of Windows itself can see or click. "Control this PC while it's locked" under Settings, Phone, installs a helper for that. Windows asks for an administrator's permission once. The same switch removes it, and so does uninstalling Dive.
+
+- The service `BUADiveLockScreen1` runs a copy of Dive in `Program Files\BUA Dive Lock Screen`, where only administrators can change it. When a session is locked, it starts that copy as SYSTEM on the lock screen. The copy ends when the session is unlocked.
+- Dive talks to it over a named pipe that only the session's user can open, under a name that only administrators can take. It carries the picture and the input, nothing about phones.
+- Dive decides who may use it: a phone needs Control, as for the unlocked PC. The phone's `/api/control` stays open when the PC is locked or unlocked and only gets another picture. Without the helper it closes with 4004.
+- The helper does nothing while the session isn't locked. So it can't answer Windows' questions for permission (UAC): any program of the user could then allow itself everything.
+- What is typed goes to Windows and is neither kept nor logged.

@@ -1,6 +1,7 @@
 //! The phone's mouse and keyboard. It keeps what is held and lets go of all of it when dropped.
 use super::{Display, corner};
 use crate::input::key_code;
+use serde::{Deserialize, Serialize};
 use std::ops::BitOr;
 
 #[cfg(any(windows, test))]
@@ -8,14 +9,14 @@ pub(super) mod inputs;
 
 pub type Point = (f64, f64);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Button { Left, Right }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Act { Down, Up, Move }
 
 /// Modifier keys that are down.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Flags(u8);
 
 impl Flags {
@@ -45,7 +46,7 @@ impl BitOr for Flags {
 }
 
 /// What the system is told. Positions are its own: the main display starts at 0, 0.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Event {
     /// A move with a button is a drag.
     Mouse { act: Act, button: Option<Button>, at: Point, by: Point, clicks: u8, flags: Flags },

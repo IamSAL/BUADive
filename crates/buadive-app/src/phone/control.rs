@@ -6,6 +6,7 @@ use super::socket::{LOCKED, Phones, REPLACED, close, send};
 use anyhow::{Context, Result};
 use buadive_core::DEVICE;
 use buadive_cursor::remote::{Ask, Button, Camera, Desk, Display, Flow, Hands, Shot, Tell, Unable, View};
+use futures_util::future::BoxFuture;
 use futures_util::{Sink, Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -71,6 +72,8 @@ pub(super) trait Mac: Send + Sync {
     fn desk(&self) -> Box<dyn Desk>;
     /// Takes a moment.
     fn watch(&self, view: &View, rate: u32, tell: Tell) -> Result<Box<dyn Camera>>;
+    /// Who shows the screen instead now that this one is locked, or can't any more. May wait a few seconds.
+    fn successor(&self) -> BoxFuture<'static, Option<Arc<dyn Mac>>> { Box::pin(std::future::ready(None)) }
 }
 
 pub(super) struct ThisMac;
@@ -123,6 +126,9 @@ impl Mac for ThisMac {
         buadive_cursor::remote::wake_display();
         buadive_cursor::remote::watch(view, rate, tell)
     }
+
+    #[cfg(windows)]
+    fn successor(&self) -> BoxFuture<'static, Option<Arc<dyn Mac>>> { Box::pin(super::lockscreen::helper()) }
 }
 
 #[derive(Deserialize)]
@@ -160,7 +166,7 @@ pub(super) async fn serve(
     to_phone: &mut (impl Sink<Message, Error = Error> + Unpin), from_phone: &mut (impl Stream<Item = Result<Message, Error>> + Unpin),
     phone: &str, mac: Arc<dyn Mac>, turns: &Phones,
 ) -> Option<CloseFrame> {
-    if let Some(refused) = refusal(&*mac) { return Some(refused); }
+    let mac = match able(mac).await { Ok(mac) => mac, Err(refused) => return Some(refused) };
     let replaced = turns.take(phone);
     let (out, mut waiting) = unbounded_channel::<Message>();
     let written = Arc::new(AtomicU32::new(0));
@@ -193,6 +199,13 @@ fn refusal(mac: &dyn Mac) -> Option<CloseFrame> {
     if !mac.may_record() { return close(NO_RECORDING, "Dive may not record the screen"); }
     if !mac.may_control() { return close(NO_ACCESS, format!("Dive may not control the {DEVICE}")); }
     None
+}
+
+/// `mac` itself, or whoever shows the screen while it is locked.
+async fn able(mac: Arc<dyn Mac>) -> Result<Arc<dyn Mac>, CloseFrame> {
+    let Some(refused) = refusal(&*mac) else { return Ok(mac) };
+    if !mac.locked() { return Err(refused); }
+    mac.successor().await.filter(|next| refusal(&**next).is_none()).ok_or(refused)
 }
 
 /// Whether this key could answer the question that is open. On a Mac Return denies it, on a PC Y allows it.
@@ -312,7 +325,10 @@ impl Session {
                 // `pump` below does it.
                 _ = repeat.tick(), if self.shown < self.worth && self.repeats < REPEATS => {}
                 _ = check.tick() => {
-                    if let Some(refused) = refusal(&*self.mac) { return Some(refused); }
+                    match able(Arc::clone(&self.mac)).await {
+                        Ok(mac) => if !Arc::ptr_eq(&mac, &self.mac) { self.change(mac); },
+                        Err(refused) => return Some(refused),
+                    }
                     let refused = self.hands.desk.refused();
                     if refused && !self.refused { self.tell(Message::text(json!({ "t": "refused" }).to_string())); }
                     self.refused = refused;
@@ -431,6 +447,14 @@ impl Session {
             self.flow.forget(true);
             self.want_key = true;
         }
+    }
+
+    /// The screen was locked or unlocked. The phone keeps its line and only gets another picture.
+    fn change(&mut self, mac: Arc<dyn Mac>) {
+        self.hands = Hands::new(mac.desk());
+        self.mac = mac;
+        self.starts = 0;
+        if self.show.is_some() && !self.resting { self.start(); }
     }
 
     // ---- the picture ----
