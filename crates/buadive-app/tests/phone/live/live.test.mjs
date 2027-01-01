@@ -65,6 +65,8 @@ async function live(settle = true) {
 /// Where a point of the picture is on the phone, by the browser's own reckoning.
 const where = (x, y) => page.evaluate(([x, y]) => {
   const c = document.querySelector('.vnc-stage canvas'), r = c.getBoundingClientRect();
+  // Drawn sideways, the picture's left edge is the top of its box.
+  if (c.closest('.turned')) return { x: r.right - y * r.width / c.height, y: r.top + x * r.height / c.width, scale: r.height / c.width };
   return { x: r.left + x * r.width / c.width, y: r.top + y * r.height / c.height, scale: r.width / c.width };
 }, [x, y]);
 const point = (type, ...points) => touch.send('Input.dispatchTouchEvent', { type, touchPoints: points.map((p, id) => ({ x: p.x, y: p.y, id })) });
@@ -170,6 +172,20 @@ test('taps click where the finger is: everything, each display, zoomed, turned',
     await call('zoom', false);
     await clicksAt(2000, 1000);
   }
+  assert.deepEqual(problems, []);
+});
+
+test('taps click where the finger is when the page draws the view sideways', async () => {
+  await page.evaluate(() => { const m = document.querySelector('main'); m.className = 'turned'; Object.assign(m.style, { position: 'fixed', left: 0, top: 0, width: '100vh', height: '100vw', transformOrigin: '0 0', transform: 'translateX(100vw) rotate(90deg)' }); });
+  await live();
+  await call('setMonitors', DISPLAYS, 'all');
+  await clicksAt(1000, 700);
+  await clicksAt(5000, 2000);
+  await call('setMonitors', DISPLAYS, 1);
+  await clicksAt(3900, 760);
+  await clicksAt(6700, 2500);
+  await call('zoom', true);
+  await clicksAt(6500, 2400);
   assert.deepEqual(problems, []);
 });
 
