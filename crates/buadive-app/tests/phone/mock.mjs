@@ -66,13 +66,13 @@ export class Mock {
   finish(text = this.reply) { clearTimeout(this.finishing); const turns = this.state.thread.turns; turns[turns.length - 1] = { ...turns.at(-1), dive: text, ok: true }; this.set({ running: false, activity: 'Ready', detail: null, approval: null }); this.next(); }
 
   upgrade(q, socket) {
-    const live = q.url === '/api/live'; socket.on('error', () => {}); if (this.hang) return; if (this.down || this.sockets_down || !this.paired || q.url !== '/api/events' && !(live && this.live.open) || new URL(q.headers.origin ?? 'x:').host !== q.headers.host) return socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+    const held = q.url === '/api/live?held', live = held || q.url === '/api/live'; socket.on('error', () => {}); if (this.hang) return; if (this.down || this.sockets_down || !this.paired || q.url !== '/api/events' && !(live && this.live.open) || new URL(q.headers.origin ?? 'x:').host !== q.headers.host) return socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
     const key = createHash('sha1').update(q.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
-    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${key}\r\n\r\n`); if (live) return this.listen_along(socket); this.sockets.add(socket); socket.on('close', () => this.sockets.delete(socket)); socket.on('data', d => { if ((d[0] & 15) === 8) socket.end(Buffer.from([0x88, 0])); }); frame(socket, JSON.stringify(this.state));
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${key}\r\n\r\n`); if (live) return this.listen_along(socket, held); this.sockets.add(socket); socket.on('close', () => this.sockets.delete(socket)); socket.on('data', d => { if ((d[0] & 15) === 8) socket.end(Buffer.from([0x88, 0])); }); frame(socket, JSON.stringify(this.state));
   }
-  /** `/api/live`. A pause is .6 s in which the sound hardly changes. */
-  listen_along(socket) {
-    const l = { socket, sound: Buffer.alloc(0), from: 0, voiced: 0, last: 0, looked: 0, told: '' }, tell = what => { const send = () => socket.destroyed || frame(socket, JSON.stringify(what)); this.live.late ? setTimeout(send, this.live.late) : send(); };
+  /** `/api/live`. A pause is .6 s in which the sound hardly changes. A `held` recording is only kept. */
+  listen_along(socket, held) {
+    const l = { socket, held, sound: Buffer.alloc(0), from: 0, voiced: 0, last: 0, looked: 0, told: '' }, tell = what => { const send = () => socket.destroyed || frame(socket, JSON.stringify(what)); this.live.late ? setTimeout(send, this.live.late) : send(); };
     if (this.state.locked) return socket.end(Buffer.from([0x88, 2, 4004 >> 8, 4004 & 255])); this.live.lines.push(l); this.live.last = l; let kept = Buffer.alloc(0);
     socket.on('data', d => {
       kept = Buffer.concat([kept, d]);
@@ -85,15 +85,18 @@ export class Mock {
   }
   hears(l, body, tell) {
     const number = body.readUInt32BE(0); if (number !== l.sound.length / 2) { this.live.gap = [number, l.sound.length / 2]; return l.socket.end(Buffer.from([0x88, 2, 1008 >> 8, 1008 & 255])); }
-    l.sound = Buffer.concat([l.sound, body.subarray(4)]);
+    l.sound = Buffer.concat([l.sound, body.subarray(4)]); if (l.held) return;
     for (; (l.looked + 320) * 2 <= l.sound.length; l.looked += 320) {
       let low = 1e9, high = -1e9; for (let i = 0; i < 320; i++) { const v = l.sound.readInt16LE((l.looked + i) * 2); low = Math.min(low, v); high = Math.max(high, v); } if (high - low > 2000) { l.voiced++; l.last = l.looked + 320; }
       if (this.live.pauses && l.voiced > 5 && l.looked + 320 - l.last >= 9600) { tell({ t: 'pause', at: l.from = l.last + 4800 }); l.voiced = 0; l.told = ''; }
     }
     const text = l.voiced > 5 && this.live.words?.(l.voiced / 50, l); if (text && text !== l.told) tell({ t: 'words', from: l.from, text: l.told = text });
   }
-  takes(l, { t, id, from, to }, tell) {
-    this.live.takes.push({ t, id, from, to, line: l }); if (!this.live.answer) return; const no = this.live.answer.status ? this.live.answer : this.state.locked ? { status: 423, error: 'Your Mac is locked. Unlock it, then ask again.' } : this.full(id) ? { status: 429, error: '50 messages are already waiting.' } : from >= to || to * 2 > l.sound.length ? { status: 410, error: 'Your Mac no longer has this part.' } : null;
+  async takes(l, { t, id, from, to }, tell) {
+    this.live.takes.push({ t, id, from, to, line: l }); if (!this.live.answer) return;
+    // What keeps a recording from being sent keeps it from being taken.
+    const fault = this.faults['/api/voice']; if (fault?.wait) { await new Promise(done => setTimeout(done, fault.wait)); if (l.socket.destroyed) return; } if (fault?.drop) return l.socket.destroy();
+    const no = this.live.answer.status ? this.live.answer : fault?.status ? { status: fault.status, error: fault.error } : this.state.locked ? { status: 423, error: 'Your Mac is locked. Unlock it, then ask again.' } : this.full(id) ? { status: 429, error: '50 messages are already waiting.' } : from >= to || to * 2 > l.sound.length ? { status: 410, error: 'Your Mac no longer has this part.' } : null;
     if (no) return tell({ t: 'refused', id, ...no }); const body = l.sound.subarray(from * 2, to * 2); if (!this.taken.has(id)) { this.log.push({ path: 'take', id, body }); this.take({ id, you: null, state: 'hearing' }); this.write(id, body); } tell({ t: 'taken', id });
   }
   async answer(q, r) {

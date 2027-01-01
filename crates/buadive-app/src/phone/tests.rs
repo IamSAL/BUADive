@@ -1713,6 +1713,27 @@ mod talk {
     }
 
     #[tokio::test]
+    async fn a_held_recording_is_taken_whole_and_nobody_listens_before() {
+        let (mac, cookie, ears) = ready().await;
+        let mut phone = Line { socket: mac.socket("/api/live?held", &cookie).await, sent: 0 };
+        // A soft word, a long pause and a loud one: Live would make two sentences of it and doubt the first.
+        for (seconds, loud) in [(1., 1), (0.1, 3000), (1.5, 1), (2., 3000), (0.3, 1)] { phone.sound(&sound(seconds, loud)).await; }
+        assert_eq!(phone.hear(1200).await, None, "no pauses and no words");
+        let end = phone.sent as u64;
+        assert_eq!(phone.take("a", 0, end).await, json!({ "t": "taken", "id": "a" }));
+        let taken = ears.taken.lock().remove(0);
+        assert_eq!((taken.pcm.len() as u64, taken.known.is_none()), (end * 2, true), "with its quiet start");
+        assert_eq!(ears.asked.lock().len(), 0, "the speech model was never asked");
+
+        // Let go of without sending: the Mac has heard it and keeps nothing.
+        let mut phone = Line { socket: mac.socket("/api/live?held", &cookie).await, sent: 0 };
+        phone.sound(&sound(2., 3000)).await;
+        drop(phone);
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!((ears.taken.lock().len(), ears.asked.lock().len()), (0, 0));
+    }
+
+    #[tokio::test]
     async fn words_on_their_way_go_along_with_the_message() {
         let (mac, cookie, ears) = ready().await;
         ears.slow.store(700, Ordering::SeqCst);

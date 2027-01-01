@@ -2,6 +2,9 @@
 //!
 //! The Mac only says where the pauses are and what it understood so far. The phone answers with the
 //! range that is a message, which then waits in the same queue as any other recording.
+//!
+//! With `?held` it is one recording that ends when the button is let go. The Mac only keeps its sound,
+//! so that nothing is left to send by then.
 use super::socket::{LOCKED, Phones, REPLACED, SILENCE, close, send};
 use super::{MAX_BODY, Phone, Reply, actions};
 use buadive_voice::VadEngine;
@@ -180,9 +183,11 @@ impl Ear {
         Some((speech.start..if over { speech.last + TAIL } else { self.judged() }, over))
     }
 
-    /// The same sound without the quiet before its first word. `None` when a part of it isn't here.
-    fn part(&self, from: u64, to: u64) -> Option<Range<u64>> {
+    /// The same sound without the quiet before its first word, unless all of it is `wanted`. `None` when
+    /// a part of it isn't here.
+    fn part(&self, from: u64, to: u64, wanted: bool) -> Option<Range<u64>> {
         if from < self.lost || from >= to || to > self.end() || to <= self.begin { return None; }
+        if wanted { return (from >= self.begin).then_some(from..to); }
         let start = self.speech(from).map(|s| s.start).filter(|start| *start < to);
         Some(start.unwrap_or(from.max(self.begin))..to)
     }
@@ -215,12 +220,12 @@ fn read(frame: &[u8]) -> Option<(u64, Vec<i16>)> {
 /// Stays until the phone leaves. The answer is what to close with.
 pub(super) async fn serve(
     to_phone: &mut (impl Sink<Message, Error = Error> + Unpin), from_phone: &mut (impl Stream<Item = Result<Message, Error>> + Unpin),
-    phone: &str, ears: Arc<dyn Ears>, talking: &Phones,
+    phone: &str, ears: Arc<dyn Ears>, talking: &Phones, held: bool,
 ) -> Option<CloseFrame> {
     if ears.locked() { return close(LOCKED, "The Mac is locked"); }
     let replaced = talking.take(phone);
     tokio::select! {
-        end = Talk::new(ears, phone).run(to_phone, from_phone) => end,
+        end = Talk::new(ears, phone, held).run(to_phone, from_phone) => end,
         _ = replaced => close(REPLACED, "Live was opened again on this phone"),
     }
 }
@@ -238,6 +243,9 @@ struct Preview {
 struct Talk {
     phone: String,
     ears: Arc<dyn Ears>,
+    /// The phone's button ends the message, and a finger that slides away throws it out. So the Mac
+    /// says nothing, writes nothing down before it is asked to, and then takes every sample.
+    held: bool,
     listening: Option<JoinHandle<Option<String>>>,
     preview: Option<Preview>,
     /// When the speech model may be asked again.
@@ -247,8 +255,8 @@ struct Talk {
 }
 
 impl Talk {
-    fn new(ears: Arc<dyn Ears>, phone: &str) -> Self {
-        Self { phone: phone.into(), ears, listening: None, preview: None, again: Instant::now(), shown: (0, String::new()) }
+    fn new(ears: Arc<dyn Ears>, phone: &str, held: bool) -> Self {
+        Self { phone: phone.into(), ears, held, listening: None, preview: None, again: Instant::now(), shown: (0, String::new()) }
     }
 
     async fn run(
@@ -277,7 +285,7 @@ impl Talk {
                             if number != now.end() { return close(REFUSED, "Some sound is missing"); }
                             let (heard, ends) = spawn_blocking(move || { let ends = now.hear(&sound); (now, ends) }).await.ok()?;
                             ear = Some(heard);
-                            say.extend(ends.iter().map(|at| json!({ "t": "pause", "at": at })));
+                            if !self.held { say.extend(ends.iter().map(|at| json!({ "t": "pause", "at": at }))); }
                         }
                         Message::Text(text) => {
                             let Ok(Said::Take { id, from, to }) = serde_json::from_str(&text) else { return close(REFUSED, "Dive didn't understand this phone"); };
@@ -310,7 +318,7 @@ impl Talk {
         if self.ears.knows(id) { return Ok(()); }
         let missing = || Reply::error("410 Gone", "Your Mac no longer has this part of what you said. Send it again.");
         let ear = ear.ok_or_else(missing)?;
-        let part = ear.part(from, to).ok_or_else(missing)?;
+        let part = ear.part(from, to, self.held).ok_or_else(missing)?;
         // A phone whose microphone has another rate can be a sample off, which is a moment of quiet here.
         let same = |p: &&mut Preview| p.part.start == part.start && p.part.end.abs_diff(part.end) <= 1;
         let known = self.preview.as_mut().filter(same).and_then(|p| p.known.take());
@@ -321,6 +329,7 @@ impl Talk {
 
     /// Asks the speech model for the words so far when there is something new and nothing better to do.
     fn listen(&mut self, ear: &Ear) {
+        if self.held { return; }
         let Some((part, over)) = ear.sentence().filter(|_| self.listening.is_none()) else { return };
         if self.preview.as_ref().is_some_and(|p| p.part == part) { return; }
         // Once it seems to be over these may be the final words, so they are worth having at once.
@@ -367,14 +376,14 @@ mod tests {
         let ends: Vec<u64> = said.chunks(1600).flat_map(|part| ear.hear(part)).collect();
         assert_eq!(ends.len(), 1, "{ends:?}");
         assert!((at(3.6) + TAIL..at(3.6) + TAIL + FRAME as u64).contains(&ends[0]), "a little after the last word: {ends:?}");
-        let part = ear.part(0, ends[0]).unwrap();
+        let part = ear.part(0, ends[0], false).unwrap();
         assert!((at(1.) - LEAD - FRAME as u64..=at(1.) - LEAD).contains(&part.start) && part.end == ends[0], "without the quiet before it: {part:?}");
         assert_eq!(ear.pcm(&part).len() as u64, (part.end - part.start) * 2);
         ear.forget(ends[0]);
-        assert!(ear.begin <= ends[0] && ear.part(ends[0] - 1, ear.end()).is_none() && ear.part(0, ends[0]).is_none());
-        let next = ear.part(ends[0], ear.end()).unwrap();
+        assert!(ear.begin <= ends[0] && ear.part(ends[0] - 1, ear.end(), false).is_none() && ear.part(0, ends[0], false).is_none());
+        let next = ear.part(ends[0], ear.end(), false).unwrap();
         assert!(next.start > at(7.), "the click is not part of it: {next:?}");
-        assert!(ear.part(ends[0], ear.end() + 1).is_none());
+        assert!(ear.part(ends[0], ear.end() + 1, false).is_none());
         assert_eq!(ear.sentence().unwrap().0.start, next.start);
     }
 
@@ -386,8 +395,8 @@ mod tests {
         assert_eq!(ends.len(), 1);
         assert!((at(70.)..at(70.3)).contains(&ends[0]), "{ends:?}");
         assert!(ear.sound.len() <= KEPT);
-        assert!(ear.part(0, ends[0]).is_none(), "its start is gone");
-        let part = ear.part(ends[0], ear.end()).unwrap();
+        assert!(ear.part(0, ends[0], false).is_none(), "its start is gone");
+        let part = ear.part(ends[0], ear.end(), false).unwrap();
         assert_eq!(part, ends[0]..ear.end());
     }
 
@@ -396,8 +405,9 @@ mod tests {
         let mut ear = ear();
         for part in [noise(200., 1), noise(2., 3000), noise(2., 1)].concat().chunks(1600) { ear.hear(part); }
         assert_eq!((ear.sound.len(), ear.lost), (KEPT, 0));
-        let part = ear.part(0, ear.cut).unwrap();
+        let part = ear.part(0, ear.cut, false).unwrap();
         assert!(part.start > at(199.) && part.end - part.start < at(3.), "{part:?}");
+        assert!(ear.part(0, ear.cut, true).is_none(), "but not when all of it is wanted");
     }
 
     struct Deaf;
@@ -422,7 +432,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let mut to_phone = sink::drain().sink_map_err(|never| match never {});
         let (mut answers, phones) = (std::pin::pin!(answers), Phones::default());
-        let end = serve(&mut to_phone, &mut answers, "a phone", Arc::new(Deaf), &phones);
+        let end = serve(&mut to_phone, &mut answers, "a phone", Arc::new(Deaf), &phones, false);
         assert!(tokio::time::timeout(Duration::from_secs(3600), end).await.expect("still open").is_none());
         assert_eq!(started.elapsed().as_secs(), 10 * PING.as_secs() + SILENCE.as_secs());
     }

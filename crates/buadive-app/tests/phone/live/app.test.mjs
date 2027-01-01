@@ -310,7 +310,7 @@ test('talking to Dive while the live screen is open', async () => {
   await talk();
   await see('Chrome is open.');
   assert.equal(await page.locator('.last').textContent(), 'Chrome is open.');
-  assert.equal(mock.calls('/api/voice').length, 1);
+  assert.equal(mock.calls('take').length + mock.calls('/api/voice').length, 1);
   assert.equal(mac.watching(), 1);
   assert.deepEqual(await quiet(), []);
 });
