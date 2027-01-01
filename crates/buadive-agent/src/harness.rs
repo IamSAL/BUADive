@@ -649,7 +649,7 @@ impl AgentHarness {
             TraceEvent::new(offset, TraceEventKind::RunStarted,
                 format!("Started ({} · {})", cfg.provider.short_name(), cfg.model), format!("Goal: {}", input.text))
         };
-        self.traces.push_event(&run_id, event);
+        self.traces.push_event(&run_id, event.with_correlation(CorrelationIds { attempt_id: Some(attempt_id), ..Default::default() }));
         self.note_user_words(&run_id, offset, &input);
 
         // Capture initial foreground (or pinned sandbox) UIA DOM (reusing fresh SessionPreparer cache!)
@@ -2922,7 +2922,7 @@ impl AgentHarness {
                 }
             }
             if cfg!(windows) && cfg.pointer_independent_mode {
-                turn_prompt.push_str("Keep the user's mouse free. Prefer named UIA controls, set_value, select, toggle and accessible scroll. Avoid drags, drawing, hover and raw pointer clicks. If a control requires the mouse, report the limitation instead of retrying.\n");
+                turn_prompt.push_str("Keep the user's mouse free. Prefer named UIA controls, set_value, select, toggle and accessible scroll. Avoid drags, drawing, hover and raw pointer clicks. If a control requires the mouse, don't retry: say that Keep my mouse free is on and can be turned off in Settings > Controls. The user's word alone doesn't turn it off, so never ask for that.\n");
             }
             if linux_independent {
                 turn_prompt.push_str("Use named controls when available. For visual targets use click with screen x,y alone. Linux can use an independent touch tap on supported native Hyprland windows without moving the mouse. Avoid dragging, drawing and hover gestures. If a tap is unavailable, do not repeat it or guess using Tab, Enter or Find.\n");

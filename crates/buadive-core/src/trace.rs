@@ -52,6 +52,8 @@ pub struct CorrelationIds {
     pub action_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<u64>,
 }
 
 /// Provenance of any visual frame captured or sent to a model provider (D4.0).

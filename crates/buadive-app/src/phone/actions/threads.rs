@@ -57,15 +57,22 @@ fn turns(run: &RunTrace) -> Vec<Turn> {
     let mut turns: Vec<Turn> = Vec::new();
     let mut now = 0;
     let mut paused: Vec<usize> = Vec::new();
-    let mut attempts = run.metrics.attempts.iter();
-    let mut attempt = None;
+    let all = &run.metrics.attempts;
+    let mut attempts = all.iter();
+    let by_id = |id: u64| all.iter().find(|a| a.attempt_id == id);
+    // Of a long run only the newest events are left, so its first ones can belong to an attempt whose start is gone.
+    let mut attempt = match run.events.iter().find(|ev| starts_attempt(ev)) {
+        _ if run.dropped_events == 0 => None,
+        Some(first) => started(first).and_then(|id| by_id(id - 1)),
+        None => all.last(),
+    };
     let mut result = None;
     for ev in &run.events {
         match ev.kind {
             _ if starts_attempt(ev) => {
                 if let Some(turn) = turns.get_mut(now) { finish(turn, attempt, result.take()); }
                 abandon(&mut turns, &mut paused);
-                attempt = attempts.next();
+                attempt = started(ev).map_or_else(|| attempts.next(), by_id);
             }
             TraceEventKind::RunCompleted => result = Some((ev.content.as_str(), true)),
             TraceEventKind::RunCancelled => result = Some(("Stopped.", false)),
@@ -123,6 +130,10 @@ fn abandon(turns: &mut [Turn], paused: &mut Vec<usize>) {
 fn starts_attempt(ev: &TraceEvent) -> bool {
     ev.kind == TraceEventKind::RunStarted
         || ev.kind == TraceEventKind::WordSteer && ev.title.starts_with("Live continuation")
+}
+
+fn started(ev: &TraceEvent) -> Option<u64> {
+    ev.correlation.as_ref()?.attempt_id
 }
 
 /// `false` while Dive is still working on it. `result` is what the run itself reported.
@@ -273,6 +284,33 @@ mod tests {
         assert_eq!(s.read(), [answered.clone()]);
         s.start(2, "Open mail").end(AttemptOutcome::Incomplete, "speech stream timed out on empty plan").status("Ready", "");
         assert_eq!(s.read(), [answered, turn("Open mail", "Something went wrong. Try again.", Some(false))]);
+    }
+
+    /// Dive keeps only the newest events of a long conversation, but all its answers.
+    #[test]
+    fn answers_stay_with_their_questions_after_old_events_are_dropped() {
+        let ask = |traces: &TraceStore, id: &str, n: usize, steps: usize| {
+            let attempt = traces.start_attempt(id, CorrelationIds::default());
+            traces.push_event(id, TraceEvent::new(0, TraceEventKind::RunStarted, "Started", "").with_correlation(
+                CorrelationIds { attempt_id: Some(attempt), ..Default::default() }));
+            traces.push_event(id, TraceEvent::new(0, TraceEventKind::UserUtterance, "You", format!("Question {n}")));
+            for _ in 0..steps { traces.push_event(id, TraceEvent::new(0, TraceEventKind::ToolResult, "Clicked", "")); }
+            traces.finish_attempt(id, attempt, AttemptOutcome::Completed, 0, Some(format!("Answer {n}")));
+        };
+        // One more step each time moves the cut from before a start, to between it and its question, to after both.
+        for extra in 0..4 {
+            let traces = TraceStore::new();
+            let id = traces.start_run(Script::new().0);
+            for n in 1..=10 { ask(&traces, &id, n, 98); }
+            for _ in 0..extra { traces.push_event(&id, TraceEvent::new(0, TraceEventKind::ToolResult, "Clicked", "")); }
+            let shown = one(&traces, &id).unwrap();
+            let shown = shown["turns"].as_array().unwrap();
+            assert!((5..=6).contains(&shown.len()), "{shown:?}");
+            for turn in shown {
+                assert_eq!(turn["dive"], turn["you"].as_str().unwrap().replace("Question", "Answer"), "cut at {extra}");
+            }
+            assert_eq!(shown.last().unwrap()["you"], "Question 10");
+        }
     }
 
     #[test]
