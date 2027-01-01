@@ -687,7 +687,8 @@ const handlers = {
   sharing: () => { const l = s.live; l.plain = true; l.kind = 'connecting'; update(); l.screen.connect(true); },
   mon: id => { const l = s.live; l.mon = id === 'all' ? id : monitors().find(m => String(m.id) === id).id; if (l.zoom) l.screen.zoom(false); l.screen.setMonitors(s.state.monitors, l.mon); update(); },
   lock: async () => { try { await post('/api/lock'); if (s.live?.zoom) s.live.screen.zoom(false); } catch (e) { toast(e.message); } },
-  again: () => { const l = s.live; if (!l.screen || sharingOff()) return openLive(); l.plain = false; l.kind = 'connecting'; update(); l.screen.connect(); },
+  // The browser remembers a script that failed to load for as long as the page is open.
+  again: () => { const l = s.live; if (l.kind === 'broken') return location.reload(); if (!l.screen || sharingOff()) return openLive(); l.plain = false; l.kind = 'connecting'; update(); l.screen.connect(); },
 };
 async function answer(id, allow, b) {
   // Nobody has read a question that appeared under the finger a moment ago.
