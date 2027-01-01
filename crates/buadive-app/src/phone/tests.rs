@@ -733,14 +733,14 @@ async fn wifi_uses_its_own_certificate_on_the_agreed_network_only() {
     assert!(events.next().await.unwrap().unwrap().is_text());
 
     let mut hold = Vec::new();
-    for _ in 0..40 { hold.push(TcpStream::connect(&host).await.unwrap()); }
+    for _ in 0..MAX_CONNECTIONS_EACH + 16 { hold.push(TcpStream::connect(&host).await.unwrap()); }
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut dropped = 0;
     for stream in &hold {
         let mut byte = [0];
         if matches!(timeout(Duration::from_millis(20), stream.readable()).await, Ok(Ok(()))) && stream.try_read(&mut byte).is_ok_and(|n| n == 0) { dropped += 1; }
     }
-    assert_eq!(dropped, 40 - (MAX_CONNECTIONS_EACH - 1), "the open events count too");
+    assert_eq!(dropped, 17, "the open events count too");
     drop(hold);
 
     *mac.network.lock() = Some(home("café"));
@@ -763,6 +763,17 @@ async fn wifi_uses_its_own_certificate_on_the_agreed_network_only() {
     assert!(status.code.unwrap().url.starts_with(&format!("https://{HOST}/#pair=")));
     assert!(TcpStream::connect(&host).await.is_err(), "one mode at a time");
     assert_eq!(mac.call("GET", "/api/phone", &cookie, b"").await.json()["pin"], Value::Null);
+}
+
+/// One that is refused keeps the live screen from opening.
+#[test]
+fn a_phone_may_load_every_script_of_the_page_at_once() {
+    fn scripts(folder: &std::path::Path) -> usize {
+        std::fs::read_dir(folder).unwrap().map(|file| file.unwrap().path())
+            .map(|path| if path.is_dir() { scripts(&path) } else { path.extension().is_some_and(|e| e == "js").into() }).sum()
+    }
+    let all = scripts(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/phone/web"));
+    assert!((20..MAX_CONNECTIONS_EACH - 10).contains(&all), "{all}");
 }
 
 #[tokio::test]

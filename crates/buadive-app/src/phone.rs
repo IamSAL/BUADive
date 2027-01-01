@@ -46,9 +46,10 @@ const MAX_BODY: usize = 2 * 60 * 16_000 * 2;
 /// For requests from phones that aren't paired yet.
 const MAX_STRANGER_BODY: usize = 4 * 1024;
 const MAX_HEAD: usize = 32 * 1024;
-const MAX_CONNECTIONS: usize = 96;
-/// One device on the Wi-Fi must not be able to keep the others out.
-const MAX_CONNECTIONS_EACH: usize = 24;
+const MAX_CONNECTIONS: usize = 128;
+/// One device on the Wi-Fi must not be able to keep the others out. The live screen loads 60 files at once,
+/// and each connection may take two seconds to close.
+const MAX_CONNECTIONS_EACH: usize = 96;
 const HEAD_TIME: Duration = Duration::from_secs(10);
 const BODY_TIME: Duration = Duration::from_secs(60);
 const REPLY_TIME: Duration = Duration::from_secs(120);
