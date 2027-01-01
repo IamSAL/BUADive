@@ -409,6 +409,9 @@ impl WarmByokClient {
             if req.effort == ReasoningEffort::None {
                 body["max_completion_tokens"] = json!(byok_max_output_tokens(&req.prompt));
             }
+        } else if is_claude(&req.model) {
+            // Newer ones refuse a temperature.
+            if let Some(effort) = claude_effort(&req.model, req.effort) { body["reasoning_effort"] = json!(effort); }
         } else {
             body["temperature"] = json!(0.1);
             if req.effort == ReasoningEffort::None {
@@ -486,8 +489,10 @@ impl WarmByokClient {
             "stream": true,
             "messages": messages
         });
-        if req.effort == ReasoningEffort::None {
+        if req.effort == ReasoningEffort::None && claude_can_stop_thinking(&req.model) {
             body["thinking"] = json!({ "type": "disabled" });
+        } else if let Some(effort) = claude_effort(&req.model, req.effort) {
+            body["output_config"] = json!({ "effort": effort });
         }
         if !req.system_prompt.is_empty() {
             body["system"] = json!([{
@@ -981,6 +986,33 @@ pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
         || leaf.starts_with("gpt-6")
 }
 
+/// The model's own name, which a gateway may put a provider in front of.
+fn model_leaf(model: &str) -> String {
+    model.trim().rsplit('/').next().unwrap_or_default().to_ascii_lowercase()
+}
+
+fn is_claude(model: &str) -> bool {
+    model_leaf(model).starts_with("claude-")
+}
+
+/// Models that always think take the least effort instead of none.
+fn claude_can_stop_thinking(model: &str) -> bool {
+    let model = model_leaf(model);
+    !["fable", "mythos", "opus-5-5", "opus-5-6", "sonnet-5-5", "sonnet-5-6"].iter().any(|name| model.contains(name))
+}
+
+/// `None` for models that refuse to be told.
+fn claude_effort(model: &str, effort: ReasoningEffort) -> Option<&'static str> {
+    let model = model_leaf(model);
+    let older = ["claude-3", "haiku-4", "sonnet-4-5", "sonnet-4-0", "sonnet-4-2", "opus-4-0", "opus-4-1", "opus-4-2"];
+    if older.iter().any(|name| model.contains(name)) { return None; }
+    Some(match effort {
+        ReasoningEffort::None => "low",
+        ReasoningEffort::XHigh if ["opus-4-5", "opus-4-6", "sonnet-4-6"].iter().any(|name| model.contains(name)) => "high",
+        effort => effort.as_str(),
+    })
+}
+
 fn byok_max_output_tokens(prompt: &str) -> u32 {
     let low = prompt.to_ascii_lowercase();
     if low.contains("draw_strokes")
@@ -1074,6 +1106,42 @@ mod tests {
         assert_eq!(openai_reasoning_effort("gpt-6-sol", ReasoningEffort::None), "none");
         assert_eq!(gemini_thinking_budget("gemini-2.5-flash", ReasoningEffort::None), Some(0));
         assert_eq!(gemini_thinking_budget("gemini-2.5-pro", ReasoningEffort::None), Some(128));
+    }
+
+    #[test]
+    fn claude_gets_only_the_efforts_it_takes() {
+        use ReasoningEffort::{High, Low, None as Off, XHigh};
+        for (model, effort, sent) in [
+            ("claude-sonnet-5-6", Low, Some("low")), ("anthropic/claude-opus-5-6", XHigh, Some("xhigh")), ("claude-sonnet-5-6", Off, Some("low")),
+            ("claude-opus-4-6", XHigh, Some("high")), ("claude-opus-4-5-20251101", High, Some("high")),
+            ("claude-haiku-4-5", Low, None), ("claude-sonnet-4-5-20250929", Low, None), ("claude-sonnet-4-20250514", Low, None),
+        ] {
+            assert_eq!(claude_effort(model, effort), sent, "{model}");
+        }
+        assert!(!claude_can_stop_thinking("claude-sonnet-5-6") && claude_can_stop_thinking("claude-haiku-5-5"));
+        assert!(is_claude("anthropic/Claude-Sonnet-5-6") && !is_claude("gpt-5.4-mini"));
+    }
+
+    #[tokio::test]
+    async fn the_chosen_effort_reaches_claude_in_both_formats() {
+        let openai = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+        let anthropic = "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n";
+        let (url, server) = spawn_mock_http(vec![
+            ("text/event-stream", openai.into()), ("text/event-stream", anthropic.into()), ("text/event-stream", anthropic.into()),
+        ]).await;
+        let byok = ByokConfig {
+            openai_base_url: format!("{url}/v1"), openai_api_key: "k".into(), anthropic_base_url: url, anthropic_api_key: "k".into(), ..Default::default()
+        };
+        let client = WarmByokClient::new();
+        for (kind, effort) in [(ProviderKind::OpenAiByok, ReasoningEffort::Low), (ProviderKind::AnthropicByok, ReasoningEffort::Low), (ProviderKind::AnthropicByok, ReasoningEffort::None)] {
+            let req = TurnRequest {
+                system_prompt: "s".into(), prompt: "p".into(), images: Vec::new(), model: "claude-sonnet-5-6".into(), effort, codex_fast: false, new_session: true,
+            };
+            client.send_turn(&kind, &byok, &req, None).await.unwrap();
+        }
+        let sent: Vec<Value> = server.await.unwrap().iter().map(|request| serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap()).collect();
+        assert!(sent[0]["reasoning_effort"] == "low" && sent[0]["temperature"].is_null(), "{}", sent[0]);
+        for body in &sent[1..] { assert!(body["output_config"] == json!({ "effort": "low" }) && body["thinking"].is_null(), "{body}"); }
     }
 
     async fn spawn_mock_http(
