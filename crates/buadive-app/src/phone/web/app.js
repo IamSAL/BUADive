@@ -720,7 +720,7 @@ async function openLive() {
   try {
     const { LiveScreen } = await import('/assets/live.js'); if (s.live !== l) return;
     l.screen = new LiveScreen($('.view'), {
-      onstatus: ({ kind, wrong, weak, locked, why }) => { if (s.live !== l) return; const was = l.kind; l.kind = kind; l.wrong = !!wrong; l.weak = !!weak; l.locked = !!locked; l.why = why; if (kind !== 'live') { if (l.keys) keys(false); l.zoom = false; } update(); if (kind === 'live' && was !== 'live' && prefs.pad && !prefs.hinted) { setPref('hinted', true); say('Slide to move the cursor, tap to click', 5000); } if (kind === 'signin' && was !== 'signin') $(wrong ? '.form [type=password]' : '.form input')?.focus(); },
+      onstatus: ({ kind, wrong, weak, locked, why }) => { if (s.live !== l) return; const was = l.kind; l.kind = kind; l.wrong = !!wrong; l.weak = !!weak; l.locked = !!locked; l.why = why; if (kind !== 'live') { if (l.keys) keys(false); l.zoom = false; } update(); if (kind === 'live' && was !== 'live' && prefs.pad && !prefs.hinted) { setPref('hinted', true); say('Slide to move, 2-finger tap to right-click', 5000); } if (kind === 'signin' && was !== 'signin') $(wrong ? '.form [type=password]' : '.form input')?.focus(); },
       onzoom: on => { if (s.live === l) { l.zoom = on; update(); } },
       onsent: label => { if (s.live === l) say(label); },
       onrefused: () => toast("Windows doesn't let Dive click or type in the program in front, because it runs as administrator."),
@@ -874,7 +874,7 @@ const handlers = {
   },
   copynow: async () => { const { text } = sheet; try { await navigator.clipboard.writeText(text); sheet.close(); toast('Copied to this phone'); } catch { openSheet('clip', "This phone didn't let Dive copy. Allow the clipboard for this page in your browser's settings."); } },
   zoom: () => s.live.screen.zoom(!s.live.zoom), keys: () => keys(!s.live.keys), esc: () => s.live.screen.press('Esc'), space: () => s.live.screen.press('Space'),
-  hand: id => { const on = id === 'pad'; setPref('pad', on); s.live.screen.setTrackpad(on); say(on ? 'Slide to move the cursor, tap to click' : 'Tap where you want to click', 3000); },
+  hand: id => { const on = id === 'pad'; setPref('pad', on); s.live.screen.setTrackpad(on); say(on ? 'Slide to move, 2-finger tap to right-click' : 'Tap to click, 2-finger tap to right-click', 3000); },
   sharing: () => { const l = s.live; l.plain = true; l.kind = 'connecting'; update(); l.screen.connect(true); },
   mon: id => { const l = s.live; l.mon = id === 'all' ? id : monitors().find(m => String(m.id) === id).id; if (l.zoom) l.screen.zoom(false); l.screen.setMonitors(s.state.monitors, l.mon); update(); },
   lock: async () => { try { await post('/api/lock'); if (s.live?.zoom) s.live.screen.zoom(false); } catch (e) { toast(e.message); } },

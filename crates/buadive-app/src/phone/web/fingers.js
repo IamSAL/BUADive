@@ -1,5 +1,7 @@
 // Fingers on the picture: a tap clicks where it lands, holding still picks up.
 const MOVED = 10, PINCHED = 24, DOUBLE_CLICK = 500, SAME_SPOT = 30;
+/// Two fingers that tap: how late the second may land, how long both may stay, and how far each may roll.
+const LATE = 250, TWO_TAP = 500, ROLL = 16;
 export const LEFT = 1, RIGHT = 4;
 /// How a scroll runs on after the fingers left, in pixels and milliseconds.
 const FLING = { from: .25, until: .03, fades: 350, fresh: 60 };
@@ -26,7 +28,7 @@ export class Fingers {
       clearTimeout(this.hold);
       const { apart, ...from } = between([...this.down.values()]);
       // One finger moved something already, so lifting both is not a right click.
-      this.gesture = { kind: this.stillTap(e) ? 'two' : 'spent', from, apart, at: this.gesture?.at };
+      this.gesture = { kind: this.waited(e) ? 'two' : 'spent', from, apart, at: e.timeStamp };
     } else if (this.gesture?.kind !== 'drag') this.gesture = { kind: 'spent' };
   }
 
@@ -52,8 +54,9 @@ export class Fingers {
     if (this.down.size !== 2 || !g?.from) return;
     const { apart, ...now } = between([...this.down.values()]);
     if (g.kind === 'two' || g.kind === 'spent') {
-      if (Math.abs(apart - g.apart) > PINCHED) Object.assign(g, { kind: 'pinch', apart, scale: screen.at.scale, spot: screen.onMac(now) });
-      else if (far(now, g.from) > Math.max(MOVED, Math.abs(apart - g.apart))) {
+      const rolls = g.kind === 'two' && performance.now() - g.at < TWO_TAP;
+      if (Math.abs(apart - g.apart) > (rolls ? 2 * ROLL : PINCHED)) Object.assign(g, { kind: 'pinch', apart, scale: screen.at.scale, spot: screen.onMac(now) });
+      else if (far(now, g.from) > Math.max(rolls ? ROLL : MOVED, Math.abs(apart - g.apart))) {
         g.kind = 'scroll';
         this.scrolls(g.from);
       }
@@ -84,7 +87,7 @@ export class Fingers {
       if (g.kind !== 'two' && g.kind !== 'drag') this.gesture = { kind: 'spent' };
       return;
     }
-    const tap = g.kind === 'two' ? RIGHT : this.stillTap(e) && LEFT;
+    const tap = g.kind === 'two' ? e.timeStamp - g.at < TWO_TAP && RIGHT : this.stillTap(e) && LEFT;
     if (tap) {
       this.tapped(tap, g.from, e);
       this.screen.keys.focus();
@@ -123,6 +126,12 @@ export class Fingers {
     if (this.gesture?.kind === 'drag') this.screen.release();
     this.gesture = null;
     this.down.clear();
+  }
+
+  /// Whether the first finger only rolled until the second landed.
+  waited(e) {
+    const g = this.gesture, [first] = this.down.values();
+    return g?.kind === 'tap' || g?.kind === 'slide' && e.timeStamp - g.at < LATE && far(first, g.from) < ROLL;
   }
 
   // ---- what the trackpad does differently ----

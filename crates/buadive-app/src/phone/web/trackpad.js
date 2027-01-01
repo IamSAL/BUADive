@@ -1,7 +1,7 @@
 // The whole picture as a trackpad: one finger moves the cursor from where it is.
 import { Fingers, LEFT, far } from './fingers.js';
 
-const TAP_AGAIN = 250, TAP = 180, WOBBLE = 10, TWO_TAP = 400;
+const TAP_AGAIN = 250, TAP = 180, WOBBLE = 10;
 /// Finger speed in pixels per millisecond: up to the first the cursor creeps, from the second it flies.
 const CREEP = .05, FLY = 1, BEND = 1.15;
 /// Points for each pixel while creeping, and the part of the pad that crosses the screen while flying.
@@ -29,6 +29,12 @@ export class Trackpad extends Fingers {
       return true;
     }
     return super.stillTap();
+  }
+
+  waited(e) {
+    const waited = super.waited(e), { start } = this.gesture;
+    if (waited && start) this.screen.aim(start);
+    return waited;
   }
 
   held() { this.pickUp(); }
@@ -63,7 +69,6 @@ export class Trackpad extends Fingers {
   scrolls() { /* where the cursor is */ }
 
   tapped(button, at, e) {
-    if (button !== LEFT && e.timeStamp - this.gesture.at > TWO_TAP) return;
     const { screen } = this;
     if (button === LEFT) this.tap = e.timeStamp;
     screen.ring(screen.onView(screen.mouse));
