@@ -29,7 +29,7 @@ pub use flow::Flow;
 pub use hands::{Act, Button, Desk, Event, Flags, Hands, Point};
 pub use platform::{RealDesk, clock, displays, locked, unused, watch};
 #[cfg(windows)]
-pub use platform::{session_locked, wake_display};
+pub use platform::{follow_desktops, session_locked, wake_display};
 
 /// What to do with the next picture.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

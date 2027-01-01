@@ -8,7 +8,7 @@
 use super::{LockScreen, serve};
 use crate::phone::control::{Mac, ThisMac};
 use anyhow::{Context, Result, bail, ensure};
-use buadive_cursor::remote::session_locked;
+use buadive_cursor::remote::{follow_desktops, session_locked};
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
@@ -286,11 +286,11 @@ fn attend(session: u32) {
     }
 }
 
-/// Starts this program once more with the service's rights, where the lock screen is.
+/// Starts this program once more with the service's rights, in the session that is locked.
 fn start(session: u32) -> Result<OwnedHandle> {
     let program = std::env::current_exe()?;
     let mut command: Vec<u16> = format!("\"{}\" lock-screen show\0", program.display()).encode_utf16().collect();
-    let mut desktop: Vec<u16> = "winsta0\\Winlogon\0".encode_utf16().collect();
+    let mut desktop: Vec<u16> = "winsta0\\Default\0".encode_utf16().collect();
     unsafe {
         let (mut own, mut token) = (HANDLE::default(), HANDLE::default());
         OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut own)?;
@@ -315,6 +315,7 @@ async fn show() -> Result<()> {
         if since.elapsed() >= LOCKING { return Ok(()); }
         tokio::time::sleep(LOOK).await;
     }
+    follow_desktops();
     let session = session()?;
     let user = unsafe {
         let mut token = HANDLE::default();

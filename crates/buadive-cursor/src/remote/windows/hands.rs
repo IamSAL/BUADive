@@ -31,6 +31,7 @@ pub struct RealDesk(Inputs);
 
 impl Desk for RealDesk {
     fn post(&mut self, event: Event) {
+        super::follow();
         if let Event::Text(text) = &event {
             for c in text.chars() {
                 send(&typed(c));
@@ -45,12 +46,14 @@ impl Desk for RealDesk {
         if let Some(release) = self.0.sent(&event, &pc, taken) {
             std::thread::spawn(move || loop {
                 std::thread::sleep(AGAIN);
+                super::follow();
                 if !refused_in_front() && send(&[release]) { break; }
             });
         }
     }
 
     fn leaving(&mut self, held: Flags) {
+        super::follow();
         send(&hide(held));
     }
 
@@ -59,6 +62,7 @@ impl Desk for RealDesk {
     }
 
     fn cursor(&self) -> Option<Point> {
+        super::follow();
         crate::input::cursor_pos().map(|(x, y)| (x.into(), y.into()))
     }
 

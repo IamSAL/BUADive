@@ -258,6 +258,7 @@ fn made<T>(make: impl FnOnce(*mut Option<T>) -> windows::core::Result<()>) -> wi
 
 impl Desktop {
     fn open(display: u32) -> Result<Self> {
+        super::follow();
         let place = displays().into_iter().find(|d| d.id == display).context("the display is gone")?;
         let (x, y) = (place.x as i32, place.y as i32);
         let place = RECT { left: x, top: y, right: x + place.w as i32, bottom: y + place.h as i32 };
