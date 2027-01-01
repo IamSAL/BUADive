@@ -126,6 +126,12 @@ Live talk is cut into sentences, and each one becomes an ordinary voice message 
 
 `window.DiveApp`, absent elsewhere: `version()`, `build()`, `notifications()` → `"on"|"off"|"blocked"`, `askNotifications()`, `background()` → bool, `askBackground()`, `openSettings()`, `setAlerts(approvals: bool, finished: bool)`, `alerts()` → JSON `{"approvals","finished"}`, `keepAwake(on: bool)`, `scan()`, `forget()`, and three that replace browser features a WebView lacks: `clipboard()` → the phone's copied text, `speak(text, language)` with a two-letter language, using only voices stored on the phone, `stopSpeaking()`. After any permission question the app calls `window.diveAppChanged?.()`. After `speak` has read everything, or can't, it calls `window.diveAppSpoke?.(ok: bool)`; `stopSpeaking()` and a newer `speak` end it without that call. Every method throws unless the paired Mac's page is loaded, so also after `forget()`.
 
+## Staying unlocked
+
+With "Stay unlocked while a phone is connected" on, a Mac with an open connection from a paired phone, or one that ended less than five minutes ago, keeps its display on and ignores a closed lid. Closing the lid otherwise puts the Mac to sleep, which locks it and then drops the phone. On battery the closed lid only counts when the user chose "Always", and below 20% nothing is held. Locking the Mac by hand still works.
+
+Only root may turn off sleeping with a closed lid. The switch asks for the administrator password once and adds `/etc/sudoers.d/buadive-lid`, which allows `pmset disablesleep 0` and `1` and nothing else. Delete that file to take the permission back. A shell outside Dive turns sleeping on again when Dive quits or crashes, and Dive does so at its next start after a power loss.
+
 ## On a Windows PC
 
 The interface is the same, and `State.system` is `"windows"`. The page is served with `<html data-system="windows">`, so it says PC before the first `State`. It offers Windows keys and never signs in, unlocks or opens `/api/vnc`: 4003 and 4004 on `/api/control` end in a sentence that says what to do at the PC.

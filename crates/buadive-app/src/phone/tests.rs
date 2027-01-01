@@ -897,6 +897,8 @@ async fn a_mac_unlocked_from_a_phone_stays_unlocked() {
         ("phone removed", true, true, true, true),
         ("nobody uses it", true, true, true, true),
         ("macOS closes it", true, true, true, true),
+        ("locks while the phone watches", false, true, true, true),
+        ("a phone is still connected", true, true, true, true),
     ] {
         let cookie = mac.pair(what).await;
         fake.locked.store(locked, Ordering::SeqCst);
@@ -912,6 +914,14 @@ async fn a_mac_unlocked_from_a_phone_stays_unlocked() {
                 sharing.read_exact(&mut vec![0; bytes.len()]).await.unwrap();
             }
         }
+        if what == "locks while the phone watches" {
+            fake.locked.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+        let other = what == "a phone is still connected";
+        mac.access.stay_unlocked(other);
+        let mut line = None;
+        if other { line = Some(mac.socket("/api/events", &cookie).await); }
         if unlocks { fake.locked.store(false, Ordering::SeqCst); }
         phone.close(None).await.unwrap();
         let mut rest = [0; 16];
@@ -923,7 +933,13 @@ async fn a_mac_unlocked_from_a_phone_stays_unlocked() {
             match what {
                 "locks again" => fake.locked.store(true, Ordering::SeqCst),
                 "phone removed" => mac.access.remove(&mac.access.status().devices.last().unwrap().id),
-                "nobody uses it" => fake.abandoned.store(true, Ordering::SeqCst),
+                "nobody uses it" | "locks while the phone watches" => fake.abandoned.store(true, Ordering::SeqCst),
+                "a phone is still connected" => {
+                    fake.abandoned.store(true, Ordering::SeqCst);
+                    let waited = timeout(Duration::from_millis(1800), sharing.read(&mut rest)).await;
+                    assert!(waited.is_err(), "unused, but a phone is connected");
+                    drop(line.take());
+                }
                 _ => { sharing.shutdown().await.unwrap(); }
             }
             assert_eq!(timeout(Duration::from_secs(3), sharing.read(&mut rest)).await.expect(what).unwrap_or(0), 0, "{what}");
@@ -931,6 +947,30 @@ async fn a_mac_unlocked_from_a_phone_stays_unlocked() {
         fake.locked.store(false, Ordering::SeqCst);
         fake.abandoned.store(false, Ordering::SeqCst);
     }
+}
+
+/// A lost network must not count as leaving at once.
+#[tokio::test]
+async fn a_short_drop_still_counts_as_connected() {
+    let mac = Mac::new(PhoneMode::Tailscale);
+    let access = &mac.access;
+    access.stay_unlocked(true);
+    assert!(!access.stays_unlocked(), "no phone yet");
+    let (first, second) = (access.here(), access.here());
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(access.stays_unlocked(), "one is still open");
+    drop(second);
+    assert!(access.stays_unlocked(), "it just dropped");
+    let back = access.here();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(access.stays_unlocked(), "it came back in time");
+    access.stay_unlocked(false);
+    assert!(!access.stays_unlocked(), "the setting is off");
+    access.stay_unlocked(true);
+    drop(back);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!access.stays_unlocked(), "gone for good");
 }
 
 #[cfg(target_os = "macos")]

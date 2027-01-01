@@ -823,6 +823,12 @@ pub struct AppConfig {
     /// Keep this computer from sleeping while the phone page is on
     #[serde(default)]
     pub keep_awake: bool,
+    /// While a phone is connected, this computer neither locks by itself nor sleeps with its lid closed
+    #[serde(default)]
+    pub stay_unlocked: bool,
+    /// The closed lid also on battery, not only when plugged in
+    #[serde(default)]
+    pub closed_lid_on_battery: bool,
     /// Wake this computer every day at this time (`HH:MM`)
     #[serde(default)]
     pub daily_wake: Option<String>,
@@ -898,6 +904,8 @@ impl Default for AppConfig {
             phone_wifi_network: None,
             phone_tip_seen: false,
             keep_awake: false,
+            stay_unlocked: false,
+            closed_lid_on_battery: false,
             daily_wake: None,
             launch_at_startup: false,
             excluded_apps: default_excluded_apps(),

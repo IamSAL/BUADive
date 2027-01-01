@@ -80,6 +80,10 @@ fn battery() -> Option<Battery> {
     windows_battery(status.ACLineStatus, status.BatteryFlag, status.BatteryLifePercent)
 }
 
+pub fn allow_closed_lid() -> Result<()> {
+    bail!("This works on a Mac only.")
+}
+
 pub fn set_daily_wake(_time: Option<&str>) -> Result<()> {
     bail!("Waking up every day works on a Mac only.")
 }

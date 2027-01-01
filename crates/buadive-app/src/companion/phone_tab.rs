@@ -45,6 +45,8 @@ pub(super) struct PhoneTab {
     wake_picker: SelectState,
     /// The administrator password dialog is open.
     waking: bool,
+    /// The same dialog, for the closed lid.
+    allowing: bool,
     error: Option<String>,
     code: RefCell<Option<(String, u32, Pixels)>>,
 }
@@ -58,6 +60,7 @@ impl Default for PhoneTab {
             wake_time: "08:00".into(),
             wake_picker: SelectState::default(),
             waking: false,
+            allowing: false,
             error: None,
             code: RefCell::default(),
         }
@@ -252,6 +255,29 @@ impl CompanionState {
             }
             Err(e) => s.phone.error = Some(format!("Couldn't change opening at login. {e:#}")),
         });
+    }
+
+    fn toggle_stay_unlocked(&mut self) {
+        if self.phone.allowing { return; }
+        self.phone.error = None;
+        if self.cfg_snapshot.stay_unlocked {
+            self.cfg_snapshot.stay_unlocked = false;
+            self.commit_config(true);
+            return;
+        }
+        self.phone.allowing = self.deps.is_some();
+        self.off_thread(reachable::allow_closed_lid, |s, result| s.stay_unlocked_allowed(result));
+    }
+
+    fn stay_unlocked_allowed(&mut self, result: anyhow::Result<()>) {
+        self.phone.allowing = false;
+        match result {
+            Ok(()) => {
+                self.cfg_snapshot.stay_unlocked = true;
+                self.commit_config(true);
+            }
+            Err(e) => self.phone.error = Some(format!("Couldn't turn on staying unlocked. {e:#}")),
+        }
     }
 
     fn wake_time(&self) -> &str {
@@ -659,10 +685,22 @@ fn wake(s: &CompanionState, k: &Kit, overlays: &mut Vec<El>) -> El {
 fn away(s: &CompanionState, k: &Kit, overlays: &mut Vec<El>) -> El {
     let (login, about) = if cfg!(windows) { ("Start with Windows", "Phones can connect once you have signed in.") }
         else { ("Open Dive at login", "And reopen it if it stops.") };
+    let stays = cfg!(target_os = "macos") && s.cfg_snapshot.stay_unlocked;
+    let lid = stays.then(|| row().w_full().py(4.0).gap(12.0).items_center().flex_wrap()
+        .child(col().grow(1.0).shrink().min_w(0.0).gap(2.0)
+            .child(text("With the lid closed").font(inter_style(13.0, 500.0).lh(16.0)).color(text_primary()))
+            .child(text(if s.cfg_snapshot.closed_lid_on_battery { "On battery until it is at 20%. Don't carry it in a bag." } else { "On battery it sleeps and locks." })
+                .font(inter_style(11.5, 400.0).lh(15.0)).color(text_dim()).wrap()))
+        .child(SegmentedControl::new(&["Plugged in", "Always"], Some(usize::from(s.cfg_snapshot.closed_lid_on_battery)))
+            .key("closed-lid").fit().on_pick(|s: &mut CompanionState, at, _| {
+                s.cfg_snapshot.closed_lid_on_battery = at == 1;
+                s.commit_config(true);
+            }).build(k)));
     section_card("While you're away", col().w_full().gap(10.0)
         .child(toggle_row(
             &format!("Keep this {DEVICE} awake"),
-            "The screen still turns off and locks. The lid must stay open.",
+            if stays { "Also when no phone is connected. Then the screen still turns off and locks." }
+                else { "The screen still turns off and locks. The lid must stay open." },
             s.cfg_snapshot.keep_awake,
             "sw-keep-awake",
             |s: &mut CompanionState| {
@@ -671,6 +709,17 @@ fn away(s: &CompanionState, k: &Kit, overlays: &mut Vec<El>) -> El {
             },
             k,
         ))
+        .children(cfg!(target_os = "macos").then(|| toggle_row(
+            "Stay unlocked while a phone is connected",
+            if s.phone.allowing { "Waiting for your password" }
+                else if stays { "Anyone at this Mac can use it meanwhile." }
+                else { "Also with the lid closed. Anyone at this Mac can use it meanwhile. Asks for your password once." },
+            stays,
+            "sw-stay-unlocked",
+            |s: &mut CompanionState| s.toggle_stay_unlocked(),
+            k,
+        )))
+        .children(lid)
         .child(toggle_row(
             login,
             about,
@@ -714,9 +763,12 @@ pub(super) fn preview(s: &mut CompanionState, state: &str) {
         "failed" => problem(s, Problem::Failed(format!("Another program on this {DEVICE} already uses port 8788."))),
         "picker" => s.phone.wake_picker.open(),
         "waking" => s.phone.waking = true,
+        "unlocked" => s.cfg_snapshot.stay_unlocked = true,
+        "allowing" => s.phone.allowing = true,
         "starting" => s.phone.status.code = None,
         "full" => {
             s.cfg_snapshot.keep_awake = true;
+            (s.cfg_snapshot.stay_unlocked, s.cfg_snapshot.closed_lid_on_battery) = (true, true);
             s.cfg_snapshot.daily_wake = Some("07:00".into());
             s.phone.error = Some("The wake time didn't change. The administrator password wasn't given.".into());
             s.phone.checks = vec![
@@ -740,8 +792,8 @@ pub(super) fn preview(s: &mut CompanionState, state: &str) {
 mod tests {
     use super::*;
 
-    const STATES: [&str; 15] = ["", "asking", "off", "risk", "wifi", "moved", "offline", "missing", "stopped", "failed",
-        "starting", "full", "picker", "waking", "unknown"];
+    const STATES: [&str; 17] = ["", "asking", "off", "risk", "wifi", "moved", "offline", "missing", "stopped", "failed",
+        "starting", "full", "picker", "waking", "unlocked", "allowing", "unknown"];
 
     fn window(state: &'static str, size: (f32, f32)) -> rune::Runtime<CompanionState> {
         let mut rt = App::new(AppSpec::new("Phone tab test", size, CompanionState::preview_demo, view))
@@ -888,6 +940,25 @@ mod tests {
         assert_eq!(on(&rt), [false, true, false, false, false], "a phone's task can't turn it on");
         click(&mut rt, "phone-control-1");
         assert_eq!(on(&rt), [false; 5], "turning it off always works");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn staying_unlocked_waits_for_the_password_and_then_offers_the_lid() {
+        let mut rt = window("", (1140.0, 1100.0));
+        assert!(rt.find("closed-lid").is_none());
+        rt.update(|s, _| s.stay_unlocked_allowed(Err(anyhow::anyhow!("Cancelled, so nothing changed."))));
+        settle(&mut rt);
+        assert!(!rt.state.cfg_snapshot.stay_unlocked && shows(&rt, "Cancelled"));
+        rt.update(|s, _| s.stay_unlocked_allowed(Ok(())));
+        settle(&mut rt);
+        assert!(rt.state.cfg_snapshot.stay_unlocked && !rt.state.cfg_snapshot.closed_lid_on_battery);
+        assert!(shows(&rt, "On battery it sleeps and locks."));
+        rt.click_by_role("radio", "Always");
+        settle(&mut rt);
+        assert!(rt.state.cfg_snapshot.closed_lid_on_battery && shows(&rt, "until it is at 20%"));
+        click(&mut rt, "sw-stay-unlocked");
+        assert!(!rt.state.cfg_snapshot.stay_unlocked, "off needs no password");
     }
 
     #[test]

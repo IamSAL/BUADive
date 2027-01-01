@@ -2,7 +2,9 @@
 use buadive_core::DEVICE;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+#[cfg(any(windows, test))]
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+#[cfg(any(windows, test))]
 use std::time::Duration;
 
 #[cfg(target_os = "macos")]
@@ -11,7 +13,7 @@ mod platform;
 #[cfg(windows)]
 #[path = "reachable/windows.rs"]
 mod platform;
-pub use platform::{apply, checks, set_daily_wake};
+pub use platform::{allow_closed_lid, apply, checks, set_daily_wake};
 
 /// On battery at this charge or less the computer may sleep, so it does not run flat.
 const LOW_BATTERY: u8 = 20;
@@ -31,7 +33,9 @@ fn bad(text: impl Into<String>) -> Check {
     Check { ok: false, text: text.into() }
 }
 
-/// `start` keeps the computer awake for as long as what it returns exists.
+/// `start` keeps the computer awake for as long as what it returns exists. The Mac has its own, which
+/// also follows the phone.
+#[cfg(any(windows, test))]
 fn keep_awake<A>(wanted: Receiver<bool>, every: Duration, battery: impl Fn() -> Option<Battery>, start: impl Fn() -> Option<A>) {
     let (mut on, mut awake) = (false, None);
     loop {
