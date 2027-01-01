@@ -22,8 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::Owned;
 
-/// Some editors lose characters that come faster.
-const PACE: Duration = Duration::from_millis(1);
+/// Notepad on Windows 11 loses or repeats characters that come faster. On a slow PC 8 ms failed in half
+/// of the tries and 16 in none.
+const PACE: Duration = Duration::from_millis(16);
 /// How often a release that Windows refused is tried again.
 const AGAIN: Duration = Duration::from_millis(500);
 

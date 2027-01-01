@@ -56,7 +56,7 @@ const WAITING: u32 = 3;
 /// Someone who was typing or about to click needs this long to see that a question opened on the Mac.
 const NOTICE: Duration = Duration::from_millis(1500);
 /// Characters typed before the lock is looked at again.
-const TYPED: usize = 500;
+const TYPED: usize = 50;
 const SIZES: std::ops::RangeInclusive<u32> = 320..=4096;
 
 /// The Mac as this needs it. Tests bring their own.
@@ -332,6 +332,8 @@ impl Session {
                                 Ok(said) => self.hear(said),
                                 Err(e) => tracing::debug!("A phone sent something unknown: {e}"),
                             }
+                            // Typing a long text takes a while, and the phone wasn't heard meanwhile.
+                            there = Instant::now();
                         }
                         Message::Ping(_) | Message::Pong(_) => {}
                         _ => return None,
