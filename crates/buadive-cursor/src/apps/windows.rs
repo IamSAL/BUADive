@@ -224,6 +224,10 @@ pub(super) fn shell_execute(target: &str, args: Option<&str>) -> Result<()> {
             SW_SHOWNORMAL,
         )
     };
+    // No such file or folder.
+    if matches!(res.0 as isize, 2 | 3) {
+        return Err(anyhow!("'{target}' isn't installed on this PC, or has another name. Don't try to open it again. Use another app that can do this and tell the user, or ask."));
+    }
     if (res.0 as isize) <= 32 {
         return Err(anyhow!(
             "ShellExecuteW failed for '{}' (code {})",
