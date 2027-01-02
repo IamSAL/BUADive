@@ -300,6 +300,8 @@ For a stable release, update the workspace version and lockfile, push to main, t
 - [Whisper Small Sindhi](https://huggingface.co/sahillatif0/whisper-small-sindhi-gguf), contributed by Sahillatif0.
 - TinyASR, by Telegram.
 
+The list of ordinary English words that **My words** leaves alone comes from [SCOWL](http://wordlist.aspell.net/), see `crates/buadive-voice/assets/english-LICENSE.txt`.
+
 ## License
 
 [MIT](LICENSE)

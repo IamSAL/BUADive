@@ -30,6 +30,8 @@ impl CorrectionOutcome {
 #[derive(Clone, Default)]
 pub struct ContextSpeechCorrector {
     ctx: Arc<RwLock<CorrectionContext>>,
+    /// The user's own words: what was heard, and what it should be.
+    personal: Arc<RwLock<Vec<(String, String)>>>,
 }
 
 const BUILTIN_HOMOPHONES: &[(&str, &str)] = &[
@@ -90,6 +92,10 @@ impl ContextSpeechCorrector {
         self.ctx.write().installed_apps = apps;
     }
 
+    pub fn set_personal_words(&self, fixes: Vec<(String, String)>) {
+        *self.personal.write() = fixes.into_iter().map(|(heard, word)| (heard.to_ascii_lowercase(), word)).collect();
+    }
+
     pub fn correct(&self, raw: &str) -> CorrectionOutcome {
         self.correct_with(raw, true)
     }
@@ -133,13 +139,22 @@ impl ContextSpeechCorrector {
         // (e.g. "sayOpenAI" -> "say OpenAI") without altering quoted literals.
         let spaced = split_stuck_verb_brand(&original);
 
+        // Names are spelled the same in a dictated message.
+        let mut applied = Vec::new();
+        let mut spaced = spaced;
+        for (from, to) in self.personal.read().iter() {
+            if let Some(updated) = replace_phrase_ci(&spaced, from, to) {
+                applied.push((from.clone(), to.clone()));
+                spaced = updated;
+            }
+        }
+
         // Split into editable command prefix and protected dictated/quoted tail!
         let protected_start = protected_payload_start(&spaced);
         let (editable_part, protected_part) = spaced.split_at(protected_start);
 
         let mut working = editable_part.to_string();
-        let mut applied = Vec::new();
-        if spaced != original {
+        if applied.is_empty() && spaced != original {
             applied.push(("stuck_space".into(), "split_verb_brand".into()));
         }
 
@@ -492,7 +507,7 @@ fn is_common_english_word(w: &str) -> bool {
     )
 }
 
-fn levenshtein(a: &str, b: &str) -> usize {
+pub(crate) fn levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     let mut prev: Vec<usize> = (0..=b.len()).collect();
@@ -511,6 +526,18 @@ fn levenshtein(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn personal_words_are_spelled_the_users_way_everywhere() {
+        let c = ContextSpeechCorrector::new();
+        c.set_personal_words(vec![("Excalydro".into(), "Excalidraw".into()), ("tell plot".into(), "tell Claude".into())]);
+        for (heard, right) in [
+            ("Open excalydro, please.", "Open Excalidraw, please."), ("Write to Anna that Excalydro is down", "Write to Anna that Excalidraw is down"),
+            ("Let's tell plot that.", "Let's tell Claude that."), ("Draw a plot.", "Draw a plot."), ("excalydros", "excalydros"),
+            ("my password is excalydro", "my password is excalydro"),
+        ] { assert_eq!(c.correct(heard).corrected, right); }
+        assert_eq!(c.correct_with("open excalydro", false).applied_replacements.len(), 1, "also with a model that gets no guesses");
+    }
 
     #[test]
     fn normalizes_technical_names_and_preserves_raw_transcript() {

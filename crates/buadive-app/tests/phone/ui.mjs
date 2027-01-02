@@ -392,6 +392,14 @@ test('saved: save, rename, order, delete, run', {}, async ({ page, mock, see, ta
 });
 test('saved: empty, and a failed save goes back', { mock: m => { m.saved = []; } }, async ({ page, mock, see, tap }) => { await see('Your calendar'); await page.locator('.dock').getByText('Saved').click(); await see('Nothing saved yet'); await tap('Back'); mock.faults['/api/saved'] = { status: 500, error: 'The disk is full.' }; await tap('Save'); await see('The disk is full.'); assert.equal(await page.getByRole('button', { name: 'Save', exact: true, pressed: false }).count(), 1); });
 
+test('words: take, skip, fix, add and remove', {}, async ({ page, mock, see, tap, shot }) => {
+  await see('Your calendar'); await tap('Settings'); await page.getByRole('button', { name: /^My words/ }).click(); await see('Heard as excalydro, x cali draw. Learned by Dive'); await shot('words');
+  await tap('Add BUA Dive'); await until(() => mock.words.words[0].heard[0] === 'Boardive'); await page.getByRole('button', { name: 'Add BUA Dive' }).waitFor({ state: 'detached' }); await tap('Skip Kubernetes'); await until(() => mock.words.suggestions.length === 1);
+  await tap('Fix blippy'); await shot('words-fix'); await page.getByLabel('The right spelling of blippy').fill('Blippi'); await page.keyboard.press('Enter'); await until(() => mock.words.words[0].word === 'Blippi'); assert.deepEqual(mock.words.words[0].heard, ['blippy']); await page.getByText('Suggested').waitFor({ state: 'detached' });
+  await page.getByRole('button', { name: 'Add a word' }).click(); await page.getByLabel('A word', { exact: true }).fill('tell Claude'); await page.getByLabel('What Dive hears instead, if anything').fill('tell plot'); await page.keyboard.press('Enter'); await until(() => mock.words.words[0].heard[0] === 'tell plot');
+  await tap('Remove Excalidraw'); await until(() => !mock.words.words.some(w => w.word === 'Excalidraw')); mock.faults['/api/words'] = { status: 409, error: 'The disk is full.' }; await tap('Remove Mahfuzur'); await see('The disk is full.'); assert.ok(await page.getByText('Mahfuzur').isVisible());
+});
+
 /* Clipboard */
 test('clipboard: both ways', {}, async ({ page, mock, see, tap, shot }) => { await see('Your calendar'); await page.evaluate(() => T.clip = 'from phone'); await tap('Clipboard'); await page.waitForTimeout(350); await shot('clipboard'); await page.getByText('Paste to Mac').click(); await see('Pasted on your Mac'); assert.equal(mock.pasted, 'from phone'); await tap('Clipboard'); await page.getByText('Copy from Mac').click(); await see('Copied to this phone'); assert.equal(await page.evaluate(() => T.clip), 'From the Mac'); });
 test('inside the Android app: its clipboard and voice', { app: { notifications: 'on', replaces: true } }, async ({ page, mock, see, tap }) => {

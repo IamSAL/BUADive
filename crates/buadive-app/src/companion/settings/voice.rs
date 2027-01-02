@@ -256,6 +256,60 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
     ));
     col().w_full().gap(16.).child(input)
         .child(section_card(tr(lang, "Voice and pointer"), controls)).child(voice_card)
+        .child(my_words(s, k, stack))
+}
+
+fn my_words(s: &CompanionState, k: &Kit, stack: bool) -> El {
+    let lang = s.lang();
+    let (words, suggestions) = crate::personal::list();
+    let small = |label: &'static str, strong: bool| Button::new(tr(lang, label)).control_size(ControlSize::Small)
+        .variant(if strong { ButtonVariant::Contrast } else { ButtonVariant::GhostMuted });
+    let title = |label: String| text(label).w_full().wrap().font(ui_style(lang, 14., 510.).lh(19.)).color(text_primary());
+    let line = |main: El, buttons: Vec<El>| row().w_full().py(4.).items_center().justify_between().gap(12.)
+        .child(col().grow(1.).shrink().min_w(0.).gap(2.).child(main)).child(row().gap(6.).children(buttons));
+    let mut body = col().w_full().gap(8.)
+        .child(field_label(tr(lang, "Names and tools BUA Dive learns to spell your way, from what it hears and reads. They stay on this computer.")));
+    if !suggestions.is_empty() { body = body.child(field_label(tr(lang, "Suggested"))); }
+    for (n, one) in suggestions.into_iter().enumerate() {
+        let (heard, word) = (one.heard, one.word);
+        let label = match (&heard, &word) {
+            (Some(heard), Some(word)) => format!("{heard} → {word}"),
+            (heard, word) => word.clone().or(heard.clone()).unwrap_or_default(),
+        };
+        let (wanted, unwanted) = ((heard.clone(), word.clone()), (heard, word));
+        let take = match wanted {
+            (heard, Some(word)) => small("Add", true)
+                .on_press(move |s: &mut CompanionState| s.word_error = crate::personal::add(&word, heard.as_deref()).err()),
+            // Nobody knows how it is spelled. The form below asks.
+            (heard, None) => small("Fix", true).on_press(move |s: &mut CompanionState| s.heard_edit = TextEdit::new(heard.as_deref().unwrap_or_default())),
+        };
+        body = body.child(line(title(label), vec![
+            take.build(k).key(format!("word-add-{n}")),
+            small("Skip", false).on_press(move |s: &mut CompanionState| s.word_error = crate::personal::skip(unwanted.0.as_deref(), unwanted.1.as_deref()).err())
+                .build(k).key(format!("word-skip-{n}")),
+        ]));
+    }
+    if !words.is_empty() { body = body.child(field_label(tr(lang, "Your words"))); }
+    for (n, one) in words.into_iter().enumerate() {
+        let heard = (!one.heard.is_empty()).then(|| format!("{} {}", tr(lang, "Heard as"), one.heard.join(", ")));
+        let about = heard.into_iter().chain(one.learned.then(|| tr(lang, "Learned by BUA Dive").to_owned())).collect::<Vec<_>>().join(" · ");
+        let name = col().w_full().gap(2.).child(title(one.word.clone()))
+            .children((!about.is_empty()).then(|| text(about).w_full().wrap().font(ui_style(lang, 12.5, 420.).lh(18.)).color(text_dim())));
+        body = body.child(line(name, vec![small("Remove", false)
+            .on_press(move |s: &mut CompanionState| s.word_error = crate::personal::remove(&one.word).err()).build(k).key(format!("word-remove-{n}"))]));
+    }
+    let form = if stack { col().w_full() } else { row().w_full().items_center() };
+    let form = form.gap(8.)
+        .child(col().grow(1.).min_w(0.).child(TextInput::new(&s.word_edit).width(None).placeholder(tr(lang, "Word")).label(tr(lang, "Word"))
+            .on_edit(|s: &mut CompanionState| &mut s.word_edit).build(k)))
+        .child(col().grow(1.).min_w(0.).child(TextInput::new(&s.heard_edit).width(None).placeholder(tr(lang, "Heard as (optional)")).label(tr(lang, "Heard as (optional)"))
+            .on_edit(|s: &mut CompanionState| &mut s.heard_edit).build(k)))
+        .child(small("Add", true).disabled(s.word_edit.text.trim().is_empty()).on_press(|s: &mut CompanionState| {
+            s.word_error = crate::personal::add(&s.word_edit.text, Some(&s.heard_edit.text)).err();
+            if s.word_error.is_none() { (s.word_edit, s.heard_edit) = (TextEdit::new(""), TextEdit::new("")); }
+        }).build(k).key("word-new"));
+    section_card(tr(lang, "My words"), body.child(form)
+        .children(s.word_error.as_deref().map(|e| text(e.to_owned()).w_full().wrap().font(ui_style(lang, 12.5, 440.).lh(18.)).color(warning_color()))))
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]

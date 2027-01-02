@@ -15,7 +15,7 @@ function remember(key, value) { try { localStorage.setItem('dive.' + key, JSON.s
 const prefs = { text: true, aloud: false, awake: true, swap: false, hide: false, pad: true, land: true, hinted: false, setup: false, mode: 'tailscale', ...remembered('prefs', {}) };
 const setPref = (k, v) => { prefs[k] = v; remember('prefs', prefs); };
 
-const s = { screen: 'loading', state: null, off: false, why: null, rec: null, ready: false, aim: null, n: 0, dx: 0, dy: 0, mine: 0, starting: [], gone: new Set(), all: false, edit: false, away: null, say: null, sayNote: '', unread: null, seen: new Map(), saved: null, tidy: false, pair: null, models: null, live: null, draft: { text: '', fix: '' }, shot: null, shotWhy: null, join: null, found: null, order: false };
+const s = { screen: 'loading', state: null, off: false, why: null, rec: null, ready: false, aim: null, n: 0, dx: 0, dy: 0, mine: 0, starting: [], gone: new Set(), all: false, edit: false, away: null, say: null, sayNote: '', unread: null, seen: new Map(), saved: null, tidy: false, pair: null, models: null, live: null, draft: { text: '', fix: '' }, shot: null, shotWhy: null, join: null, found: null, order: false, words: null, fixing: null };
 
 /* Control in landscape. An iPhone lets no page turn it, so on an upright phone Control is drawn sideways instead. */
 const sideways = () => prefs.land && (ios || android);
@@ -102,6 +102,7 @@ const screens = {
   recent: () => head('Recent', btn('new', 'wb', 'New')) + slot('list'),
   thread: () => head('Earlier') + slot('list') + '<p class="note">This one is only for reading. New commands go to the conversation that is open now.</p>',
   saved: () => slot('head') + slot('list'),
+  words: () => head('My words') + slot('list'),
   settings: () => head('Settings') + slot('list'),
   model: () => head('Speech model') + slot('list'),
   notif: () => head('Notifications') + slot('list'),
@@ -111,7 +112,7 @@ const screens = {
   live: () => slot('head') + `<div class="view">${slot('over')}${slot('note')}${slot('said')}</div>` + slot('form') + slot('last') + dock(),
 };
 const CLASS = { loading: 'scr home2', main: 'scr home2', live: 'scr livescr' };
-const DEPTH = { mic: 1, recent: 1, saved: 1, settings: 1, live: 1, thread: 2, model: 2, notif: 2, apk: 2, webapp: 2, pc: 2, add: 2, join: 3 };
+const DEPTH = { mic: 1, recent: 1, saved: 1, settings: 1, live: 1, thread: 2, model: 2, words: 2, notif: 2, apk: 2, webapp: 2, pc: 2, add: 2, join: 3 };
 /** Screens that can only be left by doing what they say, so Back must not bring them up again. */
 const BARRED = new Set(['loading', 'scan', 'pairing', 'pair', 'denied', 'expired', 'removed', 'nopair']);
 
@@ -245,9 +246,17 @@ const views = {
       : `<div class="list">${list.map((t, i) => s.tidy ? `<div class="li">${icon('del', 'bin', 'Delete ' + t, i, 'danger')}<input data-name="${i}" value="${esc(t)}" maxlength="500" autocomplete="off" enterkeyhint="done" aria-label="Rename ${esc(t)}">${icon('rise', 'send', `Move ${t} up`, i, '', i ? '' : 'disabled style="opacity:.3"')}</div>`
         : `<button type="button" class="li" data-act="run" data-i="${i}"><span><b>${esc(t)}</b></span>${I.play}</button>`).join('')}${s.tidy ? '' : '<p class="note">Tap one to run it. Dive still asks for approval when it needs to.</p>'}</div>`);
   },
+  words() {
+    const w = s.words, pair = x => `<b>${esc(x.word ?? x.heard)}</b>${x.word && x.heard ? `<small>Instead of “${esc(x.heard)}”</small>` : ''}`;
+    const fix = (x, i) => `<form class="li fix" data-form="word">${x ? `<small>Dive heard “${esc(x.heard)}”</small>` : ''}<input name="text" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="done" maxlength="60" placeholder="The right spelling" aria-label="${x ? `The right spelling of ${esc(x.heard)}` : 'A word'}">${x ? '' : '<input name="heard" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="done" maxlength="60" placeholder="Heard as (optional)" aria-label="What Dive hears instead, if anything">'}<div class="two"><button class="wb">Add</button>${btn('fix', 'gb', 'Cancel')}</div></form>`;
+    part('list', s.listError && !w ? problem(s.listError, 'words') : !w ? skeleton() : `<div class="list"><p class="note">Names and tools Dive learns to spell your way. They stay on your ${device}.</p>
+      ${w.suggestions.length ? `<h2 class="grp">Suggested</h2>${w.suggestions.map((x, i) => s.fixing === i ? fix(x, i) : `<div class="li word"><span>${pair(x)}${x.word ? '' : '<small>Dive heard this. What is it?</small>'}</span>${x.word ? `<button type="button" class="wb" data-act="learn" data-i="${i}" aria-label="Add ${esc(x.word)}">Add</button>` : `<button type="button" class="wb" data-act="fix" data-i="${i}" aria-label="Fix ${esc(x.heard)}">Fix</button>`}<button type="button" class="gb" data-act="pass" data-i="${i}" aria-label="Skip ${esc(x.heard ?? x.word)}">Skip</button></div>`).join('')}` : ''}
+      <h2 class="grp">Your words</h2>${w.words.map((x, i) => `<div class="li word"><span><b>${esc(x.word)}</b>${x.heard.length || x.learned ? `<small>${[x.heard.length ? `Heard as ${esc(x.heard.join(', '))}` : '', x.learned ? 'Learned by Dive' : ''].filter(Boolean).join('. ')}</small>` : ''}</span>${icon('unlearn', 'bin', `Remove ${x.word}`, i, 'danger')}</div>`).join('') || '<p class="note">None yet. Dive adds them as it gets to know your words.</p>'}
+      ${s.fixing === 'new' ? fix() : `<button type="button" class="li" data-act="fix" data-i="new"><span>Add a word</span>${I.next}</button>`}</div>`);
+  },
   settings() {
     const alerts = native && notifying();
-    part('list', `<div class="list">${several() ? group() + '<h2 class="grp">This phone</h2>' : ''}${appCard()}${toggle('text', 'Text box', 'Type commands as well as speaking', prefs.text)}${toggle('aloud', 'Read answers aloud', several() ? 'On this phone, never on your computers' : `On this phone, never on your ${device}`, prefs.aloud)}${toggle('awake', 'Keep screen on while Dive works', several() ? 'For the computer you are looking at' : 'So you see when it finishes', prefs.awake)}${ios || android ? toggle('land', 'Control in landscape', 'Turn the phone sideways for a bigger screen', prefs.land) : ''}${windows || s.state?.control && 'VideoDecoder' in window ? '' : toggle('swap', 'Swap ⌘ and ⌥', 'If they are the wrong way round on the live screen', prefs.swap)}${several() ? '' : row('model', 'Speech model', esc(s.state?.speech?.label ?? 'Not connected'))}${native ? row('notif', 'Notifications', native.notifications() !== 'on' ? 'Blocked by Android' : alerts.approvals && alerts.finished ? 'Approvals and finished tasks' : alerts.approvals ? 'Approvals only' : alerts.finished ? 'Finished tasks only' : 'Off') : ''}${!native && !installed() && (ios || android) ? row(ios ? 'install' : 'webapp', 'Add to home screen', 'Opens Dive full screen, like an app') : ''}
+    part('list', `<div class="list">${several() ? group() + '<h2 class="grp">This phone</h2>' : ''}${appCard()}${toggle('text', 'Text box', 'Type commands as well as speaking', prefs.text)}${toggle('aloud', 'Read answers aloud', several() ? 'On this phone, never on your computers' : `On this phone, never on your ${device}`, prefs.aloud)}${toggle('awake', 'Keep screen on while Dive works', several() ? 'For the computer you are looking at' : 'So you see when it finishes', prefs.awake)}${ios || android ? toggle('land', 'Control in landscape', 'Turn the phone sideways for a bigger screen', prefs.land) : ''}${windows || s.state?.control && 'VideoDecoder' in window ? '' : toggle('swap', 'Swap ⌘ and ⌥', 'If they are the wrong way round on the live screen', prefs.swap)}${several() ? '' : row('model', 'Speech model', esc(s.state?.speech?.label ?? 'Not connected'))}${row('words', 'My words', several() ? `On ${esc(mac())}` : 'Names and tools, spelled your way')}${native ? row('notif', 'Notifications', native.notifications() !== 'on' ? 'Blocked by Android' : alerts.approvals && alerts.finished ? 'Approvals and finished tasks' : alerts.approvals ? 'Approvals only' : alerts.finished ? 'Finished tasks only' : 'Off') : ''}${!native && !installed() && (ios || android) ? row(ios ? 'install' : 'webapp', 'Add to home screen', 'Opens Dive full screen, like an app') : ''}
       ${several() ? versions() : `<h2 class="grp">Version</h2>${versions()}
       ${prefs.mode !== 'wifi' ? group() : `<h2 class="grp">Connected to</h2><div class="li"><span>${esc(s.phone?.mac || `Your ${device}`)}<small>On this Wi-Fi only</small></span></div><button type="button" class="li" data-act="bye"><span class="danger">Disconnect this phone</span></button>`}`}</div>`);
   },
@@ -581,6 +590,7 @@ const load = {
   recent: () => load.list('recent', '/api/threads', got => s.threads = got.threads),
   thread: () => { s.past = null; return load.list('thread', '/api/threads/' + encodeURIComponent(history.state.id), got => s.past = got); },
   saved: () => load.list('saved', '/api/saved', got => { if (!s.tidy) s.saved = got.items; }),
+  words: () => { s.fixing = null; return load.list('words', '/api/words', got => s.words = got); },
   model: () => { if (s.modelsOf !== here()) s.models = null; s.modelsOf = here(); return load.list('model', '/api/models', got => s.models = got.models, { of: here() }); },
   settings: () => about(),
   add: () => { s.found = null; update(); return load.list('add', '/api/computers', got => s.found = got.computers, { of: asker(), wait: 10000 }); },
@@ -655,7 +665,7 @@ const drafts = new Map();
 function relocate(base, known = true) {
   const old = at(), n = news.get(base), was = s.screen; if (entry(old) && base !== old) { snap(); Object.assign(newsOf(old), { state: s.state, off: s.off }); entry(old).seen = s.seenAt ?? entry(old).seen; } drafts.set(old, s.draft);
   link.stop(); quiet(); s.live?.screen?.close(); forget(); zoom.reset(); clearTimeout(looking); shooting?.abort(); shooting = null; clearTimeout(s.soon); going.clear(); pasting = false; keeping = Promise.resolve();
-  Object.assign(s, { live: null, state: null, off: false, why: null, starting: [], gone: new Set(), all: false, edit: false, away: null, unread: null, seen: new Map(), saved: null, tidy: false, threads: null, past: null, models: null, listError: null, loading: {}, keeping: {}, phone: null, ask: null, asked: 0, what: null, doneAt: 0, seenAt: null, pixels: 0, fresh: true, draft: drafts.get(base) ?? { text: '', fix: '' } });
+  Object.assign(s, { live: null, state: null, off: false, why: null, starting: [], gone: new Set(), all: false, edit: false, away: null, unread: null, seen: new Map(), saved: null, tidy: false, words: null, fixing: null, threads: null, past: null, models: null, listError: null, loading: {}, keeping: {}, phone: null, ask: null, asked: 0, what: null, doneAt: 0, seenAt: null, pixels: 0, fresh: true, draft: drafts.get(base) ?? { text: '', fix: '' } });
   move(base); runsOn(entry()?.os ?? served); link.of = base; out = boxOf(base); if (entry(base)) { remember('at', base); save(); }
   // Nothing may be drawn before the next screen is there.
   s.screen = null; if (known && n?.link.live && n.state && !n.off) take(n.state); else if (known && (n?.off || n?.gone)) s.off = true; s.screen = was; watch();
@@ -779,10 +789,12 @@ function keep(change) {
     update();
   });
 }
+/** The Mac answers with the list as it is then. */
+async function change(what) { const of = at(); try { const got = await post('/api/words', what, { of }); if (of === at()) { s.words = got; s.fixing = null; } } catch (e) { toast(e.message); } update(); }
 const place = (list, text, i) => list[i] === text ? i : list.indexOf(text);
 const handlers = {
   back: () => { if (!history.state?.depth) return go('main'); s.moving = Date.now(); history.back(); },
-  recent: () => go('recent'), settings: () => { sheet?.close(); go('settings'); }, saved: () => go('saved'), live: () => go('live'), notif: () => go('notif'), model: base => deeper('model', { base: base ?? at() }), install: () => go('install'), open: () => go('main'),
+  recent: () => go('recent'), settings: () => { sheet?.close(); go('settings'); }, saved: () => go('saved'), words: () => go('words'), live: () => go('live'), notif: () => go('notif'), model: base => deeper('model', { base: base ?? at() }), install: () => go('install'), open: () => go('main'),
   thread: id => { deeper('thread', { id }); },
   computers: () => { snap(); openSheet('computers'); }, pick_: switchTo, pc: base => deeper('pc', { base }), add: () => { sheet?.close(); go('add'); }, ask: base => void join({ ...(s.join?.base === base && { name: s.join.name, code: s.join.code }), base }),
   order: () => { s.order = !s.order; update(); },
@@ -849,6 +861,10 @@ const handlers = {
       if (of !== at()) return; await post('/api/new'); s.away = null; go('main');
     } catch (e) { toast(e.message); }
   },
+  learn: i => { const { heard, word } = s.words.suggestions[i]; change({ do: 'add', word, heard: heard ?? undefined }); },
+  pass: i => { const { heard, word } = s.words.suggestions[i]; change({ do: 'skip', word: word ?? undefined, heard: heard ?? undefined }); },
+  unlearn: i => change({ do: 'remove', word: s.words.words[i].word }),
+  fix: i => { s.fixing = i === undefined ? null : i === 'new' ? i : +i; update(); app.querySelector('.fix input')?.focus(); },
   run: i => run(s.saved[i]), tidy: () => { s.tidy = !s.tidy; update(); },
   del: i => { const t = s.saved[i]; keep(list => list.filter((_, n) => n !== place(list, t, +i))); (app.querySelectorAll('[data-act=del]')[Math.min(i, s.saved.length - 1)] ?? $('.back'))?.focus(); },
   rise: i => { const t = s.saved[i]; keep(list => { const n = place(list, t, +i); return n > 0 ? list.with(n - 1, t).with(n, list[n - 1]) : list; }); app.querySelector(`[data-act=${i > 1 ? 'rise' : 'del'}][data-i="${i - 1}"]`)?.focus(); },
@@ -906,6 +922,7 @@ app.addEventListener('submit', e => {
   e.preventDefault(); const f = e.target, text = f.elements.text?.value.trim();
   if (f.dataset.form === 'signin') { const { username, password } = f.elements; s.live.kind = 'connecting'; s.live.wrong = false; s.live.name = username.value.trim(); s.live.screen.signIn(s.live.name, password.value); return update(); }
   if (f.dataset.form === 'paste') return toMac(f.elements.text.value); if (!text) return;
+  if (f.dataset.form === 'word') return change({ do: 'add', word: text, heard: s.words.suggestions[s.fixing]?.heard ?? (f.elements.heard?.value.trim() || undefined) });
   s.draft[f.dataset.form] = ''; f.reset(); document.activeElement.blur(); run(text);
 });
 app.addEventListener('input', e => { const kind = e.target.form?.dataset.form; if (kind in s.draft) s.draft[kind] = e.target.value; });

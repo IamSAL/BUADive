@@ -42,6 +42,11 @@ struct Approval { id: String, allow: bool }
 #[derive(Deserialize)]
 struct Saved { items: Vec<String> }
 #[derive(Deserialize)]
+struct Change { #[serde(rename = "do")] action: Wish, word: Option<String>, heard: Option<String> }
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Wish { Add, Remove, Skip }
+#[derive(Deserialize)]
 struct Clipboard { text: String }
 #[derive(Deserialize)]
 struct Model { id: String }
@@ -81,6 +86,16 @@ pub(super) async fn respond(request: Request, phone: &Phone, from: &str) -> Opti
             Err(e) => Reply::error("500 Internal Server Error", e.to_string()),
         }),
         ("POST", "/api/saved") => json_body::<Saved>(&request).map(|s| save(&saved::path(), s.items)),
+        ("GET", "/api/words") => Ok(ok(words())),
+        ("POST", "/api/words") => json_body::<Change>(&request).map(|c| {
+            let (word, heard) = (c.word.as_deref(), c.heard.as_deref());
+            let done = match c.action {
+                Wish::Add => crate::personal::add(word.unwrap_or_default(), heard),
+                Wish::Remove => crate::personal::remove(word.unwrap_or_default()),
+                Wish::Skip => crate::personal::skip(heard, word),
+            };
+            done.map_or_else(|e| Reply::error("409 Conflict", e), |()| ok(words()))
+        }),
         ("GET", "/api/clipboard") => Ok(blocking(copy_from_mac).await),
         ("POST", "/api/clipboard") => match json_body::<Clipboard>(&request) {
             Ok(c) => Ok(blocking(move || paste_on_mac(c.text)).await),
@@ -101,6 +116,11 @@ pub(super) async fn respond(request: Request, phone: &Phone, from: &str) -> Opti
     Some(reply.unwrap_or_else(|refused| refused))
 }
 
+fn words() -> Value {
+    let (words, suggestions) = crate::personal::list();
+    json!({ "words": words.iter().map(|w| json!({ "word": w.word, "heard": w.heard, "learned": w.learned })).collect::<Vec<_>>(), "suggestions": suggestions })
+}
+
 fn ok(value: Value) -> Reply {
     Reply::json("200 OK", value)
 }
@@ -118,7 +138,9 @@ async fn text(request: &Request, phone: &Phone, from: &str) -> Result<Reply, Rep
     let text = text.trim();
     if text.is_empty() { return Err(Reply::error("400 Bad Request", "Type a command first.")); }
     if text.len() > MAX_COMMAND { return Err(Reply::error("413 Content Too Large", "That is too long for one command.")); }
-    Ok(ok(json!({ "state": QUEUE.text(&phone.desk(), from, &id, text)? })))
+    let state = QUEUE.text(&phone.desk(), from, &id, text)?;
+    crate::personal::typed(text);
+    Ok(ok(json!({ "state": state })))
 }
 
 async fn voice(request: &Request, phone: &Phone, from: &str) -> Result<Reply, Reply> {

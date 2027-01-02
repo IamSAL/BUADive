@@ -54,6 +54,8 @@ Wrong codes are rate limited with 429. Codes and tokens come from the system's r
 | `GET /api/threads/{id}` | | `Thread` |
 | `POST /api/approval` | `{"id","allow"}` | `{}`, 409 when it was already answered |
 | `GET /api/saved`, `POST /api/saved` | `{"items":["…"]}` | `{"items":["…"]}`; at most 100, each at most 500 characters |
+| `GET /api/words` | | `{words: [{word, heard: [string], learned}], suggestions: [{heard: string\|null, word: string\|null}]}`, the user's own words |
+| `POST /api/words` | `{"do":"add"\|"remove"\|"skip","word","heard"}` | the same as `GET`, 409 with a reason when it couldn't be saved |
 | `GET /api/clipboard` | | `{"text"}`, 404 when the Mac has no copied text, 413 over 1 MB |
 | `POST /api/clipboard` | `{"text"}` | puts it on the Mac's clipboard and presses ⌘V, or Ctrl+V on Windows; 423 while locked, on Windows 503 when the program in front has more rights than Dive |
 | `GET /api/models` | | `{"models":[{"id","label","about","mb","installed","active"}]}` |

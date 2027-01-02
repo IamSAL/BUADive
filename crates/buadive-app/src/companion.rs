@@ -308,6 +308,10 @@ pub struct CompanionState {
     signout_confirm: Option<ProviderKind>,
     logging_out: bool,
     account_name: TextEdit,
+    /// The form for a personal word, what it is heard as, and why the last change failed.
+    word_edit: TextEdit,
+    heard_edit: TextEdit,
+    word_error: Option<String>,
     adding_account: Option<ProviderKind>,
     remove_confirm: bool,
     discovery_version: u64,
@@ -402,6 +406,9 @@ impl CompanionState {
             signout_confirm: None,
             logging_out: false,
             account_name: TextEdit::new(""),
+            word_edit: TextEdit::new(""),
+            heard_edit: TextEdit::new(""),
+            word_error: None,
             adding_account: None,
             remove_confirm: false,
             discovery_version: 0,
@@ -564,6 +571,9 @@ impl CompanionState {
             signout_confirm: None,
             logging_out: false,
             account_name: TextEdit::new(""),
+            word_edit: TextEdit::new(""),
+            heard_edit: TextEdit::new(""),
+            word_error: None,
             adding_account: None,
             remove_confirm: false,
             discovery_version: 0,
@@ -813,6 +823,7 @@ impl CompanionState {
             return;
         }
         if let SteerDecision::Finalize { full, word_count, .. } = self.text_steerer.on_final(raw) {
+            crate::personal::typed(&full);
             if let Some(deps) = &self.deps {
                 deps.hub.send(SteerEvent::text_final(full, word_count).in_session(self.text_session));
             }
@@ -2457,6 +2468,7 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str, lang: 
             state.tab = ActiveTab::Models;
             state.settings_page = 1;
             state.live_status.running = false;
+            crate::personal::preview();
             if screen == "voice-ready" {
                 state.cfg_snapshot.voice.wake_on_hey_dive = true;
                 state.voice_ui.monitoring = true;

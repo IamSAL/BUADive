@@ -14,6 +14,7 @@ mod companion;
 mod instance;
 mod mcp;
 mod notch;
+mod personal;
 mod phone;
 mod reachable;
 mod startup;
@@ -560,6 +561,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         .into_iter()
         .map(|a| a.name)
         .collect();
+    personal::start(voice.corrector().clone(), installed_names.clone());
     voice.corrector().set_installed_apps(installed_names);
     let speech_corrector = voice.corrector().clone();
     harness = harness.with_context_sync(move |title, labels| {

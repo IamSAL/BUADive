@@ -19,7 +19,8 @@ export class Mock {
     /** Live: whether it is offered, says where pauses are, answers `take` (or with `{ status, error }`), how late it answers, and what it has understood after a number of seconds. */
     this.plain = false; this.live = { open: true, pauses: true, answer: true, late: 0, words: null, takes: [], lines: [] };
     this.paired = true; this.why = 'unpaired'; this.faults = {}; this.log = []; this.pairing = { code: 'good', number: '47', state: 'waiting' }; this.down = this.hang = false; this.sockets_down = false; this.auto = true;
-    this.heard = 'Open Chrome'; this.reply = 'Chrome is open.'; this.clipboard = 'From the Mac'; this.saved = ['Open my calendar', 'Mute the sound', 'Show my downloads', 'Close all Finder windows'];
+    this.heard = 'Open Chrome'; this.reply = 'Chrome is open.'; this.clipboard = 'From the Mac'; this.words = { words: [{ word: 'Excalidraw', heard: ['excalydro', 'x cali draw'], learned: true }, { word: 'Mahfuzur', heard: [], learned: false }], suggestions: [{ heard: 'Boardive', word: 'BUA Dive' }, { heard: null, word: 'Kubernetes' }, { heard: 'blippy', word: null }] };
+    this.saved = ['Open my calendar', 'Mute the sound', 'Show my downloads', 'Close all Finder windows'];
     this.models = [['cohere', 'Cohere Transcribe 2 Nano', '14 languages. Fast.', 300, true], ['whisper', 'Whisper v3', 'English. Slower, hears the whole sentence.', 1500, true], ['gigaam', 'GigaAM v4', 'Russian and English.', 220, false]].map(([id, label, about, mb, installed]) => ({ id, label, about, mb, installed, active: id === 'cohere' }));
     /** Other computers on the same host and another port: same-site and cross-origin, as machines of one tailnet are. `homes` are the pages that may act for this phone, `old` is a Dive from before all this. With `closed` Dive has quit there and `tailscale serve` answers in its place. */
     this.homes = new Set(); this.old = this.closed = false; this.found = []; this.asks = []; this.busy = false; this.watchers = new Set();
@@ -151,6 +152,11 @@ export class Mock {
       case 'POST /api/new': this.past.unshift({ id: this.state.thread.id, title: this.state.thread.turns.at(-1)?.you, count: this.state.thread.turns.length, at: Date.now(), turns: this.state.thread.turns }); this.set({ thread: { id: null, turns: [] } }); return send(200, {});
       case 'GET /api/threads': { const t = this.state.thread; return send(200, { threads: [...(t.id ? [{ id: t.id, title: t.turns.at(-1).you, count: t.turns.length, at: Date.now(), open: true, running: this.state.running }] : []), ...this.past.map(({ turns, ...x }) => ({ ...x, open: false, running: false }))] }); }
       case 'POST /api/approval': if (!this.state.approval || this.state.approval.id !== json().id) return send(409, { error: 'Already answered.' }); this.finish(json().allow ? 'The email is sent.' : 'Stopped. Nothing was sent.'); return send(200, {});
+      case 'GET /api/words': return send(200, this.words);
+      case 'POST /api/words': {
+        const { do: act, word, heard } = json(), w = this.words, of = w.words.find(x => x.word === word); w.suggestions = w.suggestions.filter(x => heard ? x.heard !== heard : x.heard || x.word !== word);
+        if (act === 'remove') w.words = w.words.filter(x => x !== of); else if (act === 'add') { const to = of ?? { word, heard: [], learned: false }; if (!of) w.words.unshift(to); if (heard) to.heard.push(heard); to.learned = false; } return send(200, w);
+      }
       case 'GET /api/saved': return send(200, { items: this.saved });
       case 'POST /api/saved': this.saved = json().items; return send(200, { items: this.saved });
       case 'GET /api/clipboard': return this.clipboard ? send(200, { text: this.clipboard }) : send(404, { error: `There is no copied text on your ${this.device}.` });

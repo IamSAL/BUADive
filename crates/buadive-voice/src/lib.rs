@@ -19,6 +19,7 @@ pub use playback::play_speech;
 pub mod steerer;
 mod tiny_asr;
 pub mod vad;
+pub mod words;
 
 pub use capture::{is_cancel_command, list_input_devices, probe_microphone, VoiceEngine, VoiceUiState};
 pub use corrector::{ContextSpeechCorrector, CorrectionContext, CorrectionOutcome};
