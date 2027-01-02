@@ -55,6 +55,13 @@ const QUICK: Duration = Duration::from_millis(120);
 const CHECK: Duration = Duration::from_millis(500);
 const PING: Duration = Duration::from_secs(20);
 
+/// Someone who is quiet for this long has finished what they were saying, as with the microphone at the Mac.
+/// Sentences closer together are one request that grows.
+const BREATH_OVER: u64 = LONG_PAUSE;
+
+/// What a sentence is part of: one Live, and one request in it.
+pub(super) type Spoken = (u64, usize);
+
 /// The Mac as this needs it. Tests bring their own.
 pub(super) trait Ears: Send + Sync {
     fn locked(&self) -> bool;
@@ -67,7 +74,10 @@ pub(super) trait Ears: Send + Sync {
     fn preview(&self, pcm: &[u8]) -> Option<String>;
     fn knows(&self, id: &str) -> bool;
     /// `known` brings what [`Self::preview`] made of exactly this sound, unless it is dropped.
-    fn take(&self, phone: &str, id: &str, pcm: &[u8], known: Option<mpsc::Receiver<String>>) -> Result<(), Reply>;
+    /// Nothing is `spoken` in a held recording.
+    fn take(&self, phone: &str, id: &str, spoken: Option<Spoken>, pcm: &[u8], known: Option<mpsc::Receiver<String>>) -> Result<(), Reply>;
+    /// No more sentences are part of this.
+    fn over(&self, spoken: Spoken);
 }
 
 impl Ears for Phone {
@@ -83,9 +93,11 @@ impl Ears for Phone {
     fn preview(&self, pcm: &[u8]) -> Option<String> { actions::preview(self, pcm) }
     fn knows(&self, id: &str) -> bool { actions::QUEUE.knows(id) }
 
-    fn take(&self, phone: &str, id: &str, pcm: &[u8], known: Option<mpsc::Receiver<String>>) -> Result<(), Reply> {
-        actions::keep_voice(self, phone, id, pcm, known)
+    fn take(&self, phone: &str, id: &str, spoken: Option<Spoken>, pcm: &[u8], known: Option<mpsc::Receiver<String>>) -> Result<(), Reply> {
+        actions::keep_voice(self, phone, id, spoken, pcm, known)
     }
+
+    fn over(&self, spoken: Spoken) { actions::QUEUE.over(&self.desk(), spoken); }
 }
 
 /// What the end of a part sounds like.
@@ -152,11 +164,15 @@ struct Ear {
     so_far: Option<(Range<u64>, String)>,
     /// Where else the words sounded finished since the last cut, although the speaker went on.
     maybe: Vec<(u64, String)>,
+    /// The end of the last voice, also of one that was taken.
+    voiced: Option<u64>,
+    /// Where someone had been quiet for so long that a new request begins, and where its last voice ended.
+    breaths: Vec<(u64, u64)>,
 }
 
 impl Ear {
     fn new(detector: VadEngine, begin: u64) -> Self {
-        Self { detector, begin, sound: VecDeque::new(), frames: VecDeque::new(), cut: begin, lost: begin, empty: None, so_far: None, maybe: Vec::new() }
+        Self { detector, begin, sound: VecDeque::new(), frames: VecDeque::new(), cut: begin, lost: begin, empty: None, so_far: None, maybe: Vec::new(), voiced: None, breaths: Vec::new() }
     }
 
     fn end(&self) -> u64 { self.begin + self.sound.len() as u64 }
@@ -173,6 +189,8 @@ impl Ear {
             let frame: Vec<f32> = self.sound.range(at..at + FRAME).map(|&s| f32::from(s) / 32768.).collect();
             let (voiced, loud, certain, _) = self.detector.process(&frame);
             self.frames.push_back(Frame { voiced, sure: voiced && certain >= SURE, loud });
+            if voiced { self.voiced = Some(self.judged()); }
+            if let Some(last) = self.voiced.filter(|last| self.judged() - last == BREATH_OVER) { self.breaths.push((self.judged(), last)); }
             ends.extend(self.finish());
         }
         while self.sound.len() > KEPT {
@@ -205,6 +223,14 @@ impl Ear {
         if words.is_empty() { self.empty = Some(part.clone()); }
         self.so_far = Some((part.clone(), words.into()));
         self.finish().map(|at| (at, words.into()))
+    }
+
+    /// Which request the speech that begins here belongs to.
+    fn request(&self, start: u64) -> usize { self.breaths.iter().filter(|(at, _)| *at <= start + LEAD).count() }
+
+    /// Whether everything said in this request was taken, or was no speech.
+    fn is_over(&self, request: usize) -> bool {
+        self.breaths.get(request).is_some_and(|(_, last)| !self.frames.iter().take(self.frame(*last)).any(|f| f.voiced))
     }
 
     /// Whether it was voiced.
@@ -301,8 +327,9 @@ pub(super) async fn serve(
 ) -> Option<CloseFrame> {
     if ears.locked() { return close(LOCKED, IS_LOCKED); }
     let replaced = talking.take(phone);
+    let talk = Talk::new(ears, phone, held);
     tokio::select! {
-        end = Talk::new(ears, phone, held).run(to_phone, from_phone) => end,
+        end = talk.run(to_phone, from_phone) => end,
         _ = replaced => close(REPLACED, "Live was opened again on this phone"),
     }
 }
@@ -323,6 +350,8 @@ struct Talk {
     /// The phone's button ends the message, and a finger that slides away throws it out. So the Mac
     /// says nothing, writes nothing down before it is asked to, and then takes every sample.
     held: bool,
+    /// This Live, and the request in it that may still grow.
+    spoken: Spoken,
     listening: Option<JoinHandle<Option<String>>>,
     preview: Option<Preview>,
     /// The speech model was last done within [`QUICK`].
@@ -333,9 +362,14 @@ struct Talk {
     shown: (u64, String),
 }
 
+/// However Live ends, nothing more is said.
+impl Drop for Talk {
+    fn drop(&mut self) { if !self.held { self.ears.over(self.spoken); } }
+}
+
 impl Talk {
     fn new(ears: Arc<dyn Ears>, phone: &str, held: bool) -> Self {
-        Self { phone: phone.into(), ears, held, listening: None, preview: None, quick: false, again: Instant::now(), shown: (0, String::new()) }
+        Self { phone: phone.into(), ears, held, spoken: (buadive_voice::next_session(), 0), listening: None, preview: None, quick: false, again: Instant::now(), shown: (0, String::new()) }
     }
 
     async fn run(
@@ -389,8 +423,16 @@ impl Talk {
                 _ = ping.tick() => send(to_phone, Message::Ping(Default::default())).await.ok()?,
             }
             for what in say { send(to_phone, Message::text(what.to_string())).await.ok()?; }
-            if let Some(ear) = &ear { self.listen(ear); }
+            if let Some(ear) = &ear {
+                self.listen(ear);
+                while !self.held && ear.is_over(self.spoken.1) { self.end_request(); }
+            }
         }
+    }
+
+    fn end_request(&mut self) {
+        self.ears.over(self.spoken);
+        self.spoken.1 += 1;
     }
 
     fn take(&mut self, ear: Option<&mut Ear>, id: &str, from: u64, to: u64) -> Result<(), Reply> {
@@ -401,7 +443,7 @@ impl Talk {
         // A phone whose microphone has another rate can be a sample off, which is a moment of quiet here.
         let same = |p: &&mut Preview| p.part.start == part.start && p.part.end.abs_diff(part.end) <= 1;
         let known = self.preview.as_mut().filter(same).and_then(|p| p.known.take());
-        self.ears.take(&self.phone, id, &ear.pcm(&part), known)?;
+        self.ears.take(&self.phone, id, (!self.held).then(|| (self.spoken.0, ear.request(part.start))), &ear.pcm(&part), known)?;
         ear.forget(to);
         Ok(())
     }
@@ -515,6 +557,20 @@ mod tests {
         ] { assert_eq!(first_of(before, all), None, "{all}"); }
     }
 
+    #[test]
+    fn sentences_of_one_breath_are_one_request() {
+        let mut ear = ear();
+        for (seconds, loud) in [(1., 1), (1., 3000), (0.7, 1), (1., 3000), (1.3, 1), (1., 3000), (0.3, 1)] { ear.hear(&noise(seconds, loud)); }
+        assert_eq!([1., 2.7, 5.].map(|start| ear.request(at(start) - LEAD)), [0, 0, 1]);
+        assert!(!ear.is_over(0), "nobody took it yet");
+        ear.forget(at(4.));
+        assert!(ear.is_over(0) && !ear.is_over(1));
+        ear.hear(&noise(3., 1));
+        assert!(!ear.is_over(1));
+        ear.forget(at(7.));
+        assert!(ear.is_over(1) && !ear.is_over(2), "one end, however long the quiet");
+    }
+
     /// One piece after the other, each with what is understood once it was said.
     fn told(said: &[(f64, i16, &str)]) -> Vec<(u64, String)> {
         let (mut ear, mut told) = (ear(), Vec::new());
@@ -554,7 +610,8 @@ mod tests {
         fn busy(&self) -> bool { false }
         fn preview(&self, _: &[u8]) -> Option<String> { None }
         fn knows(&self, _: &str) -> bool { false }
-        fn take(&self, _: &str, _: &str, _: &[u8], _: Option<mpsc::Receiver<String>>) -> Result<(), Reply> { Ok(()) }
+        fn take(&self, _: &str, _: &str, _: Option<Spoken>, _: &[u8], _: Option<mpsc::Receiver<String>>) -> Result<(), Reply> { Ok(()) }
+        fn over(&self, _: Spoken) {}
     }
 
     #[tokio::test(start_paused = true)]

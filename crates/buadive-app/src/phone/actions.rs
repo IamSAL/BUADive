@@ -123,13 +123,13 @@ async fn text(request: &Request, phone: &Phone, from: &str) -> Result<Reply, Rep
 
 async fn voice(request: &Request, phone: &Phone, from: &str) -> Result<Reply, Reply> {
     let id = request.query.split('&').find_map(|part| part.strip_prefix("id=")).unwrap_or_default();
-    keep_voice(phone, from, id, &request.body, None)?;
+    keep_voice(phone, from, id, None, &request.body, None)?;
     Ok(Reply::json("202 Accepted", json!({ "state": "hearing" })))
 }
 
 /// Puts a recording in the queue. `known` may bring its words, see [`Queue::voice`](queue::Queue::voice).
-pub(super) fn keep_voice(phone: &Phone, from: &str, id: &str, pcm: &[u8], known: Option<mpsc::Receiver<String>>) -> Result<(), Reply> {
-    if QUEUE.voice(&phone.desk(), from, id, pcm, known)? {
+pub(super) fn keep_voice(phone: &Phone, from: &str, id: &str, spoken: Option<super::live::Spoken>, pcm: &[u8], known: Option<mpsc::Receiver<String>>) -> Result<(), Reply> {
+    if QUEUE.voice(&phone.desk(), from, id, spoken, pcm, known)? {
         let phone = phone.clone();
         tokio::spawn(async move {
             let ears = phone.clone();
@@ -441,7 +441,7 @@ mod tests {
             assert_eq!(call(&phone, method, path, sent).await.status, status, "{method} {path} {sent}");
         }
         assert_eq!(body(&call(&phone, "POST", "/api/stop", "").await), json!({ "removed": 0 }));
-        assert_eq!(body(&call(&phone, "GET", "/api/models", "").await)["models"].as_array().unwrap().len(), 5);
+        assert_eq!(body(&call(&phone, "GET", "/api/models", "").await)["models"].as_array().unwrap().len(), 16);
         assert!(respond(request("GET", "/api/text", ""), &phone, "").await.is_none());
         assert!(respond(request("GET", "/api/pair/1", ""), &phone, "").await.is_none());
 
@@ -564,9 +564,12 @@ mod tests {
         body(&call(phone, "POST", "/api/text", &json!({ "id": text, "text": text }).to_string()).await)
     }
 
+    fn live(phone: &Phone, spoken: crate::phone::live::Spoken, words: &str) { keep(phone, Some(spoken), words); }
+    fn record(phone: &Phone, words: &str) { keep(phone, None, words); }
+
     /// A recording of these words. They are read back by a fake speech model that takes a moment.
-    fn record(phone: &Phone, words: &str) {
-        if QUEUE.voice(&phone.desk(), "a phone", &buadive_core::Uuid::new_v4().to_string(), words.as_bytes(), None).ok().unwrap() {
+    fn keep(phone: &Phone, spoken: Option<crate::phone::live::Spoken>, words: &str) {
+        if QUEUE.voice(&phone.desk(), "a phone", &buadive_core::Uuid::new_v4().to_string(), spoken, words.as_bytes(), None).ok().unwrap() {
             let phone = phone.clone();
             tokio::spawn(async move {
                 QUEUE.hear(&phone, |mut sound: File| {
@@ -586,35 +589,37 @@ mod tests {
         use crate::phone::live::Ears;
         let _alone = alone().await;
         let phone = phone();
+        let mut events = phone.hub.subscribe();
         phone.harness.live_status.write().running = true;
         let (tell, known) = mpsc::channel();
-        phone.take("a phone", "a", &[0; 3200], Some(known)).ok().unwrap();
+        phone.take("a phone", "a", Some((9, 0)), &[0; 3200], Some(known)).ok().unwrap();
         // Nobody else brings its words. The speech model is off in tests, so it says so.
-        phone.take("a phone", "b", &[0; 3200], Some(mpsc::channel().1)).ok().unwrap();
+        phone.take("a phone", "b", Some((9, 0)), &[0; 3200], Some(mpsc::channel().1)).ok().unwrap();
         assert_eq!(call(&phone, "POST", "/api/voice?id=a", "sound").await.status, "202 Accepted");
-        phone.take("a phone", "b", &[0; 3200], None).ok().unwrap();
+        phone.take("a phone", "b", Some((9, 0)), &[0; 3200], None).ok().unwrap();
         assert_eq!((phone.knows("a"), phone.knows("c"), phone.busy()), (true, false, true));
         assert_eq!(phone.preview(&[0; 3200]), None);
         let state = super::state(&phone);
         assert_eq!(state["queue"].as_array().unwrap().iter().map(|m| m["state"].as_str().unwrap()).collect::<Vec<_>>(), ["hearing", "hearing"]);
         tell.send(" Open mail ".into()).unwrap();
-        let state = until(&phone, "both are done", |s| s["queue"][1]["state"] == "failed").await;
-        assert_eq!((&state["queue"][0]["you"], &state["queue"][0]["state"]), (&json!("Open mail"), &json!("waiting")));
-        assert!(state["queue"][1]["reason"].as_str().unwrap().contains("speech model isn't ready"), "{state}");
+        let state = until(&phone, "both are done", |s| s["queue"][0]["state"] == "failed").await;
+        let said = events.try_recv().unwrap();
+        assert_eq!((said.text.as_str(), said.session, said.is_final), ("Open mail", Some(9), false), "the running task has it");
+        assert!(state["queue"][0]["reason"].as_str().unwrap().contains("speech model isn't ready"), "{state}");
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!phone.busy());
 
         // A Stop ends the task and what was said before it, also when its words were known.
         let (tell, known) = mpsc::channel();
         tell.send("Stop.".into()).unwrap();
-        phone.take("a phone", "stop", &[0; 3200], Some(known)).ok().unwrap();
+        phone.take("a phone", "stop", Some((9, 0)), &[0; 3200], Some(known)).ok().unwrap();
         until(&phone, "Stop is heard", |_| phone.hub.is_cancelled()).await;
         assert!(super::state(&phone)["queue"].as_array().unwrap().iter().all(|m| m["state"] == "failed"));
         LOCKED.store(true, Ordering::SeqCst);
         phone.harness.live_status.write().running = false;
         phone.harness.live_status.write().running = false;
         assert!(phone.locked());
-        assert_eq!(phone.take("a phone", "d", &[0; 3200], None).err().unwrap().status, "423 Locked");
+        assert_eq!(phone.take("a phone", "d", Some((9, 0)), &[0; 3200], None).err().unwrap().status, "423 Locked");
         LOCKED.store(false, Ordering::SeqCst);
     }
 
@@ -624,6 +629,8 @@ mod tests {
         let _alone = alone().await;
         let phone = phone();
         phone.harness.live_status.write().running = true;
+        // So that they wait.
+        phone.hub.request_cancel();
         let send = async |from: &str| respond(request("POST", "/api/text", &json!({ "id": from, "text": "Open mail" }).to_string()), &phone, from).await;
         for from in ["lost", "mine"] { send(from).await.unwrap(); }
         let dir = std::env::temp_dir().join(format!("buadive-removed-{}", buadive_core::Uuid::new_v4()));
@@ -652,39 +659,41 @@ mod tests {
     fn rest(state: &Value) -> bool { state["running"] == false && state["queue"].as_array().unwrap().iter().all(|m| m["state"] == "failed") }
     fn finished(of: &[&str]) -> Vec<(String, String)> { of.iter().map(|t| (t.to_string(), format!("{t} finished"))).collect() }
 
+    /// The harness decides what becomes of them, but each one reaches it, in order, and none waits here.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "writes to the home folder: point HOME at a temporary buadive-test- folder first"]
-    async fn ten_quick_messages_become_ten_turns_in_order() {
+    async fn quick_messages_reach_the_running_task_in_order() {
         let _alone = alone().await;
         let (phone, go) = working().await;
-        let said: Vec<String> = ["slow start", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth"]
-            .iter().map(|n| format!("Check the {n} item")).collect();
+        let said: Vec<String> = ["slow start", "second", "third", "fourth", "fifth", "sixth"].iter().map(|n| format!("Check the {n} item")).collect();
         assert_eq!(say(&phone, &said[0]).await["state"], "running");
         until(&phone, "the first one runs", |s| turns(s).len() == 1).await;
-        for (n, text) in said.iter().enumerate().skip(1) {
-            if n % 3 == 0 { assert_eq!(say(&phone, text).await["state"], "waiting"); } else { record(&phone, text); }
-        }
+        for (n, text) in said.iter().enumerate().skip(1) { if n % 3 == 0 { say(&phone, text).await; } else { record(&phone, text); } }
         record(&phone, "broken");
         record(&phone, "crash");
-        let state = until(&phone, "everything is written down while the task runs",
-            |s| s["queue"].as_array().unwrap().iter().all(|m| m["state"] != "hearing")).await;
-        assert_eq!((state["running"].as_bool(), turns(&state).len(), state["queue"].as_array().unwrap().len()), (Some(true), 1, 11));
-        // No message may be missing or shown twice at any time.
-        let watched = phone.clone();
-        let watch = tokio::task::spawn_blocking(move || loop {
-            let state = super::state(&watched);
-            let waiting = state["queue"].as_array().unwrap().iter().filter(|m| m["state"] != "failed").count();
-            assert!((10..=11).contains(&(turns(&state).len() + waiting)), "{state}");
-            if rest(&state) && turns(&state).len() == 10 { break; }
-        });
-        go.notify_one();
-        let state = until(&phone, "all ten", |s| rest(s) && turns(s).len() == 10).await;
-        watch.await.unwrap();
-        assert_eq!(turns(&state), finished(&said.iter().map(String::as_str).collect::<Vec<_>>()));
-        assert!(state["thread"]["turns"].as_array().unwrap().iter().all(|t| t["ok"] == true));
+        let state = until(&phone, "all six", |s| { go.notify_one(); rest(s) && turns(s).len() == 6 && s["queue"].as_array().unwrap().len() == 2 }).await;
+        assert_eq!(turns(&state).into_iter().map(|t| t.0).collect::<Vec<_>>(), said);
         assert_eq!((&state["queue"][0]["reason"], &state["queue"][1]["reason"]),
             (&json!("The speech model isn't ready."), &json!("The speech model didn't answer. Try again.")));
         assert_eq!(phone.harness.traces.with_runs(<[_]>::len), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "writes to the home folder: point HOME at a temporary buadive-test- folder first"]
+    async fn sentences_said_in_one_breath_are_one_request() {
+        let _alone = alone().await;
+        let (phone, go) = working().await;
+        let said = ["Check the slow calendar.", "Check the meeting on Friday.", "Check what Anna wrote.", "Check the weather."];
+        for (n, text) in said.iter().enumerate() {
+            live(&phone, (9, 0), text);
+            until(&phone, "it is heard", |s| turns(s).last().is_some_and(|t| t.0.contains(text))).await;
+            if n == 2 { tokio::time::sleep(Duration::from_millis(300)).await; }
+        }
+        QUEUE.over(&phone.desk(), (9, 0));
+        for _ in 0..4 { go.notify_one(); tokio::time::sleep(Duration::from_millis(50)).await; }
+        let state = until(&phone, "the end", |s| { go.notify_one(); rest(s) }).await;
+        let (you, dive) = turns(&state).pop().unwrap();
+        assert!(turns(&state).len() == 1 && you == said.join(" ") && dive.ends_with(&format!("{} finished", said.join(" "))), "{you}: {dive}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -696,8 +705,9 @@ mod tests {
             let slow = format!("Check the slow item {round}");
             say(&phone, &slow).await;
             until(&phone, "it runs", |s| turns(s).last().is_some_and(|t| t.0 == slow)).await;
-            for n in 0..3 { say(&phone, &format!("Check number {n} of {round}")).await; }
             if round % 2 == 0 {
+                // Nobody has written these down yet.
+                for n in 0..3 { record(&phone, &format!("Check number {n} of {round}")); }
                 assert_eq!(body(&call(&phone, "POST", "/api/stop", "").await), json!({ "removed": 3 }));
             } else {
                 record(&phone, &if round % 4 == 1 { "Stop.".to_owned() } else { "stop it".into() });
@@ -713,38 +723,29 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "writes to the home folder: point HOME at a temporary buadive-test- folder first"]
-    async fn now_remove_new_and_a_locked_mac_with_the_real_harness() {
+    async fn new_and_a_locked_mac_with_the_real_harness() {
         let _alone = alone().await;
         let (phone, go) = working().await;
         say(&phone, "Check the slow item").await;
         until(&phone, "it runs", |s| turns(s).len() == 1 && s["activity"] == "Thinking").await;
-        for text in ["Check the second item", "Check the third item", "Check the fourth item", "Check the fifth item"] { say(&phone, text).await; }
-        let queue = |id: &str, what: &str| json!({ "id": id, "do": what }).to_string();
-        assert_eq!(call(&phone, "POST", "/api/queue", &queue("Check the third item", "remove")).await.status, "200 OK");
-        assert_eq!(call(&phone, "POST", "/api/queue", &queue("Check the fourth item", "now")).await.status, "200 OK");
-        let state = until(&phone, "the fourth is done first", |s| turns(s).get(1).is_some_and(|t| t.1.ends_with("finished"))).await;
-        assert_eq!(turns(&state)[1], finished(&["Check the fourth item"])[0]);
-        assert_eq!(state["queue"].as_array().unwrap().len(), 2, "the first one goes on before the others");
-
         call(&phone, "POST", "/api/new", "").await;
-        say(&phone, "Check the new item").await;
+        for text in ["Check the new item", "Check the removed item"] { assert_eq!(say(&phone, text).await["state"], "waiting"); }
+        assert_eq!(call(&phone, "POST", "/api/queue", r#"{"id":"Check the removed item","do":"remove"}"#).await.status, "200 OK");
         LOCKED.store(true, Ordering::SeqCst);
         assert_eq!(call(&phone, "POST", "/api/text", r#"{"id":"x","text":"Check the lock"}"#).await.status, "423 Locked");
-        // The request the interruption gave up may still be there to take the first one.
-        for _ in 0..2 { go.notify_one(); tokio::time::sleep(Duration::from_millis(100)).await; }
+        go.notify_one();
         let state = until(&phone, "the first one ends", |s| s["running"] == false).await;
-        assert_eq!(turns(&state), finished(&["Check the slow item", "Check the fourth item"]));
+        assert_eq!(turns(&state), [], "New shows at once");
         tokio::time::sleep(Duration::from_millis(700)).await;
         let state = super::state(&phone);
-        assert_eq!((state["running"].as_bool(), state["queue"].as_array().unwrap().len()), (Some(false), 3));
+        assert_eq!((state["running"].as_bool(), state["queue"].as_array().unwrap().len()), (Some(false), 1));
 
         LOCKED.store(false, Ordering::SeqCst);
         let state = until(&phone, "the rest", |s| rest(s) && turns(s) == finished(&["Check the new item"])).await;
         let threads = body(&call(&phone, "GET", "/api/threads", "").await);
         assert_eq!((threads["threads"].as_array().unwrap().len(), &threads["threads"][0]["id"]), (2, &state["thread"]["id"]));
         let old = body(&call(&phone, "GET", &format!("/api/threads/{}", threads["threads"][1]["id"].as_str().unwrap()), "").await);
-        assert_eq!(turns(&json!({ "thread": old })),
-            finished(&["Check the slow item", "Check the fourth item", "Check the second item", "Check the fifth item"]));
+        assert_eq!(turns(&json!({ "thread": old })), finished(&["Check the slow item"]));
     }
 
     /// Someone talks at the Mac while a phone's messages run one after the other.

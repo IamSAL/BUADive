@@ -69,7 +69,9 @@ Wrong codes are rate limited with 429. Codes and tokens come from the system's r
 
 ### Messages wait their turn
 
-A phone never waits for Dive. Each message is taken at once and run in the order it was sent, after the task that is running. Sound is written down in the background, in order, while tasks run. `do: "now"` hands a waiting message to the running task immediately, as speaking at the Mac does. A message that only means Stop, or only gives up the task as "Never mind" does, acts as soon as it is understood: it ends the task and drops what was sent before it. Messages wait for a locked Mac too, but those older than 15 minutes when it is unlocked fail with a reason instead of running. Commands spoken at the Mac are not queued.
+A phone never waits for Dive. Each message is taken at once, sound is written down in the background, and everything keeps the order it was sent in. Then it is the same as talking or typing at the Mac: a running task gets it immediately, word for word, and without one it starts a task. What it does to a running task is up to the harness, so "After that, ..." waits for its end and a request of its own may set it aside. The sentences of one Live are utterances of one voice session.
+
+A message waits only for an open approval (it is never an answer to one), a locked Mac, a task that is being stopped, and a fresh conversation after New. `do: "now"` hands a waiting one to the running task anyway. A message that only means Stop, or only gives up the task as "Never mind" does, acts as soon as it is understood: it ends the task and drops what was sent before it. Messages older than 15 minutes when the Mac is unlocked fail with a reason instead of running.
 
 ```
 State {
@@ -118,7 +120,7 @@ From the phone, JSON:
 
 ### `/api/live`
 
-Live talk is cut into sentences, and each one becomes an ordinary voice message with its own `id`: it goes through the same queue, waits its turn, and Stop, Remove and failures work the same. The phone keeps every sentence until the Mac has it, so losing this socket loses nothing: the phone then finds the pauses itself and sends each sentence with `POST /api/voice`.
+Live talk is cut into sentences, and each one becomes an ordinary voice message with its own `id`: Stop, Remove and failures work the same, but it doesn't wait for a running task, see [Messages wait their turn](#messages-wait-their-turn). The phone keeps every sentence until the Mac has it, so losing this socket loses nothing: the phone then finds the pauses itself and sends each sentence with `POST /api/voice`.
 
 - From the phone, binary: `u32` big-endian number of the first sample since the socket opened, then 16 kHz mono i16 little-endian PCM, about ten times a second.
 - From the phone, JSON: `{"t":"take","id","from","to"}` makes the samples from `from` up to `to` a voice message. It is answered with `{"t":"taken","id"}`, or `{"t":"refused","id","status","error"}` as `POST /api/voice` would, or with status 410 when the Mac no longer has all of that sound, so the phone sends its own. Quiet before the first word is left out. `id` works across both ways of sending, so a retry is safe. Messages the phone still had to send from before go first.

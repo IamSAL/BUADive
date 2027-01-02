@@ -1,10 +1,10 @@
-//! Messages from phones, in the order they arrived. They wait here while Dive works, and recordings
-//! are written down meanwhile. What is said at the Mac never waits here.
-use super::super::{Phone, Reply};
+//! Messages from phones, in the order they arrived, until recordings are written down. Then they are the same
+//! as talking or typing at the Mac: a running task gets them at once, and without one they start a task.
+use super::super::{Phone, Reply, live::Spoken};
 use super::mac;
 use anyhow::Context;
 use buadive_core::{DEVICE, SteerEvent, SteerSignal, SteeringHub, TraceEventKind, TraceStore};
-use buadive_voice::{classify_speech_signal, is_cancel_command, next_session};
+use buadive_voice::{classify_speech_signal, is_cancel_command, next_session, steerer::has_actionable_text};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -12,12 +12,14 @@ use std::fs::File;
 use std::io::{Seek, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Notify;
 
 const MOST: usize = 50;
 /// A command this old may no longer be wanted by the time someone unlocks the Mac. The same as on the phone.
 const STALE: Duration = Duration::from_secs(15 * 60);
+/// A phone that fell silent without a word leaves no request open for longer.
+const OPEN: Duration = Duration::from_secs(4);
 const LOCKED: &str = if cfg!(target_os = "macos") { "Your Mac is locked. Unlock it, then ask again." }
     else { "Your PC is locked. Unlock it, then ask again." };
 /// Between two recordings, so the microphone at the Mac can catch up with what was said there.
@@ -42,6 +44,9 @@ struct Message {
     from: String,
     /// The clock, because `Instant` stands still while the Mac sleeps.
     at: SystemTime,
+    recorded: bool,
+    /// What it is a sentence of, in Live.
+    spoken: Option<Spoken>,
     /// It came while the Mac was locked, which only a Stop may.
     only_stop: bool,
     /// `None` until a recording is written down.
@@ -55,8 +60,8 @@ struct Message {
     /// How often Stop had been asked for. `None` while a stopped task is still ending, because that
     /// can count its own Stop again.
     stops: Option<u64>,
-    /// The session it was given to start a task. It stays here until the conversation shows it.
-    started: Option<u64>,
+    /// The session and utterance it was given to start a task. It stays here until the conversation shows it.
+    started: Option<(Option<u64>, Option<u64>)>,
 }
 
 impl Message {
@@ -69,8 +74,23 @@ impl Message {
     }
 }
 
+/// A request from Live that grows with every sentence, as speech at the Mac does while someone talks.
+struct Growing {
+    spoken: Spoken,
+    session: u64,
+    utterance: u64,
+    revision: u64,
+    text: String,
+    /// How often Stop had been asked for. Nothing is added to what was stopped.
+    stops: u64,
+    at: Instant,
+}
+
 struct Line {
     messages: VecDeque<Message>,
+    growing: Option<Growing>,
+    /// The last request of a Live that nothing more is added to.
+    over: Option<Spoken>,
     /// Every id a phone used lately, so sending a message again never runs it twice.
     known: VecDeque<String>,
     page: u64,
@@ -88,10 +108,10 @@ pub struct Queue {
 }
 
 impl Line {
-    fn push(&mut self, desk: &Desk, from: &str, id: &str, you: Option<&str>, sound: Option<File>, known: Option<mpsc::Receiver<String>>) {
+    fn push(&mut self, desk: &Desk, from: &str, id: &str, spoken: Option<Spoken>, you: Option<&str>, sound: Option<File>, known: Option<mpsc::Receiver<String>>) {
         self.remember(id);
         self.messages.push_back(Message {
-            id: id.into(), from: from.into(), at: SystemTime::now(), only_stop: desk.locked, you: you.map(Into::into), sound, known, failed: None, page: self.page, stops: None, started: None,
+            id: id.into(), from: from.into(), at: SystemTime::now(), recorded: sound.is_some(), spoken, only_stop: desk.locked, you: you.map(Into::into), sound, known, failed: None, page: self.page, stops: None, started: None,
         });
     }
 
@@ -115,7 +135,7 @@ impl Line {
 
     /// Catches up with what happened since the last look.
     fn settle(&mut self, desk: &Desk) {
-        self.messages.retain(|m| m.started.is_none_or(|session| !shown(desk.traces, session)));
+        self.messages.retain(|m| m.started.is_none_or(|spoken| !shown(desk.traces, spoken)));
         if !desk.locked && self.locked {
             for m in self.messages.iter_mut().filter(|m| m.waits() && m.at.elapsed().is_ok_and(|age| age > STALE)) {
                 m.fail(format!("Your {DEVICE} was locked for a while, so Dive hasn't done this. Send it again if you still want it."));
@@ -144,6 +164,60 @@ impl Line {
         }
     }
 
+    /// Gives what is ready to the running task, as the microphone and the text field at the Mac do. An open
+    /// approval, a lock, a Stop that is still ending the task and New keep it here.
+    fn speak(&mut self, desk: &Desk) {
+        self.complete(desk.hub);
+        let busy = desk.running || self.messages.iter().any(|m| m.started.is_some());
+        if !busy || desk.locked || desk.asking || desk.hub.is_cancelled() || desk.new_session.load(Ordering::SeqCst) { return; }
+        while let Some(at) = self.messages.iter().position(Message::waits).filter(|&at| self.messages[at].you.is_some()) {
+            let Some(message) = self.messages.remove(at) else { return };
+            let text = message.you.as_deref().unwrap_or_default();
+            if app_command(desk.hub, text) { continue; }
+            let event = self.event(desk.hub, &message, text);
+            desk.hub.send(event);
+        }
+        self.settle(desk);
+    }
+
+    /// What the microphone or the text field at the Mac would send.
+    fn event(&mut self, hub: &SteeringHub, message: &Message, text: &str) -> SteerEvent {
+        let count = |text: &str| text.split_whitespace().count();
+        let mut event = match message.spoken {
+            Some(spoken) => {
+                let stops = hub.cancel_epoch();
+                let mut growing = self.growing.take().filter(|g| g.spoken == spoken && g.stops == stops).unwrap_or_else(|| Growing {
+                    spoken, session: spoken.0, utterance: next_session(), revision: 0, text: String::new(), stops, at: Instant::now(),
+                });
+                if !growing.text.is_empty() { growing.text.push(' '); }
+                growing.text.push_str(text);
+                growing.revision += 1;
+                growing.at = Instant::now();
+                let last = self.over.is_some_and(|over| over.0 == spoken.0 && over.1 >= spoken.1) && !self.messages.iter().any(|m| m.spoken == Some(spoken) && m.waits());
+                let event = if last { SteerEvent::voice_final(&growing.text, count(&growing.text)) }
+                    else { SteerEvent::voice_partial(&growing.text, text, count(&growing.text)).with_prefix_tail(&growing.text, "") };
+                let event = event.in_session(growing.session).in_utterance(growing.utterance).with_revision(growing.revision)
+                    .with_signal(classify_speech_signal(&growing.text));
+                if !last { self.growing = Some(growing); }
+                event
+            }
+            None if message.recorded => SteerEvent::voice_final(text, count(text)).in_session(next_session()).with_signal(classify_speech_signal(text)),
+            None => SteerEvent::text_final(text, count(text)).in_session(next_session()),
+        };
+        if message.recorded { event = event.with_intent_generation(hub.intent_generation()).with_raw_transcript(text); }
+        event.cancel_epoch = Some(hub.cancel_epoch());
+        event
+    }
+
+    /// Tells the task that the request is complete, once all of it was said.
+    fn complete(&mut self, hub: &SteeringHub) {
+        let waits = |line: &Self, spoken| line.messages.iter().any(|m| m.spoken == Some(spoken) && m.waits());
+        let Some(g) = self.growing.take_if(|g| g.at.elapsed() > OPEN || self.over.is_some_and(|over| over.0 != g.spoken.0 || over.1 >= g.spoken.1)) else { return };
+        if waits(self, g.spoken) { self.growing = Some(g); return; }
+        if g.stops != hub.cancel_epoch() { return; }
+        hub.send(SteerEvent::utterance_end(&g.text, g.text.split_whitespace().count(), g.revision + 1).in_session(g.session).in_utterance(g.utterance));
+    }
+
     /// Ends the task and drops what waits in front of `end`. The messages behind it stay.
     fn stop(&mut self, desk: &Desk, end: usize) -> usize {
         self.settle(desk);
@@ -159,7 +233,7 @@ impl Line {
 
 impl Queue {
     pub const fn new() -> Self {
-        let line = Line { messages: VecDeque::new(), known: VecDeque::new(), page: 0, open: 0, hearing: false, locked: false };
+        let line = Line { messages: VecDeque::new(), growing: None, over: None, known: VecDeque::new(), page: 0, open: 0, hearing: false, locked: false };
         Self { line: Mutex::new(line), changed: Notify::const_new() }
     }
 
@@ -178,15 +252,18 @@ impl Queue {
         line.settle(desk);
         line.room()?;
         let first = !desk.running && !desk.asking && line.messages.iter().all(|m| m.failed.is_some());
-        line.push(desk, from, id, Some(text), None, None);
+        line.push(desk, from, id, None, Some(text), None, None);
         line.settle(desk);
+        line.speak(desk);
         self.changed.notify_one();
-        Ok(if first { "running" } else { "waiting" })
+        Ok(if first || line.find(id, |_| true).is_none() { "running" } else { "waiting" })
     }
 
+    /// `spoken` is what it is a sentence of, in Live.
+    ///
     /// Answers whether someone has to start writing recordings down, with [`Self::hear`]. If `known` is
     /// dropped without words, this recording is written down like the others.
-    pub fn voice(&self, desk: &Desk, from: &str, id: &str, pcm: &[u8], known: Option<mpsc::Receiver<String>>) -> Result<bool, Reply> {
+    pub fn voice(&self, desk: &Desk, from: &str, id: &str, spoken: Option<Spoken>, pcm: &[u8], known: Option<mpsc::Receiver<String>>) -> Result<bool, Reply> {
         check(id)?;
         let mut line = self.line.lock();
         if line.knows(id) { return Ok(false); }
@@ -199,9 +276,16 @@ impl Queue {
             tracing::warn!("Could not keep a recording: {e:#}");
             Reply::error("503 Service Unavailable", format!("Your {DEVICE} couldn't keep this recording. Its disk may be full."))
         })?;
-        line.push(desk, from, id, None, Some(sound), known);
+        line.push(desk, from, id, spoken, None, Some(sound), known);
         line.settle(desk);
         Ok(!std::mem::replace(&mut line.hearing, true))
+    }
+
+    /// Nothing more is added to this request from Live.
+    pub fn over(&self, desk: &Desk, spoken: Spoken) {
+        let mut line = self.line.lock();
+        line.over = Some(spoken);
+        line.complete(desk.hub);
     }
 
     pub fn knows(&self, id: &str) -> bool { self.line.lock().knows(id) }
@@ -238,9 +322,12 @@ impl Queue {
                 line.stop(desk, at);
             }
             Ok(_) if desk.locked && line.messages[at].only_stop => line.messages[at].fail(LOCKED),
+            // The microphone at the Mac leaves these out too.
+            Ok(text) if line.messages[at].spoken.is_some() && !has_actionable_text(text) => { line.messages.remove(at); }
             Ok(text) => line.messages[at].you = Some(text.into()),
         }
         line.settle(desk);
+        line.speak(desk);
         self.changed.notify_one();
     }
 
@@ -260,8 +347,11 @@ impl Queue {
                 line.settle(desk);
                 continue;
             }
-            let event = event(desk.hub, &text);
-            line.messages[at].started = event.session;
+            let Some(mut message) = line.messages.remove(at) else { continue };
+            let event = line.event(desk.hub, &message, &text);
+            message.started = Some((event.session, event.utterance));
+            line.messages.insert(at, message);
+            line.speak(desk);
             return Some(event);
         }
         None
@@ -287,7 +377,8 @@ impl Queue {
         let text = message.you.as_deref().unwrap_or_default();
         if !app_command(desk.hub, text) {
             if busy {
-                desk.hub.send(event(desk.hub, text));
+                let event = line.event(desk.hub, &message, text);
+                desk.hub.send(event);
             } else {
                 line.messages.push_front(message);
                 self.changed.notify_one();
@@ -331,6 +422,7 @@ impl Queue {
     pub fn state(&self, desk: &Desk) -> Value {
         let mut line = self.line.lock();
         line.settle(desk);
+        line.speak(desk);
         line.messages.iter().map(|m| {
             let state = if m.failed.is_some() { "failed" } else if m.you.is_none() { "hearing" } else { "waiting" };
             json!({ "id": m.id, "you": m.you, "state": state, "reason": m.failed })
@@ -391,16 +483,10 @@ fn app_command(hub: &SteeringHub, text: &str) -> bool {
     buadive_core::app_command::parse(text).inspect(|commands| { hub.send_app_commands(commands); }).is_some()
 }
 
-fn event(hub: &SteeringHub, text: &str) -> SteerEvent {
-    let mut event = SteerEvent::text_final(text, text.split_whitespace().count()).in_session(next_session());
-    event.cancel_epoch = Some(hub.cancel_epoch());
-    event
-}
-
-/// A conversation shows what was said in this session.
-fn shown(traces: &TraceStore, session: u64) -> bool {
+/// A conversation shows what was said in this session and utterance.
+fn shown(traces: &TraceStore, spoken: (Option<u64>, Option<u64>)) -> bool {
     traces.with_runs(|runs| runs.iter().rev().any(|run| run.events.iter().rev().any(|ev| {
-        ev.kind == TraceEventKind::UserUtterance && ev.correlation.as_ref().is_some_and(|c| c.session_id == Some(session))
+        ev.kind == TraceEventKind::UserUtterance && ev.correlation.as_ref().is_some_and(|c| (c.session_id, c.utterance_id) == spoken)
     })))
 }
 
@@ -426,7 +512,7 @@ fn keep(pcm: &[u8]) -> anyhow::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use buadive_core::{AppCommand, CorrelationIds, RunTrace, TraceEvent};
+    use buadive_core::{AppCommand, CorrelationIds, RunTrace, SteerSource, TraceEvent};
 
     /// Dive without anything behind it.
     struct Fake { hub: SteeringHub, traces: TraceStore, new_session: AtomicBool, running: bool, locked: bool, asking: bool, queue: Queue }
@@ -442,7 +528,12 @@ mod tests {
         }
         /// The text is also the id.
         fn text(&self, text: &str) -> &'static str { self.queue.text(&self.desk(), "a phone", text, text).ok().unwrap() }
-        fn voice(&self, id: &str) { self.queue.voice(&self.desk(), "a phone", id, id.as_bytes(), None).ok().unwrap(); }
+        fn voice(&self, id: &str) { self.queue.voice(&self.desk(), "a phone", id, None, id.as_bytes(), None).ok().unwrap(); }
+        /// A sentence of Live session 9, already understood.
+        fn live(&self, id: &str, words: &str) {
+            self.queue.voice(&self.desk(), "a phone", id, Some((9, 0)), id.as_bytes(), None).ok().unwrap();
+            self.heard(id, Ok(words));
+        }
         /// Writes down the oldest recording, whose id has to be this.
         fn heard(&self, id: &str, words: Result<&str, &str>) {
             let (next, mut sound, _) = self.queue.next_sound().unwrap();
@@ -458,7 +549,7 @@ mod tests {
         fn show(&self, event: &SteerEvent) {
             let mut run = RunTrace::new("", "test", "model", "low");
             run.events.push(TraceEvent::new(0, TraceEventKind::UserUtterance, "You", &event.text)
-                .with_correlation(CorrelationIds { session_id: event.session, ..Default::default() }));
+                .with_correlation(CorrelationIds { session_id: event.session, utterance_id: event.utterance, ..Default::default() }));
             self.traces.start_run(run);
         }
         fn waiting(&self) -> Vec<(String, String)> {
@@ -506,17 +597,15 @@ mod tests {
     }
 
     #[test]
-    fn a_task_an_approval_and_a_locked_mac_all_hold_the_queue() {
+    fn an_approval_and_a_locked_mac_hold_the_queue() {
         let mut dive = Fake::new();
-        dive.running = true;
+        dive.asking = true;
         assert_eq!(dive.text("Open mail"), "waiting");
-        assert_eq!(dive.next(), None);
-        (dive.running, dive.asking) = (false, true);
         assert_eq!(dive.next(), None);
         (dive.asking, dive.locked) = (false, true);
         assert_eq!(dive.next(), None);
         assert_eq!(dive.queue.text(&dive.desk(), "a phone", "b", "Open Chrome").err().map(|r| r.status), Some("423 Locked"));
-        assert_eq!(dive.queue.voice(&dive.desk(), "a phone", "c", b"", None).err().map(|r| r.status), Some("423 Locked"));
+        assert_eq!(dive.queue.voice(&dive.desk(), "a phone", "c", None, b"", None).err().map(|r| r.status), Some("423 Locked"));
         assert_eq!(dive.now("Open mail"), Some("423 Locked"));
         assert_eq!(dive.waiting(), list(&[("Open mail", "waiting")]));
         dive.locked = false;
@@ -543,13 +632,13 @@ mod tests {
     #[test]
     fn what_waited_long_for_the_lock_is_not_done_without_asking() {
         let mut dive = Fake::new();
-        dive.running = true;
+        dive.asking = true;
         dive.text("Open mail");
         dive.voice("v1");
         for m in dive.queue.line.lock().messages.iter_mut() { m.at -= STALE + Duration::from_secs(1); }
         dive.text("Open notes");
-        assert_eq!(dive.waiting()[0].1, "waiting", "a long task is no reason");
-        (dive.running, dive.locked) = (false, true);
+        assert_eq!(dive.waiting()[0].1, "waiting", "a long approval is no reason");
+        (dive.asking, dive.locked) = (false, true);
         assert_eq!((dive.next(), dive.waiting()[0].1.as_str()), (None, "waiting"));
         dive.locked = false;
         assert_eq!(dive.next().as_deref(), Some("Open notes"));
@@ -561,9 +650,9 @@ mod tests {
     #[test]
     fn a_phone_that_is_gone_leaves_nothing_to_do() {
         let mut dive = Fake::new();
-        dive.running = true;
+        (dive.running, dive.asking) = (true, true);
         for (phone, id) in [("lost", "a"), ("mine", "b"), ("lost", "c")] { dive.queue.text(&dive.desk(), phone, id, "Open mail").ok().unwrap(); }
-        dive.queue.voice(&dive.desk(), "lost", "v", b"v", None).ok().unwrap();
+        dive.queue.voice(&dive.desk(), "lost", "v", None, b"v", None).ok().unwrap();
         let (id, ..) = dive.queue.next_sound().unwrap();
         dive.queue.forget(Some("lost"));
         dive.queue.heard(&dive.desk(), &id, Ok("Open Chrome".into()));
@@ -654,36 +743,111 @@ mod tests {
     fn now_steers_a_running_task_or_goes_first() {
         let mut dive = Fake::new();
         let mut events = dive.hub.subscribe();
-        dive.running = true;
+        (dive.running, dive.asking) = (true, true);
         dive.voice("v1");
         for text in ["Open mail", "Open notes"] { dive.text(text); }
         assert_eq!(dive.now("v1"), Some("409 Conflict"), "not written down yet");
         assert_eq!(dive.now("Open notes"), None);
         assert_eq!(events.try_recv().unwrap().text, "Open notes");
         assert_eq!(dive.now("Open notes"), Some("409 Conflict"));
-        dive.running = false;
+        (dive.running, dive.asking) = (false, false);
         assert_eq!(dive.now("Open mail"), None);
         assert!(events.try_recv().is_err());
         assert_eq!(dive.next().as_deref(), Some("Open mail"));
 
         // Given to the loop, but not running yet.
-        for text in ["Open Chrome", "Make it blue"] { dive.text(text); }
         dive.heard("v1", Ok("Draw a house"));
         assert_eq!(dive.queue.start(&dive.desk()).unwrap().text, "Draw a house");
         assert_eq!((dive.now("v1"), dive.remove("v1")), (Some("409 Conflict"), Some("409 Conflict")));
-        assert_eq!(dive.now("Make it blue"), None);
+        assert_eq!(dive.text("Make it blue"), "running");
         assert_eq!(events.try_recv().unwrap().text, "Make it blue");
+    }
+
+    #[test]
+    fn a_message_is_the_same_as_talking_at_the_mac() {
+        let mut dive = Fake::new();
+        let mut events = dive.hub.subscribe();
+        // One breath is one request that grows, also while the first part is only on its way to the loop.
+        dive.live("l1", "Write a report.");
+        assert!(events.try_recv().is_err(), "the loop that starts tasks asks for it");
+        let first = dive.queue.start(&dive.desk()).unwrap();
+        dive.live("l2", "Make it short.");
+        let second = events.try_recv().unwrap();
+        dive.show(&first);
+        dive.running = true;
+        dive.live("l3", "Um.");
+        dive.queue.over(&dive.desk(), (9, 0));
+        let end = events.try_recv().unwrap();
+        assert_eq!([&first, &second, &end].map(|ev| ev.text.as_str()), ["Write a report.", "Write a report. Make it short.", "Write a report. Make it short."]);
+        assert!(second.extends(&first) && !second.is_final && second.delta.as_deref() == Some("Make it short."), "{second:?}");
+        assert!(end.is_final && !end.text_changed && end.signal == SteerSignal::UtteranceEnd && end.revision > second.revision, "{end:?}");
+        assert!([&first, &second, &end].iter().all(|ev| ev.session == Some(9) && ev.utterance == first.utterance && ev.source != SteerSource::TextFinal));
+        // After a longer pause it is another one. The words may be known only when it is over.
+        dive.queue.voice(&dive.desk(), "a phone", "l4", Some((9, 1)), b"l4", None).ok().unwrap();
+        dive.queue.over(&dive.desk(), (9, 1));
+        dive.heard("l4", Ok("Book a table."));
+        let next = events.try_recv().unwrap();
+        assert!(next.text == "Book a table." && next.is_final && next.text_changed && next.session == Some(9) && next.utterance > first.utterance, "{next:?}");
+        assert!(events.try_recv().is_err() && dive.waiting().is_empty());
+        // Typed and recorded messages are requests of their own, and keep their order.
+        dive.voice("v1");
+        assert_eq!((dive.text("Open mail"), events.try_recv().is_err()), ("waiting", true));
+        dive.heard("v1", Ok("Use blue."));
+        let (recorded, typed) = (events.try_recv().unwrap(), events.try_recv().unwrap());
+        assert_eq!((recorded.text.as_str(), recorded.source, typed.text.as_str(), typed.source), ("Use blue.", SteerSource::VoiceFinal, "Open mail", SteerSource::TextFinal));
+        assert!(recorded.session.is_some() && recorded.session != Some(9));
+        assert_eq!((dive.text("Open notes"), events.try_recv().unwrap().text.as_str(), dive.waiting()), ("running", "Open notes", vec![]));
+    }
+
+    #[test]
+    fn nothing_is_added_to_what_was_stopped() {
+        let mut dive = Fake::new();
+        let mut events = dive.hub.subscribe();
+        dive.running = true;
+        dive.live("l1", "Write a report.");
+        dive.live("l2", "Stop.");
+        dive.running = false;
+        dive.live("l3", "Open Safari.");
+        let next = dive.queue.start(&dive.desk()).unwrap();
+        assert_eq!((events.try_recv().unwrap().text.as_str(), next.text.as_str()), ("Write a report.", "Open Safari."));
+        assert!(!dive.hub.stopped_since(&next));
+    }
+
+    #[test]
+    fn what_keeps_a_message_from_the_task() {
+        let mut dive = Fake::new();
+        let mut events = dive.hub.subscribe();
+        let mut told = || events.try_recv().ok().map(|ev| ev.text).filter(|text| !text.is_empty());
+        dive.running = true;
+        // Never an answer to an approval.
+        dive.asking = true;
+        dive.live("l1", "Yes, use blue.");
+        assert_eq!((told(), dive.waiting()), (None, list(&[("l1", "waiting")])));
+        dive.asking = false;
+        assert_eq!((dive.waiting(), told().as_deref()), (vec![], Some("Yes, use blue.")));
+        // After New it is for a fresh conversation.
+        dive.queue.new_page(&dive.desk());
+        dive.live("l2", "Open Chrome");
+        assert_eq!((told(), dive.waiting()), (None, list(&[("l2", "waiting")])));
+        assert!(dive.fresh());
+        // A task that is being stopped takes nothing, and a Stop is never late.
+        dive.live("l3", "Stop.");
+        assert!(dive.hub.is_cancelled());
+        dive.live("l4", "Open Safari");
+        assert_eq!((told(), dive.waiting()), (None, list(&[("l4", "waiting")])));
+        dive.running = false;
+        assert_eq!(dive.next().as_deref(), Some("Open Safari"));
     }
 
     #[test]
     fn a_message_stays_visible_until_the_conversation_shows_it() {
         let dive = Fake::new();
         dive.text("Open mail");
-        dive.text("Open Chrome");
         let event = dive.queue.start(&dive.desk()).unwrap();
-        assert_eq!(dive.waiting().len(), 2);
+        assert_eq!(dive.waiting().len(), 1);
         dive.show(&event);
-        assert_eq!(dive.waiting(), list(&[("Open Chrome", "waiting")]));
+        assert_eq!(dive.waiting(), vec![]);
+        dive.text("Open Chrome");
         // The loop asks again although nothing came of it.
         assert_eq!(dive.queue.start(&dive.desk()).unwrap().text, "Open Chrome");
         let event = dive.queue.start(&dive.desk()).unwrap();
@@ -718,15 +882,14 @@ mod tests {
     fn commands_for_dive_itself_keep_their_turn_and_start_nothing() {
         let mut dive = Fake::new();
         let mut app = dive.hub.subscribe_app_commands();
-        dive.running = true;
+        (dive.running, dive.asking) = (true, true);
         for text in ["Open mail", "Hide the notch", "Show the notch", "Open notes"] { dive.text(text); }
         assert_eq!(dive.now("Show the notch"), None);
         assert_eq!(app.try_recv().unwrap(), AppCommand::ShowNotch);
-        dive.running = false;
-        assert_eq!(dive.next().as_deref(), Some("Open mail"));
+        (dive.running, dive.asking) = (false, false);
         assert!(app.try_recv().is_err());
-        assert_eq!(dive.next().as_deref(), Some("Open notes"));
-        assert_eq!(app.try_recv().unwrap(), AppCommand::HideNotch);
+        assert_eq!(dive.next().as_deref(), Some("Open mail"));
+        assert_eq!((app.try_recv().unwrap(), dive.waiting()), (AppCommand::HideNotch, vec![]), "what comes after it follows at once");
     }
 
     #[test]
@@ -734,7 +897,7 @@ mod tests {
         let mut dive = Fake::new();
         dive.running = true;
         for n in 0..MOST { if n % 2 == 0 { dive.voice(&n.to_string()) } else { dive.text(&n.to_string()); } }
-        assert_eq!(dive.queue.voice(&dive.desk(), "a phone", "more", b"", None).err().map(|r| r.status), Some("429 Too Many Requests"));
+        assert_eq!(dive.queue.voice(&dive.desk(), "a phone", "more", None, b"", None).err().map(|r| r.status), Some("429 Too Many Requests"));
         assert_eq!(dive.queue.text(&dive.desk(), "a phone", "more", "more").err().map(|r| r.status), Some("429 Too Many Requests"));
         dive.queue.text(&dive.desk(), "a phone", "s", "Stop").ok().expect("Stop always gets through");
         assert_eq!(dive.text("more"), "waiting");

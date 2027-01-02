@@ -136,7 +136,7 @@ function pending() {
   const [next] = out.ready, queue = (s.state?.queue ?? []).filter(q => !s.gone.has(q.id)), there = new Set(queue.map(q => q.id));
   return [...s.starting, ...queue.map(q => { const m = out.find(q.id); return { id: q.id, you: q.you ?? m?.text, secs: m?.secs, guess: m?.guess, state: q.state, why: q.reason, kept: m }; }),
     ...out.list.filter(m => !there.has(m.id) && !m.running).map(m => ({ id: m.id, you: m.text, secs: m.secs, guess: !s.off && !next?.stuck && m.guess, why: m.why, error: m.error, local: true,
-      state: m.state === 'ready' ? next.full ? 'full' : s.off || next.stuck ? 'offline' : 'sending' : m.state !== 'sent' ? m.state : m.text === undefined ? 'hearing' : s.state?.running ? 'waiting' : 'starting' }))];
+      state: m.state === 'ready' ? next.full ? 'full' : s.off || next.stuck ? 'offline' : 'sending' : m.state !== 'sent' ? m.state : m.text === undefined ? 'hearing' : 'starting' }))];
 }
 const inLine = () => pending().filter(x => x.state in STATUS), troubles = () => pending().filter(x => !(x.state in STATUS));
 const called = x => x.you ? esc(x.you) : x.guess ? esc(x.guess) : 'Voice message' + (x.secs ? ', ' + long(x.secs) : '');

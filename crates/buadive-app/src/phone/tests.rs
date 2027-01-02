@@ -2179,7 +2179,7 @@ mod talk {
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc;
 
-    struct Taken { id: String, pcm: Vec<u8>, known: Option<mpsc::Receiver<String>> }
+    struct Taken { id: String, spoken: Option<live::Spoken>, pcm: Vec<u8>, known: Option<mpsc::Receiver<String>> }
 
     /// Stands in for the queue and the speech model.
     #[derive(Default)]
@@ -2196,6 +2196,7 @@ mod talk {
         asked: Mutex<Vec<Vec<u8>>>,
         at_once: AtomicUsize,
         taken: Mutex<Vec<Taken>>,
+        over: Mutex<Vec<live::Spoken>>,
         /// The real ones instead, from this folder.
         pack: Mutex<Option<PathBuf>>,
         model: Mutex<Option<TranscribeEngine>>,
@@ -2230,10 +2231,11 @@ mod talk {
             self.at_once.fetch_sub(1, Ordering::SeqCst);
             words
         }
+        fn over(&self, spoken: live::Spoken) { self.over.lock().push(spoken); }
         fn knows(&self, id: &str) -> bool { self.taken.lock().iter().any(|t| t.id == id) }
-        fn take(&self, _: &str, id: &str, pcm: &[u8], known: Option<mpsc::Receiver<String>>) -> Result<(), Reply> {
+        fn take(&self, _: &str, id: &str, spoken: Option<live::Spoken>, pcm: &[u8], known: Option<mpsc::Receiver<String>>) -> Result<(), Reply> {
             if self.full.load(Ordering::SeqCst) { return Err(Reply::error("429 Too Many Requests", "Enough")); }
-            self.taken.lock().push(Taken { id: id.into(), pcm: pcm.into(), known });
+            self.taken.lock().push(Taken { id: id.into(), spoken, pcm: pcm.into(), known });
             Ok(())
         }
     }
@@ -2357,7 +2359,7 @@ mod talk {
         let end = phone.sent as u64;
         assert_eq!(phone.take("a", 0, end).await, json!({ "t": "taken", "id": "a" }));
         let taken = ears.taken.lock().remove(0);
-        assert_eq!((taken.pcm.len() as u64, taken.known.is_none()), (end * 2, true), "with its quiet start");
+        assert_eq!((taken.pcm.len() as u64, taken.known.is_none(), taken.spoken), (end * 2, true, None), "with its quiet start");
         assert_eq!(ears.asked.lock().len(), 0, "the speech model was never asked");
 
         // Let go of without sending: the Mac has heard it and keeps nothing.
@@ -2408,6 +2410,21 @@ mod talk {
         phone.sound(&sound(0.6, 1)).await;
         assert!(phone.next("pause").await["at"].as_u64().unwrap() > at);
         assert_eq!(ears.taken.lock()[0].pcm.len() as u64, at * 2, "nothing is lost between them");
+        let end = phone.sent as u64;
+        assert_eq!(phone.take("b", at, end).await["t"], "taken");
+        let first = ears.taken.lock()[0].spoken.unwrap();
+        assert_eq!(ears.taken.lock()[1].spoken, Some(first), "one request");
+        assert_eq!(*ears.over.lock(), [], "it may still grow");
+        phone.sound(&sound(1., 1)).await;
+        phone.sound(&sound(1., 3000)).await;
+        phone.next("words").await;
+        assert_eq!(*ears.over.lock(), [first]);
+        let (from, end) = (end, phone.sent as u64);
+        assert_eq!(phone.take("c", from, end).await["t"], "taken");
+        assert_eq!(ears.taken.lock()[2].spoken, Some((first.0, 1)));
+        drop(phone);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(*ears.over.lock(), [first, (first.0, 1)], "also when the phone leaves");
     }
 
     #[tokio::test]
